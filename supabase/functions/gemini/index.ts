@@ -149,7 +149,7 @@ Deno.serve(async (req) => {
       await logUsage(admin, tenantId, o, 'insights', memberId === '00000000-0000-0000-0000-000000000000' ? null : memberId)
       return json({ ok: true, text: o.text, tokens: { input: o.inTok, output: o.outTok } })
     } catch (e) {
-      return fail(e instanceof AiBusy ? 'The AI is busy right now. Try again in a minute.' : (e as Error).message)
+      return fail(e instanceof AiBusy ? `The AI is busy right now. Try again in a minute. (${(e as Error).message})` : (e as Error).message)
     }
   }
 
