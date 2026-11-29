@@ -1,32 +1,23 @@
-// tagmango: a workspace's TagMango (System Connections → TagMango: the Platform Integrations API key).
+// tagmango: a workspace's TagMango (System Connections → TagMango: the API key + the dashboard address).
 //
-// TagMango's Platform Integrations key can't read lists (students, courses, orders): TagMango sends each event to
-// BizDock as it happens (webhooks). Every event is kept in tagmango_events (System Connections → TagMango → Logs).
+// TagMango's external API needs the key (Authorization: Bearer …) and the white-label dashboard address
+// (x-whitelabel-host) on every call. BizDock pulls from it:
+//   courses (mangoes)        → Masters → Courses (source TagMango)
+//   transactions (paid)      → the person is a Student, with the purchase and its payment (refunds marked)
+//   free sign-ups / no-pay   → the person is an Enquiry
+// First everything (the import), then every 15 minutes what changed in the last day. Each run is logged in
+// tagmango_events (System Connections → TagMango → Logs). Rows are saved by public.tagmango_import (in the database).
 //
-//   POST /tagmango/h/<hook key>/<event>        from TagMango (no login: the hook key is the secret)
-//        order completed / renewal  → the person becomes a Student: a purchase of the course (+ its payment)
-//        sign-up, free mango, lead capture, order started / failed → an Enquiry (if they aren't one already)
-//        course progress / completed, webinar attended, refund, subscription expired → a note on the person
-//        each course name seen becomes a course in Masters (source TagMango)
-//   POST { action: 'register', id }            from the app (System Connections): ask TagMango to send the events here
-//   POST { action: 'register', id } + x-cron-secret   the same, from the server
+//   POST { action: 'cron' } + x-cron-secret       every minute (pg_cron): runs the import / the 15-minute refresh when due
+//   POST { action: 'test', id }                   from the app (System Connections): check the key and address, start the import
+//   POST { action: 'sync', tenant_id }            from the app: refresh now
+//   POST /tagmango/h/<hook key>/<event>           TagMango webhooks (only with a Platform Integrations key; not used for pulling)
 import { createClient, type SupabaseClient } from 'npm:@supabase/supabase-js@2.49.4'
 
 const BASE = 'https://api-prod-new.tagmango.com'
-const FN_URL = `${Deno.env.get('SUPABASE_URL')}/functions/v1/tagmango`
-/** the events BizDock listens to */
-export const EVENTS = [
-  'order.created.all',
-  'order.recurring.created',
-  'order.refund.initiated',
-  'user.signup',
-  'account.free-mango-subscribed',
-  'lead.capture',
-  'course.progress',
-  'course.completed.all',
-  'webinar.attended',
-  'subscription.expired',
-]
+const RUN_MS = 45_000
+const EVERY_MIN = 15
+const PAGE = 100
 
 const cors = {
   'Access-Control-Allow-Origin': '*',
@@ -36,220 +27,149 @@ const cors = {
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { ...cors, 'Content-Type': 'application/json' } })
 const fail = (message: string, status = 400) => json({ error: message }, status)
 
-type Row = { id: string; tenant_id: string; config: Record<string, unknown>; is_enabled: boolean }
 type P = Record<string, unknown>
-const s = (v: unknown) => (v == null || v === '' ? null : String(v).trim() || null)
-const num = (v: unknown) => (v == null || v === '' || isNaN(Number(v)) ? null : Number(v))
-/** first non-empty of these fields (TagMango's payloads differ a little per event) */
-const pick = (p: P, ...keys: string[]) => {
-  for (const k of keys) {
-    const v = k.split('.').reduce<unknown>((o, x) => (o && typeof o === 'object' ? (o as P)[x] : undefined), p)
-    if (s(v)) return s(v)
+type Sync = {
+  phase?: 'mango' | 'tx' | 'free' | 'idle'
+  page?: number
+  /** refresh window start (ISO); none = everything (the import) */
+  from?: string | null
+  /** when this pass started (the next refresh starts a day before it) */
+  pass_at?: string
+  imported?: boolean
+  last_done_at?: string
+  locked_until?: string
+  totals?: { tx?: number; free?: number }
+  done?: { tx?: number; free?: number }
+  stats?: { people: number; purchases: number; courses: number; skipped: number }
+}
+type Row = { id: string; tenant_id: string; config: Record<string, unknown> & { sync?: Sync }; is_enabled: boolean }
+
+const hostOf = (row: Row) =>
+  String(row.config.whitelabel_host ?? '').trim().replace(/^https?:\/\//i, '').replace(/\/.*$/, '').toLowerCase()
+
+async function tm(row: Row, method: 'GET' | 'POST', path: string, body?: unknown) {
+  const key = String(row.config.api_key ?? '').trim().replace(/^Bearer\s+/i, '')
+  const host = hostOf(row)
+  if (!key) throw new Error('The TagMango API key is missing (System Connections → TagMango).')
+  if (!host) throw new Error('The TagMango dashboard address is missing (System Connections → TagMango).')
+  const res = await fetch(`${BASE}${path}`, {
+    method,
+    headers: { Authorization: `Bearer ${key}`, 'x-whitelabel-host': host, 'x-timezone-offset': '330', accept: 'application/json', ...(body ? { 'Content-Type': 'application/json' } : {}) },
+    body: body ? JSON.stringify(body) : undefined,
+  })
+  const d = (await res.json().catch(() => ({}))) as P
+  if (res.status === 401) throw new Error('TagMango refused the API key (check it in System Connections → TagMango).')
+  if (res.status === 403) throw new Error(`TagMango refused: ${String(d.message ?? 'this key or address isn’t allowed')}`)
+  if (!res.ok || d.success === false) throw new Error(`TagMango: ${String(d.message ?? d.result ?? res.status)}`)
+  return d.result as unknown
+}
+
+const save = (admin: SupabaseClient, row: Row, patch: Partial<Row['config']>, extra: P = {}) =>
+  admin.from('integrations').update({ config: { ...row.config, ...patch }, ...extra }).eq('id', row.id)
+
+/** one run (≤ 45 s): carries on the import / refresh where it stopped */
+async function run(admin: SupabaseClient, row: Row, force = false) {
+  const started = Date.now()
+  const now = new Date()
+  let s: Sync = { ...(row.config.sync ?? {}) }
+  if (s.locked_until && Date.parse(s.locked_until) > Date.now()) return { busy: true }
+  // nothing running: start the import (first time) or a refresh when due
+  if (!s.phase || s.phase === 'idle') {
+    const due = force || !s.imported || !s.last_done_at || Date.now() - Date.parse(s.last_done_at) >= EVERY_MIN * 60_000
+    if (!due) return { idle: true }
+    s = {
+      ...s,
+      phase: 'mango',
+      page: 1,
+      from: s.imported ? new Date(Date.parse(s.pass_at ?? s.last_done_at ?? now.toISOString()) - 86_400_000).toISOString() : null,
+      pass_at: now.toISOString(),
+      totals: {},
+      done: {},
+      stats: { people: 0, purchases: 0, courses: 0, skipped: 0 },
+    }
   }
-  return null
-}
-/** India: the 10-digit number; elsewhere "+<code> <number>" */
-function phoneOf(p: P) {
-  const digits = String(pick(p, 'phone', 'subscriberPhone', 'user.phone', 'mobile') ?? '').replace(/\D/g, '')
-  if (!digits) return null
-  const dial = String(pick(p, 'dialCode', 'countryCode', 'user.dialCode') ?? '+91').replace(/\D/g, '') || '91'
-  if (dial === '91') return digits.length > 10 ? digits.slice(-10) : digits
-  return `+${dial} ${digits}`
-}
-/** IST date of an ISO time */
-const istDay = (iso: string | null) => new Date(new Date(iso ?? Date.now()).getTime() + 330 * 60_000).toISOString().slice(0, 10)
-
-async function ensureLead(admin: SupabaseClient, tenant: string, p: P, buyer: boolean) {
-  const phone = phoneOf(p)
-  const email = pick(p, 'email', 'subscriberEmail', 'user.email')?.toLowerCase() ?? null
-  const name = pick(p, 'name', 'subscriberName', 'user.name', 'fullName') ?? email?.split('@')[0] ?? 'TagMango student'
-  // the same person: same last 10 digits, else same email
-  let lead: { id: string } | null = null
-  if (phone) {
-    const last = phone.replace(/\D/g, '').slice(-10)
-    const { data } = await admin.from('leads').select('id, phone').eq('tenant_id', tenant).ilike('phone', `%${last.slice(-5)}`).limit(50)
-    lead = ((data ?? []) as { id: string; phone: string }[]).find((l) => l.phone.replace(/\D/g, '').endsWith(last)) ?? null
+  s.locked_until = new Date(Date.now() + 60_000).toISOString()
+  row.config.sync = s
+  await save(admin, row, { sync: s })
+  const add = (r: P) => {
+    s.stats = s.stats ?? { people: 0, purchases: 0, courses: 0, skipped: 0 }
+    s.stats.people += Number(r.new_people ?? 0)
+    s.stats.purchases += Number(r.new_purchases ?? 0)
+    s.stats.courses += Number(r.new_courses ?? 0)
+    s.stats.skipped += Number(r.skipped ?? 0)
   }
-  if (!lead && email) {
-    const { data } = await admin.from('leads').select('id').eq('tenant_id', tenant).ilike('email', email).limit(1)
-    lead = (data?.[0] as { id: string }) ?? null
-  }
-  if (lead) return { lead_id: lead.id, created: false }
-  if (!phone) return { lead_id: null, created: false, why: 'No phone number in the event, so no enquiry was added.' }
-  const { data: biz } = await admin.from('businesses').select('id').eq('tenant_id', tenant).eq('is_active', true).order('sort_order').limit(1)
-  if (!biz?.length) return { lead_id: null, created: false, why: 'This workspace has no business to add the enquiry to.' }
-  const { data: src } = await admin.from('lead_sources').select('id').eq('tenant_id', tenant).eq('name', 'TagMango').maybeSingle()
-  const [first, ...rest] = name.split(/\s+/)
-  const { data: ins, error } = await admin
-    .from('leads')
-    .insert({
-      tenant_id: tenant,
-      business_id: biz[0].id,
-      first_name: first.slice(0, 80),
-      last_name: rest.join(' ').slice(0, 80) || null,
-      phone,
-      email,
-      city: pick(p, 'city'),
-      source_id: src?.id ?? null,
-      tags: buyer ? ['TagMango', 'Student'] : ['TagMango'],
-      extra: { tagmango_id: pick(p, 'subscriberId', 'userId', 'user._id', 'user.id') },
-    })
-    .select('id')
-    .single()
-  if (error) throw new Error(`Adding the enquiry: ${error.message}`)
-  await admin.from('lead_activities').insert({ tenant_id: tenant, lead_id: ins.id, kind: 'created', note: 'Added from TagMango' })
-  return { lead_id: ins.id as string, created: true }
-}
-
-/** the course in Masters (source TagMango), added the first time its name is seen */
-async function ensureCourse(admin: SupabaseClient, tenant: string, name: string, price: number | null) {
-  const ref = name.trim().toLowerCase()
-  const { data: have } = await admin.from('products').select('id').eq('tenant_id', tenant).eq('source', 'tagmango').eq('external_ref', ref).maybeSingle()
-  if (have) return have.id as string
-  const { data: biz } = await admin.from('businesses').select('id').eq('tenant_id', tenant).eq('is_active', true).order('sort_order').limit(1)
-  if (!biz?.length) return null
-  const { data, error } = await admin
-    .from('products')
-    .insert({ tenant_id: tenant, business_id: biz[0].id, name: name.trim().slice(0, 200), price: price ?? 0, kind: 'product', category: 'Course', is_active: true, source: 'tagmango', external_ref: ref })
-    .select('id')
-    .single()
-  if (error) return null
-  return data.id as string
-}
-
-async function note(admin: SupabaseClient, tenant: string, lead: string | null, text: string) {
-  if (lead) await admin.from('lead_activities').insert({ tenant_id: tenant, lead_id: lead, kind: 'note', note: text.slice(0, 1000) })
-}
-
-async function handle(admin: SupabaseClient, row: Row, event: string, p: P) {
-  const tenant = row.tenant_id
-  const status = (pick(p, 'status', 'orderStatus') ?? '').toLowerCase()
-  const course = pick(p, 'mangoName', 'courseName', 'course.title', 'course.name', 'webinarName', 'webinar.title', 'mango.title', 'title')
-  const isOrder = event.startsWith('order.created')
-  const paid = (isOrder && (status === 'completed' || event === 'order.created.completed')) || event === 'order.recurring.created'
-  const log: P = {
-    tenant_id: tenant,
-    integration_id: row.id,
-    event: isOrder && status ? `order.${status}` : event,
-    subscriber_id: pick(p, 'subscriberId', 'userId'),
-    name: pick(p, 'name', 'subscriberName', 'user.name'),
-    email: pick(p, 'email', 'subscriberEmail', 'user.email'),
-    phone: phoneOf(p),
-    course,
-    order_id: pick(p, 'orderId', 'order._id'),
-    order_status: status || null,
-    amount: num(p.amountPayable ?? p.amount),
-    payload: p,
+  const importRows = async (kind: string, rows: unknown[]) => {
+    if (!rows.length) return
+    const { data, error } = await admin.rpc('tagmango_import', { p_tenant: row.tenant_id, p_kind: kind, p_rows: rows })
+    if (error) throw new Error(`Saving: ${error.message}`)
+    add((data ?? {}) as P)
   }
   try {
-    const who = await ensureLead(admin, tenant, p, paid)
-    log.lead_id = who.lead_id
-    if (!who.lead_id) return { ...log, status: 'skipped', result: who.why }
-    const parts: string[] = [who.created ? (paid ? 'New student added' : 'New enquiry added') : 'Matched an existing person']
-
-    if (course) await ensureCourse(admin, tenant, course, num(p.amount))
-
-    if (paid) {
-      const orderId = pick(p, 'orderId') ?? `${log.subscriber_id}:${pick(p, 'orderTime') ?? Date.now()}`
-      const ref = `tagmango:${orderId}${event === 'order.recurring.created' ? `:${pick(p, 'renewalCount') ?? pick(p, 'orderTime') ?? ''}` : ''}`
-      const { data: had } = await admin.from('purchases').select('id').eq('tenant_id', tenant).eq('external_ref', ref).maybeSingle()
-      if (had) {
-        log.purchase_id = had.id
-        parts.push('purchase already saved')
-      } else {
-        const { data: lead } = await admin.from('leads').select('business_id').eq('id', who.lead_id).single()
-        const productId = course ? await ensureCourse(admin, tenant, course, num(p.amount)) : null
-        const total = num(p.amountPayable) ?? num(p.amount) ?? 0
-        const day = istDay(pick(p, 'orderTime'))
-        const { data: pur, error } = await admin
-          .from('purchases')
-          .insert({
-            tenant_id: tenant,
-            business_id: lead!.business_id,
-            lead_id: who.lead_id,
-            product_id: productId,
-            name: (course ?? 'TagMango purchase').slice(0, 200),
-            price: num(p.amount) ?? total,
-            gst_amount: num(p.gst) ?? 0,
-            total_amount: total,
-            purchase_date: day,
-            status: 'active',
-            notes: [`TagMango order ${orderId}`, s(p.coupon) ? `coupon ${p.coupon}` : null, s(p.affiliateName) ? `affiliate ${p.affiliateName}` : null, event === 'order.recurring.created' ? 'renewal' : null].filter(Boolean).join(' · '),
-            external_ref: ref,
+    while (Date.now() - started < RUN_MS) {
+      if (s.phase === 'mango') {
+        // every course (mango), on one page
+        const list = (await tm(row, 'GET', '/api/v1/external/mangos?limit=1000&page=1')) as P[]
+        await importRows('mango', Array.isArray(list) ? list : [])
+        s.phase = 'tx'
+        s.page = 1
+      } else if (s.phase === 'tx') {
+        const body: P = { page: s.page ?? 1, limit: PAGE }
+        if (s.from) Object.assign(body, { startDate: s.from, endDate: now.toISOString() })
+        const r = (await tm(row, 'POST', '/api/v1/external/transactions', body)) as { data?: P[]; total?: number; hasNext?: boolean }
+        const data = r?.data ?? []
+        if ((s.page ?? 1) === 1 && r?.total != null) s.totals = { ...s.totals, tx: Number(r.total) }
+        await importRows('tx', data)
+        s.done = { ...s.done, tx: (s.done?.tx ?? 0) + data.length }
+        if (!r?.hasNext || !data.length) {
+          s.phase = 'free'
+          s.page = 1
+        } else s.page = (s.page ?? 1) + 1
+      } else if (s.phase === 'free') {
+        const q = new URLSearchParams({ page: String(s.page ?? 1), limit: String(PAGE) })
+        // TagMango allows at most 366 days in one window
+        if (s.from) {
+          q.set('signedUpAfter', s.from)
+          q.set('signedUpBefore', now.toISOString())
+        }
+        const r = (await tm(row, 'GET', `/api/v1/external/subscribers/free?${q}`)) as { data?: P[]; total?: number }
+        const data = r?.data ?? []
+        if ((s.page ?? 1) === 1 && r?.total != null) s.totals = { ...s.totals, free: Number(r.total) }
+        await importRows('free', data)
+        s.done = { ...s.done, free: (s.done?.free ?? 0) + data.length }
+        if (data.length < PAGE) {
+          // pass finished
+          const first = !s.imported
+          const st = s.stats ?? { people: 0, purchases: 0, courses: 0, skipped: 0 }
+          await admin.from('tagmango_events').insert({
+            tenant_id: row.tenant_id,
+            integration_id: row.id,
+            event: first ? 'import' : 'sync',
+            status: 'ok',
+            result: `${first ? 'Import finished' : 'Refreshed'}: ${s.done?.tx ?? 0} transactions and ${s.done?.free ?? 0} sign-ups read · ${st.people} new people · ${st.purchases} new purchases · ${st.courses} new courses${st.skipped ? ` · ${st.skipped} skipped (no phone)` : ''}`,
+            amount: null,
+            payload: { totals: s.totals, done: s.done, stats: st, from: s.from ?? null },
           })
-          .select('id')
-          .single()
-        if (error) throw new Error(`Saving the purchase: ${error.message}`)
-        log.purchase_id = pur.id
-        if (total > 0) await admin.from('purchase_payments').insert({ tenant_id: tenant, purchase_id: pur.id, label: 'TagMango', amount: total, paid_on: day, status: 'paid', note: `TagMango order ${orderId}` })
-        // a buyer is a Student: mark the person closed
-        await admin.from('leads').update({ temperature: 'closed' }).eq('id', who.lead_id).neq('temperature', 'closed')
-        parts.push(`purchase of ${course ?? 'a course'} saved (₹${total})`)
-      }
-      await note(admin, tenant, who.lead_id, `TagMango: bought ${course ?? 'a course'}${log.amount != null ? ` · ₹${log.amount}` : ''}`)
-    } else if (isOrder) {
-      await note(admin, tenant, who.lead_id, `TagMango: order ${status || 'update'} for ${course ?? 'a course'}${log.amount != null ? ` · ₹${log.amount}` : ''}`)
-      parts.push(status === 'failed' ? 'payment failed (stays an enquiry)' : 'checkout started (stays an enquiry)')
-    } else if (event === 'order.refund.initiated') {
-      await note(admin, tenant, who.lead_id, `TagMango: refund started for ${course ?? 'a course'}`)
-      parts.push('refund noted')
-    } else if (event.startsWith('course.')) {
-      const pct = pick(p, 'progress', 'percentage', 'completion')
-      await note(admin, tenant, who.lead_id, `TagMango: ${course ?? 'course'} ${event === 'course.progress' ? `progress ${pct ?? ''}%` : 'completed'}`)
-      parts.push('course progress noted')
-    } else if (event === 'webinar.attended') {
-      await note(admin, tenant, who.lead_id, `TagMango: attended ${course ?? 'a webinar'}`)
-      parts.push('attendance noted')
-    } else if (event === 'subscription.expired') {
-      await note(admin, tenant, who.lead_id, `TagMango: ${course ?? 'subscription'} expired`)
-      parts.push('expiry noted')
-    } else {
-      await note(admin, tenant, who.lead_id, `TagMango: ${event.replace(/[.-]/g, ' ')}${course ? ` · ${course}` : ''}`)
+          s = { ...s, phase: 'idle', page: 1, imported: true, last_done_at: new Date().toISOString() }
+          break
+        }
+        s.page = (s.page ?? 1) + 1
+      } else break
+      // progress after each page, so the next run carries on
+      row.config.sync = s
+      await save(admin, row, { sync: s, last_sync_at: new Date().toISOString() })
     }
-    return { ...log, status: 'ok', result: parts.join(' · ') }
+    s.locked_until = undefined
+    row.config.sync = s
+    await save(admin, row, { sync: s, last_sync_at: new Date().toISOString() }, { status: 'connected', last_error: null })
+    return { ok: true, phase: s.phase, done: s.done, totals: s.totals }
   } catch (e) {
-    return { ...log, status: 'error', result: (e as Error).message.slice(0, 500) }
+    const msg = (e as Error).message.slice(0, 400)
+    s.locked_until = undefined
+    row.config.sync = s
+    await save(admin, row, { sync: s }, { status: 'error', last_error: msg })
+    await admin.from('tagmango_events').insert({ tenant_id: row.tenant_id, integration_id: row.id, event: s.imported ? 'sync' : 'import', status: 'error', result: msg, payload: { phase: s.phase, page: s.page } })
+    return { error: msg }
   }
-}
-
-function keyOf(row: Row) {
-  const key = String(row.config.api_key ?? '').trim()
-  if (!key) throw new Error('The TagMango API key is missing.')
-  return key
-}
-
-async function register(admin: SupabaseClient, row: Row) {
-  const key = keyOf(row)
-  const hook = String(row.config.hook_key ?? '') || crypto.randomUUID().replace(/-/g, '')
-  const done = (row.config.webhooks ?? {}) as Record<string, string>
-  const out: Record<string, string> = { ...done }
-  const errors: string[] = []
-  for (const ev of EVENTS) {
-    if (done[ev] && !done[ev].startsWith('error')) continue
-    const res = await fetch(`${BASE}/api/v1/integration/webhook/webhook`, {
-      method: 'POST',
-      headers: { accept: 'application/json', 'Content-Type': 'application/json', 'x-api-key': key },
-      body: JSON.stringify({ hookUrl: `${FN_URL}/h/${hook}/${ev}`, event: ev }),
-    })
-    const body = (await res.json().catch(() => ({}))) as P
-    if (res.ok) out[ev] = String((body.result as P)?.data ?? 'ok')
-    else {
-      // TagMango answers 500 (not 401) when it doesn't know the key
-      const msg = res.status === 500 || res.status === 401 ? 'TagMango didn’t accept the API key. Copy it again from TagMango → Automation → Platform Integrations.' : `${res.status} ${String(body.message ?? '')}`.trim()
-      out[ev] = `error: ${msg}`
-      errors.push(`${ev}: ${msg}`)
-    }
-  }
-  const ok = EVENTS.filter((e) => out[e] && !out[e].startsWith('error')).length
-  await admin
-    .from('integrations')
-    .update({
-      status: ok ? 'connected' : 'error',
-      last_error: errors.length ? [...new Set(errors.map((x) => x.replace(/^[^:]+: /, '')))].join(' | ').slice(0, 500) : null,
-      config: { ...row.config, hook_key: hook, webhooks: out, registered_at: new Date().toISOString() },
-    })
-    .eq('id', row.id)
-  return { ok, total: EVENTS.length, errors }
 }
 
 Deno.serve(async (req) => {
@@ -258,39 +178,31 @@ Deno.serve(async (req) => {
   const admin = createClient(Deno.env.get('SUPABASE_URL')!, Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!, { auth: { persistSession: false } })
   const url = new URL(req.url)
 
-  // ---- from TagMango ----
-  // /functions/v1/tagmango/h/<hook>/<event> (older: ?hook=…&event=…)
+  // ---- TagMango webhooks (kept for Platform Integrations keys) ----
   const seg = url.pathname.split('/').filter(Boolean)
   const at = seg.indexOf('h')
-  const hook = at >= 0 ? seg[at + 1] : url.searchParams.get('hook')
-  const pathEvent = at >= 0 ? seg[at + 2] : null
-  if (hook) {
-    const { data: row } = await admin.from('integrations').select('id, tenant_id, config, is_enabled').eq('provider', 'tagmango').eq('config->>hook_key', hook).maybeSingle()
+  if (at >= 0 && seg[at + 1]) {
+    const { data: row } = await admin.from('integrations').select('id, tenant_id').eq('provider', 'tagmango').eq('config->>hook_key', seg[at + 1]).maybeSingle()
     if (!row) return json({ ok: false }, 404)
     const p = (await req.json().catch(() => ({}))) as P
-    const event = pathEvent ?? url.searchParams.get('event') ?? s(p.event) ?? s(p.type) ?? 'unknown'
-    if (!row.is_enabled) {
-      await admin.from('tagmango_events').insert({ tenant_id: row.tenant_id, integration_id: row.id, event, status: 'skipped', result: 'TagMango is paused in System Connections', payload: p })
-      return json({ ok: true })
-    }
-    const rec = await handle(admin, row as Row, event, p)
-    await admin.from('tagmango_events').insert(rec)
-    await admin.from('integrations').update({ config: { ...(row as Row).config, last_event_at: new Date().toISOString() } }).eq('id', row.id)
-    // TagMango only needs a quick 200
+    await admin.from('tagmango_events').insert({ tenant_id: row.tenant_id, integration_id: row.id, event: seg[at + 2] ?? 'webhook', status: 'skipped', result: 'Received; students and purchases come from the 15-minute sync.', payload: p })
     return json({ ok: true })
   }
 
   const b = (await req.json().catch(() => ({}))) as P
 
-  // ---- setup checks (server only) ----
+  // ---- every minute ----
   const cron = req.headers.get('x-cron-secret')
   if (cron) {
     const { data: secret } = await admin.rpc('workflow_cron_secret')
     if (!secret || cron !== secret) return fail('Not allowed', 401)
-    const { data: row } = await admin.from('integrations').select('id, tenant_id, config, is_enabled').eq('id', String(b.id ?? '')).eq('provider', 'tagmango').maybeSingle()
-    if (!row) return fail('Not found', 404)
-    if (b.action === 'register') return json(await register(admin, row as Row))
-    return fail('Unknown action')
+    const { data } = await admin.from('integrations').select('id, tenant_id, config, is_enabled').eq('provider', 'tagmango').eq('is_enabled', true)
+    const out = []
+    for (const r of (data ?? []) as Row[]) {
+      if (!hostOf(r) || !r.config.api_key) continue
+      out.push({ id: r.id, ...(await run(admin, r, b.force === true)) })
+    }
+    return json({ ok: true, runs: out })
   }
 
   // ---- from the app ----
@@ -299,18 +211,42 @@ Deno.serve(async (req) => {
   })
   const { data: me } = await asCaller.auth.getUser()
   if (!me.user) return fail('Please log in again.', 401)
-  if (b.action === 'register') {
-    // only people who manage System Connections can see this row
-    const { data: ok } = await asCaller.from('integrations').select('id').eq('id', String(b.id ?? '')).eq('provider', 'tagmango').maybeSingle()
-    if (!ok) return fail('TagMango isn’t connected.', 404)
-    const { data: row } = await admin.from('integrations').select('id, tenant_id, config, is_enabled').eq('id', ok.id).single()
+
+  // the connection, if the caller manages System Connections (row security decides)
+  const mine = async (q: { id?: string; tenant?: string }) => {
+    let sel = asCaller.from('integrations').select('id').eq('provider', 'tagmango')
+    sel = q.id ? sel.eq('id', q.id) : sel.eq('tenant_id', q.tenant ?? '')
+    const { data: ok } = await sel.maybeSingle()
+    if (!ok) return null
+    const { data } = await admin.from('integrations').select('id, tenant_id, config, is_enabled').eq('id', ok.id).single()
+    return data as Row
+  }
+
+  if (b.action === 'test') {
+    const row = await mine({ id: String(b.id ?? '') })
+    if (!row) return fail('TagMango isn’t connected.', 404)
     try {
-      const r = await register(admin, row as Row)
-      if (!r.ok) return fail(r.errors[0]?.replace(/^[^:]+: /, '') ?? 'TagMango refused.')
-      return json(r)
+      const r = (await tm(row, 'GET', '/api/v1/external/courses?limit=1&page=1')) as { total?: number }
+      // a new key / address: start over with the import
+      const s: Sync = { ...(row.config.sync ?? {}), phase: 'idle', locked_until: undefined }
+      row.config.sync = s
+      await save(admin, row, { sync: s, checked_at: new Date().toISOString(), whitelabel_host: hostOf(row) }, { status: 'connected', last_error: null })
+      // start straight away (in the background); the cron carries on every minute
+      // deno-lint-ignore no-explicit-any
+      ;(globalThis as any).EdgeRuntime?.waitUntil?.(run(admin, row, true))
+      return json({ ok: true, courses: r?.total ?? null })
     } catch (e) {
+      await admin.from('integrations').update({ status: 'error', last_error: (e as Error).message }).eq('id', row.id)
       return fail((e as Error).message)
     }
+  }
+  if (b.action === 'sync') {
+    const row = await mine({ tenant: String(b.tenant_id ?? '') })
+    if (!row) return fail('TagMango isn’t connected.', 404)
+    if (!row.is_enabled) return fail('TagMango is paused in System Connections.')
+    const r = await run(admin, row, true)
+    if ('error' in r && r.error) return fail(String(r.error))
+    return json(r)
   }
   return fail('Unknown action')
 })
