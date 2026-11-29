@@ -7,3 +7,5 @@ create index if not exists leads_tenant_phone10 on public.leads (tenant_id, righ
 create index if not exists leads_tenant_email_lower on public.leads (tenant_id, lower(email));
 -- Every minute (the function runs the import, then a refresh every 15 minutes):
 -- select cron.schedule('tagmango-sync', '* * * * *', 'select private.kick_tagmango() where exists (select 1 from public.integrations where provider = ''tagmango'' and is_enabled and coalesce(config->>''whitelabel_host'', '''') <> '''')');
+-- 29 Nov: private.tm_lead also moves an existing TagMango person's created_at back to their earliest TagMango date
+-- (the import reads newest first).
