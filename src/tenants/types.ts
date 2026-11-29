@@ -57,16 +57,18 @@ export function isValidHexColor(value: string) {
   return /^#[0-9a-fA-F]{6}$/.test(value)
 }
 
-export type WhatsAppProvider = 'wati' | 'dovesoft' | 'aisensy' | 'meta'
+export type WhatsAppProvider = 'wati' | 'interakt' | 'dovesoft' | 'aisensy' | 'meta'
 export const WHATSAPP_PROVIDERS: { key: WhatsAppProvider; label: string; description: string }[] = [
   { key: 'wati', label: 'WATI', description: 'API endpoint + access token from WATI → API Docs' },
+  { key: 'interakt', label: 'Interakt', description: 'Secret key from Interakt → Settings → Developer Setting' },
   { key: 'dovesoft', label: 'Dovesoft', description: 'API key + WhatsApp number from Dovesoft' },
   { key: 'aisensy', label: 'AiSensy', description: 'API key from AiSensy → Manage → API key' },
   { key: 'meta', label: 'Meta (Cloud API)', description: 'Phone number ID + permanent access token from Meta Business' },
 ]
 
-export type OtherConnection = 'facebook_ads' | 'callyzer' | 'zoom' | 'voice_call' | 'perisclaw' | 'razorpay' | 'google_ads' | 'gemini' | 'hellorix' | 'claude'
+export type OtherConnection = 'tagmango' | 'facebook_ads' | 'callyzer' | 'zoom' | 'voice_call' | 'perisclaw' | 'razorpay' | 'google_ads' | 'gemini' | 'hellorix' | 'claude'
 export const OTHER_CONNECTIONS: { key: OtherConnection; label: string; description: string }[] = [
+  { key: 'tagmango', label: 'TagMango', description: 'Courses, students and purchases from TagMango (API key + white-label host)' },
   { key: 'facebook_ads', label: 'Facebook Ads account', description: 'Ad spend and results per campaign, Facebook lead forms' },
   { key: 'callyzer', label: 'Callyzer', description: 'Call logs from the team’s phones, matched to leads' },
   { key: 'zoom', label: 'Zoom', description: 'Webinars and meetings from the calendar, attendance' },
