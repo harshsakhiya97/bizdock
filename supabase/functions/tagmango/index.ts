@@ -11,6 +11,9 @@
 //   POST { action: 'cron' } + x-cron-secret       every minute (pg_cron): runs the import / the 15-minute refresh when due
 //   POST { action: 'test', id }                   from the app (System Connections): check the key and address, start the import
 //   POST { action: 'sync', tenant_id }            from the app: refresh now
+//   POST { action: 'push', purchase_id }          from the app: a course attached in the CRM (paid offline / Razorpay)
+//                                                 is ordered on TagMango too (find / create the user, then an external
+//                                                 subscription with transactionId crm-<purchase id>), so the student sees it
 //   POST /tagmango/h/<hook key>/<event>           TagMango webhooks (only with a Platform Integrations key; not used for pulling)
 import { createClient, type SupabaseClient } from 'npm:@supabase/supabase-js@2.49.4'
 
@@ -62,6 +65,25 @@ async function tm(row: Row, method: 'GET' | 'POST', path: string, body?: unknown
   if (res.status === 403) throw new Error(`TagMango refused: ${String(d.message ?? 'this key or address isn’t allowed')}`)
   if (!res.ok || d.success === false) throw new Error(`TagMango: ${String(d.message ?? d.result ?? res.status)}`)
   return d.result as unknown
+}
+
+/** a call whose TagMango error code matters (e.g. ALREADY_SUBSCRIBED); returns the result (or the body when not wrapped) */
+async function tmCall(row: Row, path: string, body: unknown) {
+  const key = String(row.config.api_key ?? '').trim().replace(/^Bearer\s+/i, '')
+  const host = hostOf(row)
+  if (!key || !host) throw Object.assign(new Error('TagMango isn’t fully connected (API key and dashboard address).'), { code: 'NOT_CONNECTED' })
+  const res = await fetch(`${BASE}${path}`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${key}`, 'x-whitelabel-host': host, accept: 'application/json', 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  })
+  const d = (await res.json().catch(() => ({}))) as P
+  if (!res.ok || d.success === false) {
+    const code = String(d.errorCode ?? d.type ?? res.status)
+    const msg = String(d.message ?? (typeof d.result === 'string' ? d.result : '') ?? '') || `error ${res.status}`
+    throw Object.assign(new Error(`TagMango: ${msg}`), { code })
+  }
+  return (d.result && typeof d.result === 'object' ? d.result : d) as P
 }
 
 const save = (admin: SupabaseClient, row: Row, patch: Partial<Row['config']>, extra: P = {}) =>
@@ -247,6 +269,70 @@ Deno.serve(async (req) => {
     const r = await run(admin, row, true)
     if ('error' in r && r.error) return fail(String(r.error))
     return json(r)
+  }
+  if (b.action === 'push') {
+    const pid = String(b.purchase_id ?? '')
+    // only someone who can see this purchase (row security) may send it
+    const { data: seen } = await asCaller.from('purchases').select('id').eq('id', pid).maybeSingle()
+    if (!seen) return fail('Purchase not found.', 404)
+    const { data: pu } = await admin
+      .from('purchases')
+      .select('id, tenant_id, name, total_amount, paid_amount, tm_status, leads(first_name, last_name, phone, email), products(external_ref, source)')
+      .eq('id', pid)
+      .single()
+    const p = pu as unknown as { id: string; tenant_id: string; name: string; total_amount: number; paid_amount: number; tm_status: string | null; leads: { first_name: string; last_name: string | null; phone: string | null; email: string | null } | null; products: { external_ref: string | null; source: string | null } | null }
+    if (p.tm_status === 'sent') return json({ ok: true, already: true })
+    const mango = p.products?.source === 'tagmango' ? p.products.external_ref : null
+    if (!mango) return fail('This course isn’t a TagMango course, so it can’t be ordered on TagMango.')
+    const { data: r0 } = await admin.from('integrations').select('id, tenant_id, config, is_enabled').eq('tenant_id', p.tenant_id).eq('provider', 'tagmango').maybeSingle()
+    const row = r0 as Row | null
+    if (!row || !row.is_enabled) return fail('TagMango isn’t connected (System Connections → TagMango).')
+    const mark = (patch: P) => admin.from('purchases').update({ ...patch, tm_pushed_at: new Date().toISOString() }).eq('id', p.id)
+    await mark({ tm_status: 'sending', tm_error: null })
+    const log = (status: string, result: string, payload: P) =>
+      admin.from('tagmango_events').insert({ tenant_id: row.tenant_id, integration_id: row.id, event: 'order', status, result, payload })
+    try {
+      const l = p.leads
+      let digits = String(l?.phone ?? '').replace(/\D/g, '')
+      if (digits.length === 12 && digits.startsWith('91')) digits = digits.slice(2)
+      if (!digits && !l?.email) throw Object.assign(new Error('The lead has no phone or email, which TagMango needs.'), { code: 'NO_CONTACT' })
+      const user = await tmCall(row, '/api/v1/external/users', {
+        name: [l?.first_name, l?.last_name].filter(Boolean).join(' ') || 'Student',
+        ...(l?.email ? { email: l.email } : {}),
+        ...(digits ? { phone: Number(digits.slice(-10)) } : {}),
+        country: 'IN',
+      })
+      const userId = String(user._id ?? user.id ?? '')
+      if (!userId) throw new Error('TagMango didn’t return the user.')
+      let sub: P = {}
+      let note = ''
+      try {
+        sub = await tmCall(row, '/api/v1/external/subscriptions', {
+          userId,
+          mangoId: mango,
+          amount: Math.max(0, Number(p.total_amount) || 0),
+          currency: 'INR',
+          transactionId: `crm-${p.id}`,
+          customFields: { crm_purchase_id: p.id },
+        })
+      } catch (e) {
+        const code = (e as { code?: string }).code
+        // already has the course / this order was sent before: nothing more to do on TagMango
+        if (code === 'ALREADY_SUBSCRIBED' || code === 'DUPLICATE_TRANSACTION') note = (e as Error).message
+        else throw e
+      }
+      const order = (sub.order ?? {}) as P
+      await mark({ tm_status: 'sent', tm_error: note || null, tm_user_id: userId, tm_subscription_id: sub._id ? String(sub._id) : null, tm_order_id: order._id ? String(order._id) : null })
+      await log('ok', note || `Ordered on TagMango: ${p.name}`, { purchase_id: p.id, user_id: userId, subscription: sub._id ?? null })
+      return json({ ok: true, note: note || null })
+    } catch (e) {
+      const msg = (e as Error).message.slice(0, 400)
+      const code = (e as { code?: string }).code
+      const why = code === 'USER_ADD_CUSTOMERS_ENTITLEMENT_REQUIRED' ? 'TagMango’s plan doesn’t allow adding customers through the API. Add this order in the TagMango dashboard; the sync links it here.' : msg
+      await mark({ tm_status: 'failed', tm_error: why })
+      await log('error', why, { purchase_id: p.id, code: code ?? null })
+      return fail(why)
+    }
   }
   return fail('Unknown action')
 })
