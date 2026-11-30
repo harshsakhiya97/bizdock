@@ -13,6 +13,26 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.44',
+    date: '2026-11-30',
+    title: 'Workflows for existing and new leads, any purchase makes a Student, times on lists, This month by default',
+    summary: 'Workflows can start for the leads you already have (bought a course or not), for every new lead, or before / after a webinar; a ₹0 course also makes a Student; Students and Leads show the time; date filters start at This month.',
+    new: [
+      'New workflow → Existing leads (Purchased any course / Not purchased any course): build it, turn it On, then Start on the trigger box; each lead gets it once.',
+      'New workflow → New leads: runs for every lead added from now on (by hand, import, the TagMango sync or a form).',
+      'New workflow → Webinar: before it starts or after it ends.',
+      'Students and Leads lists: the date with the time (purchase time from TagMango).',
+    ],
+    improved: [
+      'Any purchase, even ₹0, makes the lead a Student with the category Closed.',
+      'Date filters start at This month everywhere (Follow-ups keep All dates).',
+      'Lead details: Lead date and TagMango ID in Lead Information; no Purpose, Role, Business or Source & Form Submissions.',
+      'Numbers from outside India (e.g. +971) open and save as they are.',
+      'AI summary shows the real reason when it fails.',
+      'Login page without the version number.',
+    ],
+  },
+  {
     version: '0.43',
     date: '2026-11-30',
     title: 'Manifest Anything: Leads & Students from TagMango, team KRAs, invoices, course orders to TagMango',
