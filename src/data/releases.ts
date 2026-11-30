@@ -23,6 +23,7 @@ export const releases: Release[] = [
     ],
     improved: [
       'Recording: Summary renamed AI Summary.',
+      'Notes and AI summaries show their bullet dots / numbers (also on the shareable link).',
     ],
   },
   {
