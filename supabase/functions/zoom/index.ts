@@ -261,7 +261,7 @@ async function syncMeeting(admin: SupabaseClient, id: string) {
   if (!a) return { skipped: true }
   const who = [m.lead?.first_name, m.lead?.last_name].filter(Boolean).join(' ') || 'guest'
   // a team (internal) meeting: its title
-  const topic = m.kind === 'team' ? String(m.title || 'Team meeting') : `Meeting with ${who}`
+  const topic = m.kind === 'team' ? String(m.title || 'Team meeting') : m.title ? String(m.title) : `Meeting with ${who}`
   try {
     const z = await upsertZoom(a, 'meeting', m.zoom_meeting_id, topic, m.meeting_date, m.start_time, m.end_time)
     await admin
