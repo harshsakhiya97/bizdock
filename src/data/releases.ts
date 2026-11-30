@@ -13,6 +13,27 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.43',
+    date: '2026-11-30',
+    title: 'Manifest Anything: Leads & Students from TagMango, team KRAs, invoices, course orders to TagMango',
+    summary: 'The first Manifest Anything release: leads and students from TagMango, Inner Circle, webinars, invoices and payments, team performance with KRAs, and courses sold in the CRM ordered on TagMango too.',
+    new: [
+      'Students menu: Leads (not bought yet), Students (paid), Inner Circle (yearly members), Webinars (list and calendar) and Follow-ups. Search by name, phone, email, city or TagMango user ID.',
+      'TagMango sync every 15 minutes: courses, purchases and sign-ups. A person already in the CRM gets their TagMango ID and email filled in.',
+      'New purchase: Course or Webinar. A course costs the same as on TagMango and can’t be changed; one payment part for the whole amount to start with. A new course purchase is ordered on TagMango too, so the student sees it in their TagMango panel (status and Retry on the Purchases tab).',
+      'A lead who pays becomes a Student with the category Closed.',
+      'Billing: Invoices (printable, Tally layout) and Payments (several payments per invoice), plus Razorpay for direct payments.',
+      'Team: Performance (My Performance, Team Dashboard, Scorecards, Follow-ups), Team Members with an org chart (add a role under a role, View KRAs), Teams & Roles with KRAs per role, Tasks (KRA on add-on tasks, optional proof file, overdue highlighted), Requests and Attendance.',
+      'AI Insights button on every page.',
+    ],
+    improved: [
+      'Invoices: Billed and Collected shown apart; paying students count only those who paid.',
+      'Stat cards turn maroon on hover; scrollbars and fonts match the Manifest Anything look.',
+      'TagMango course prices kept to the paisa, so totals match TagMango (₹1,999, not ₹1,998.92).',
+    ],
+    fixed: ['Occasional “statement timeout”: the scheduler’s old run history (over half the database) is cleared, and only the last 2 days are kept.'],
+  },
+  {
     version: '0.42',
     date: '2026-11-28',
     title: 'Owner dashboard, AI Insights, campaign tables with budgets, Hinglish call transcripts',
