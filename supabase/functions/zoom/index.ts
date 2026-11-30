@@ -564,7 +564,13 @@ async function findRecording(admin: SupabaseClient, kind: 'meeting' | 'event', i
   const { data: row } = await admin.from(table).select('*').eq('id', id).maybeSingle()
   const zoomId = kind === 'meeting' ? row?.zoom_meeting_id : row?.zoom_webinar_id
   if (!row || !zoomId) return { found: false }
-  await admin.from(table).update({ rec_checked_at: new Date().toISOString() }).eq('id', id)
+  const checkedAt = new Date().toISOString()
+  // what Zoom said, kept on the meeting / event for the Recording tab
+  const say = async (r: { found: boolean; note?: string }, state: string) => {
+    await admin.from(table).update({ rec_checked_at: checkedAt, rec_state: state }).eq('id', id)
+    return r
+  }
+  await admin.from(table).update({ rec_checked_at: checkedAt }).eq('id', id)
   const a = await loadAccount(admin, row.zoom_account_id)
   if (!a) return { found: false }
   let rec: Row
@@ -572,13 +578,14 @@ async function findRecording(admin: SupabaseClient, kind: 'meeting' | 'event', i
     rec = await zoom(a, 'GET', `/meetings/${zoomId}/recordings`)
   } catch (e) {
     // 3301: no recording (not recorded, or not cloud recording)
-    if (e instanceof ZoomError && (e.status === 404 || e.code === 3301)) return { found: false, note: 'Recording: none on Zoom (was cloud recording on?).' }
-    return { found: false, note: `Recording: ${(e as Error).message}` }
+    if (e instanceof ZoomError && (e.status === 404 || e.code === 3301)) return say({ found: false, note: 'Recording: none on Zoom (was cloud recording on?).' }, 'none')
+    return say({ found: false, note: `Recording: ${(e as Error).message}` }, 'error')
   }
   const files = ((rec.recording_files as Row[]) ?? []).filter((f) => f.download_url)
   const media = files.filter((f) => f.file_type === 'MP4' || f.file_type === 'M4A')
-  if (!media.length) return { found: false, note: 'Recording: none on Zoom yet.' }
-  if (media.some((f) => f.status && f.status !== 'completed')) return { found: false, note: 'Recording: Zoom is still processing it.' }
+  if (!media.length) return say({ found: false, note: 'Recording: none on Zoom yet.' }, 'none')
+  if (media.some((f) => f.status && f.status !== 'completed')) return say({ found: false, note: 'Recording: Zoom is still processing it.' }, 'processing')
+  await admin.from(table).update({ rec_state: 'ready' }).eq('id', id)
   const uuid = String(rec.uuid ?? `${zoomId}-${rec.start_time ?? ''}`)
   const { data: have } = await admin.from('meeting_recordings').select('id').eq('tenant_id', row.tenant_id).eq('zoom_uuid', uuid).maybeSingle()
   if (have) return { found: true }
