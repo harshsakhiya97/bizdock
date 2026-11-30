@@ -13,6 +13,18 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.46',
+    date: '2026-11-30',
+    title: 'Billing → Purchases, column sorting, bigger pages, Export CSV everywhere',
+    summary: 'A new Purchases list under Billing, every table sorts by its columns, up to 10,000 rows per page, and every list can be exported to CSV with a Sr. No. column.',
+    new: [
+      'Billing → Purchases: every purchase in one list, of two kinds: Paid (on TagMango) and Manually attached (given on TagMango, or added from a lead in the CRM and synced to TagMango).',
+      'Click a column heading to sort any table; click again to reverse.',
+      'Export CSV on every list page; the file starts with a Sr. No. column.',
+    ],
+    improved: ['Rows per page: 500, 1,000, 5,000 and 10,000 added.'],
+  },
+  {
     version: '0.45',
     date: '2026-11-30',
     title: 'Existing leads workflows by course',
