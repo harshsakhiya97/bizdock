@@ -5,6 +5,7 @@
 //   courses (mangoes)        → Masters → Courses (source TagMango)
 //   transactions (paid)      → the person is a Student, with the purchase and its payment (refunds marked)
 //   free sign-ups / no-pay   → the person is an Enquiry
+//   access given by hand     → manualactive / manualexpired on the dashboard: a ₹0 course "Given on TagMango" (every 6 hours)
 // First everything (the import), then every 15 minutes what changed in the last day. Each run is logged in
 // tagmango_events (System Connections → TagMango → Logs). Rows are saved by public.tagmango_import (in the database).
 //
@@ -194,6 +195,89 @@ async function run(admin: SupabaseClient, row: Row, force = false) {
   }
 }
 
+type Manual = { at?: string; queue?: { uid: string; c: P }[]; locked_until?: string; stats?: { people: number; purchases: number; courses: number } }
+const MANUAL_EVERY_H = 6
+
+/** access given by hand on the TagMango dashboard (manualactive / manualexpired): there's no payment order, so it's
+ *  saved as a ₹0 course "Given on TagMango". The list of such people (all, cheap), then each one still missing a
+ *  course in the CRM (their own subscriptions, a few per run). */
+async function manualRun(admin: SupabaseClient, row: Row, force = false) {
+  let m: Manual = { ...((row.config.manual as Manual | undefined) ?? {}) }
+  if (m.locked_until && Date.parse(m.locked_until) > Date.now()) return { busy: true }
+  if (!m.queue?.length) {
+    if (!force && m.at && Date.now() - Date.parse(m.at) < MANUAL_EVERY_H * 3_600_000) return { idle: true }
+    let creator = String(row.config.creator_id ?? '')
+    if (!creator) {
+      const list = (await tm(row, 'GET', '/api/v1/external/mangos?limit=1&page=1')) as P[]
+      creator = String((Array.isArray(list) ? list[0]?.creator : '') ?? '')
+      if (!creator) return { error: 'TagMango creator id not found' }
+      row.config.creator_id = creator
+    }
+    const people = (await tm(row, 'GET', `/api/v1/external/subscriptions/subscribers-by-creator/${creator}?statuses=manualactive,manualexpired`)) as P[]
+    const list = Array.isArray(people) ? people : []
+    const pairs = list.flatMap((p) => ((p.subscribedMangoes ?? []) as string[]).map((mango) => ({ uid: String(p._id), mango })))
+    const { data: missing, error } = await admin.rpc('tagmango_manual_missing', { p_tenant: row.tenant_id, p_pairs: pairs })
+    if (error) return { error: error.message }
+    const need = new Set((missing ?? []) as string[])
+    m = {
+      ...m,
+      queue: list
+        .filter((p) => need.has(String(p._id)))
+        .map((p) => ({ uid: String(p._id), c: { _id: p._id, name: p.name, email: p.email, phone: p.phone, dialCode: p.dialCode, country: p.country } })),
+      stats: { people: 0, purchases: 0, courses: 0 },
+    }
+  }
+  const started = Date.now()
+  m.locked_until = new Date(Date.now() + 60_000).toISOString()
+  await save(admin, row, { manual: m, creator_id: row.config.creator_id })
+  let err: string | null = null
+  try {
+    while ((m.queue ?? []).length && Date.now() - started < 35_000) {
+      const q = m.queue![0]
+      const subs = (await tm(row, 'GET', `/api/v1/external/subscriptions/${q.uid}?statuses=manualactive,manualexpired&limit=100&page=1`)) as P[]
+      const rows = (Array.isArray(subs) ? subs : [])
+        .filter((x) => x.mango && (x.status === 'manualactive' || x.status === 'manualexpired'))
+        .map((x) => ({
+          customer: q.c,
+          mango_id: (x.mango as P)._id,
+          mango_title: (x.mango as P).title,
+          status: x.status,
+          at: x.subscribedAt ?? x.createdAt ?? null,
+          expired_at: x.expiredAt ?? null,
+        }))
+      if (rows.length) {
+        const { data, error } = await admin.rpc('tagmango_import', { p_tenant: row.tenant_id, p_kind: 'manual', p_rows: rows })
+        if (error) throw new Error(`Saving: ${error.message}`)
+        const r = (data ?? {}) as P
+        m.stats = {
+          people: (m.stats?.people ?? 0) + Number(r.new_people ?? 0),
+          purchases: (m.stats?.purchases ?? 0) + Number(r.new_purchases ?? 0),
+          courses: (m.stats?.courses ?? 0) + Number(r.new_courses ?? 0),
+        }
+      }
+      m.queue!.shift()
+    }
+    if (!(m.queue ?? []).length) {
+      m.at = new Date().toISOString()
+      const st = m.stats ?? { people: 0, purchases: 0, courses: 0 }
+      await admin.from('tagmango_events').insert({
+        tenant_id: row.tenant_id,
+        integration_id: row.id,
+        event: 'manual',
+        status: 'ok',
+        result: `Access given on the dashboard: ${st.purchases} courses added as “Given on TagMango” (₹0) · ${st.people} new people`,
+        payload: { stats: st },
+      })
+    }
+  } catch (e) {
+    err = (e as Error).message.slice(0, 400)
+    await admin.from('tagmango_events').insert({ tenant_id: row.tenant_id, integration_id: row.id, event: 'manual', status: 'error', result: err, payload: { left: (m.queue ?? []).length } })
+  }
+  m.locked_until = undefined
+  await save(admin, row, { manual: m, creator_id: row.config.creator_id })
+  return err ? { error: err } : { done: !(m.queue ?? []).length, left: (m.queue ?? []).length }
+}
+
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: cors })
   if (req.method !== 'POST') return fail('Use POST', 405)
@@ -222,7 +306,10 @@ Deno.serve(async (req) => {
     const out = []
     for (const r of (data ?? []) as Row[]) {
       if (!hostOf(r) || !r.config.api_key) continue
-      out.push({ id: r.id, ...(await run(admin, r, b.force === true)) })
+      const res = await run(admin, r, b.force === true)
+      // nothing else to do this minute: the hand-given accesses (every 6 hours, a few people per run)
+      const manual = 'idle' in res ? await manualRun(admin, r, b.manual === true) : undefined
+      out.push({ id: r.id, ...res, ...(manual ? { manual } : {}) })
     }
     return json({ ok: true, runs: out })
   }
