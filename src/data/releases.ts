@@ -23,7 +23,7 @@ export const releases: Release[] = [
     ],
     improved: [
       'Recording: Summary renamed AI Summary.',
-      'Notes and AI summaries show their bullet dots / numbers (also on the shareable link).',
+      'Notes and AI summaries show their bullet dots / numbers (also on the shareable link); AI lines starting with “—” get the same dots.',
       'Recording transcript written by AI: speakers get names from Zoom’s attendance (instead of Speaker 1 / 2). Write again also rewrites an AI transcript; Zoom’s own transcript is kept.',
     ],
   },
