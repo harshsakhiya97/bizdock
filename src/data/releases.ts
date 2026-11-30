@@ -13,6 +13,19 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.44',
+    date: '2026-11-30',
+    title: 'Recording notes',
+    summary: 'A recording has a Notes tab for typed pointers, shown on its shareable link too; Summary is now AI Summary.',
+    new: [
+      'Recording → Notes: type notes or pointers (one per line, “-” for bullets), Save notes, Edit notes later. Anyone who can see the meeting can write them.',
+      'Shareable recording link: shows the Notes too (AI Summary / Notes / Transcript).',
+    ],
+    improved: [
+      'Recording: Summary renamed AI Summary.',
+    ],
+  },
+  {
     version: '0.43',
     date: '2026-11-30',
     title: 'Zoom: recording status and automatic No-show',
