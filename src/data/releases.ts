@@ -13,6 +13,13 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.45',
+    date: '2026-11-30',
+    title: 'Existing leads workflows by course',
+    summary: 'An Existing leads workflow can go to the buyers of one course, or to everyone who hasn’t bought it.',
+    new: ['Workflow trigger → Existing leads: Purchased / Not purchased, and Course (Any course or one course), with the number of leads it goes to.'],
+  },
+  {
     version: '0.44',
     date: '2026-11-30',
     title: 'Workflows for existing and new leads, any purchase makes a Student, times on lists, This month by default',
