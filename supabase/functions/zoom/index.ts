@@ -814,7 +814,17 @@ async function workRecording(admin: SupabaseClient, id: string, deadline: number
       const size = Number((r.audio_path ? r.audio_size : r.video_size) ?? 0)
       const gf = await toGemini(g.key, path, size, mimeOf(path))
       gfile = gf
-      const res = await geminiJson(g, [{ file_data: { mime_type: gf.mimeType ?? mimeOf(path), file_uri: gf.uri } }, { text: REC_PROMPT }], { transcript: { type: 'STRING' }, summary: { type: 'STRING' } })
+      // who was there (Zoom's attendance), so the speakers get names instead of "Speaker 1"
+      const { data: att } = await admin
+        .from('zoom_attendance')
+        .select('name')
+        .eq(r.meeting_id ? 'meeting_id' : 'event_id', r.meeting_id ?? r.event_id)
+        .limit(200)
+      const names = [...new Set(((att ?? []) as { name: string | null }[]).map((x) => String(x.name ?? '').trim()).filter((n) => n && !n.includes('@')))]
+      const who = names.length
+        ? `\n\nPeople in this meeting (from Zoom's attendance): ${names.join(', ')}. Name each speaker with one of these names whenever you can tell who is speaking — from how they are addressed ("Atul sir"), introductions, their role in the talk, or their voice staying the same through the call. Keep the same name for the same voice all through. Use "Speaker 1" / "Speaker 2" only for a voice you cannot match to anyone.`
+        : ''
+      const res = await geminiJson(g, [{ file_data: { mime_type: gf.mimeType ?? mimeOf(path), file_uri: gf.uri } }, { text: REC_PROMPT + who }], { transcript: { type: 'STRING' }, summary: { type: 'STRING' } })
       transcript = String(res.out.transcript ?? '')
       summary = String(res.out.summary ?? '')
       inTok = res.inTok
@@ -1014,7 +1024,13 @@ Deno.serve(async (req) => {
     // the caller must be able to see the recording; it's queued (the worker runs every minute)
     const { data: seen } = await asCaller.from('meeting_recordings').select('id').eq('id', String(b.id)).maybeSingle()
     if (!seen) return fail('Not found.', 404)
-    await admin.from('meeting_recordings').update({ ai_status: 'waiting', ai_tries: 0, ai_error: null, ...(b.copy ? { copy_status: 'waiting', copy_tries: 0, copy_error: null } : {}) }).eq('id', String(b.id))
+    // Write again: a transcript the AI wrote is written again too (with the attendees' names); Zoom's own transcript is kept
+    const { data: cur } = await admin.from('meeting_recordings').select('zoom_files').eq('id', String(b.id)).maybeSingle()
+    const zoomVtt = ((cur?.zoom_files ?? []) as Row[]).some((f) => f.file_type === 'TRANSCRIPT')
+    await admin
+      .from('meeting_recordings')
+      .update({ ai_status: 'waiting', ai_tries: 0, ai_error: null, ...(zoomVtt ? {} : { transcript: null }), ...(b.copy ? { copy_status: 'waiting', copy_tries: 0, copy_error: null } : {}) })
+      .eq('id', String(b.id))
     return json({ ok: true })
   }
 
