@@ -13,6 +13,19 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.43',
+    date: '2026-11-30',
+    title: 'Zoom: recording status and automatic No-show',
+    summary: 'The Recording tab says what Zoom answered at the last check (still processing, no cloud recording, ready) and when it looks again; a Zoom meeting nobody joined turns No-show by itself.',
+    new: [
+      'Zoom → Recording tab: Zoom’s answer at the last check — still processing / no cloud recording yet / ready, being copied — with the time checked and the next check.',
+      'Meetings: a Zoom meeting nobody joined (no one but the host) turns No-show by itself once Zoom’s attendance is in (at the latest 2 hours after the end).',
+    ],
+    improved: [
+      'While Zoom is still processing a recording, it is checked every 10 minutes (was 30).',
+    ],
+  },
+  {
     version: '0.42',
     date: '2026-11-28',
     title: 'Owner dashboard, AI Insights, campaign tables with budgets, Hinglish call transcripts',
