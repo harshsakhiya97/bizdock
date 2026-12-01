@@ -13,6 +13,22 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.46',
+    date: '2026-12-01',
+    title: 'Recurring meetings, Zoom registration, common join link',
+    summary: 'A meeting can repeat every week on the weekdays you pick until an end date — one Zoom recurring meeting with one common link — and can ask people to register on Zoom first. The title is required, starting as “Meeting with <lead>”.',
+    new: [
+      'Schedule meeting → Happens: Once / Recurring. Recurring: every week on the picked weekdays, from the start date until the end date (up to 50 sessions). Each session is its own meeting in the calendar, all on one Zoom recurring meeting.',
+      'A session of a recurring meeting: This session / This and following for Save, Cancel and Delete (as for webinars); Reschedule moves that session and its Zoom occurrence.',
+      'Needs registration: Zoom shows its registration form first (for a recurring meeting, for the session people pick).',
+      'Common link for a recurring meeting (…/join/<meeting-id>): opens the session that’s on now or the next one, or Zoom’s registration form. Copy link in the Zoom panel; Copy invite uses it and says “Every Saturday, 11:00 am – 11:30 am India, from … until …”.',
+      'Attendance, recording, AI summary and the shareable recording link are per session of a recurring meeting.',
+    ],
+    improved: [
+      'Meeting title: required for lead and team meetings, same placeholder and “Also the Zoom meeting’s name” hint; a lead meeting starts as “Meeting with <lead>” and follows the picked lead until you change it.',
+    ],
+  },
+  {
     version: '0.45',
     date: '2026-12-01',
     title: 'Meeting title',
