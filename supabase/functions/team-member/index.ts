@@ -2,7 +2,7 @@
 //
 //   create         add a person (new login with the default password, or an existing login)
 //   reset_password set a member's password back to the workspace default
-//   update_profile change a member's name / phone
+//   update_profile change a member's name / phone / login email
 //
 // Every action is checked with the CALLER's own permissions first: the membership row is
 // written (or touched) with the caller's token, so row security and the role-level rule
@@ -170,9 +170,23 @@ async function updateProfile(asCaller: SupabaseClient, admin: SupabaseClient, te
   const fullName = String(b.full_name ?? '').trim()
   if (!fullName) return fail('Name is required.')
   const userId = await assertCanManage(asCaller, tenantId, String(b.member_id ?? ''))
+  // a new login email (optional): only for a login that is in this workspace alone
+  const email = b.email == null ? '' : String(b.email).trim().toLowerCase()
+  if (email) {
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return fail('Enter a valid email.')
+    const { data: cur } = await admin.from('profiles').select('email').eq('id', userId).maybeSingle()
+    if ((cur?.email ?? '').toLowerCase() !== email) {
+      const { count } = await admin.from('tenant_members').select('id', { count: 'exact', head: true }).eq('user_id', userId).neq('tenant_id', tenantId)
+      if (count) return fail('This login is also used in another workspace, so its email can’t be changed here.')
+      const { data: taken } = await admin.from('profiles').select('id').eq('email', email).neq('id', userId).maybeSingle()
+      if (taken) return fail('Another login already uses this email.')
+      const { error: ae } = await admin.auth.admin.updateUserById(userId, { email, email_confirm: true })
+      if (ae) return fail(ae.message)
+    }
+  }
   const { error } = await admin
     .from('profiles')
-    .update({ full_name: fullName, phone: String(b.phone ?? '').trim() || null })
+    .update({ full_name: fullName, phone: String(b.phone ?? '').trim() || null, ...(email ? { email } : {}) })
     .eq('id', userId)
   if (error) return fail(error.message)
   return json({ ok: true })
