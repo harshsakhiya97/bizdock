@@ -166,7 +166,7 @@ const minutesBetween = (a: string, b: string) => {
 }
 
 // ---------------- create / update / delete ----------------
-async function upsertZoom(a: Account, kind: 'meeting' | 'webinar', zoomId: string | null, topic: string, date: string, start: string, end: string | null, registration = false) {
+async function upsertZoom(a: Account, kind: 'meeting' | 'webinar', zoomId: string | null, topic: string, date: string, start: string, end: string | null, registration = false, selfReg = false) {
   const body = {
     topic: topic.slice(0, 200),
     type: kind === 'webinar' ? 5 : 2,
@@ -190,7 +190,8 @@ async function upsertZoom(a: Account, kind: 'meeting' | 'webinar', zoomId: strin
               registrants_confirmation_email: false,
               auto_recording: a.cloud_record ? 'cloud' : 'none',
             }
-          : { join_before_host: true, waiting_room: false, auto_recording: a.cloud_record ? 'cloud' : 'none' },
+          : // a meeting: Zoom's own registration form when "Needs registration" is ticked (Zoom's emails on)
+            { join_before_host: true, waiting_room: false, auto_recording: a.cloud_record ? 'cloud' : 'none', ...(kind === 'meeting' ? regSettings(selfReg, false) : {}) },
   }
   /** registration form: first name and email (always), last name and phone required too */
   const questions = async (id: string) => {
@@ -212,7 +213,7 @@ async function upsertZoom(a: Account, kind: 'meeting' | 'webinar', zoomId: strin
       await zoom(a, 'PATCH', `/${base}/${zoomId}`, body)
       await questions(zoomId)
       const got = await zoom(a, 'GET', `/${base}/${zoomId}`)
-      return { id: zoomId, join_url: String(got.join_url ?? ''), start_url: String(got.start_url ?? ''), password: String(got.password ?? '') }
+      return { id: zoomId, join_url: String(got.join_url ?? ''), start_url: String(got.start_url ?? ''), password: String(got.password ?? ''), registration_url: String(got.registration_url ?? '') }
     } catch (e) {
       if (!(e instanceof ZoomError) || (e.status !== 404 && e.code !== 3001)) throw e
       // gone in Zoom (or another account) → create a new one
@@ -220,7 +221,7 @@ async function upsertZoom(a: Account, kind: 'meeting' | 'webinar', zoomId: strin
   }
   const made = await zoom(a, 'POST', `/users/${hostOf(a)}/${base}`, body)
   await questions(String(made.id))
-  return { id: String(made.id), join_url: String(made.join_url ?? ''), start_url: String(made.start_url ?? ''), password: String(made.password ?? '') }
+  return { id: String(made.id), join_url: String(made.join_url ?? ''), start_url: String(made.start_url ?? ''), password: String(made.password ?? ''), registration_url: String(made.registration_url ?? '') }
 }
 
 /** a Zoom account = a System Connections row (integrations, provider 'zoom') */
@@ -262,16 +263,116 @@ async function syncMeeting(admin: SupabaseClient, id: string) {
   const who = [m.lead?.first_name, m.lead?.last_name].filter(Boolean).join(' ') || 'guest'
   // a team (internal) meeting: its title
   const topic = m.kind === 'team' ? String(m.title || 'Team meeting') : m.title ? String(m.title) : `Meeting with ${who}`
+  if (m.series_id) return await syncSeries(admin, a, m, topic)
   try {
-    const z = await upsertZoom(a, 'meeting', m.zoom_meeting_id, topic, m.meeting_date, m.start_time, m.end_time)
+    const z = await upsertZoom(a, 'meeting', m.zoom_meeting_id, topic, m.meeting_date, m.start_time, m.end_time, false, !!m.needs_registration)
     await admin
       .from('meetings')
-      .update({ zoom_meeting_id: z.id, link: z.join_url || m.link, zoom_start_url: z.start_url, zoom_password: z.password, zoom_error: null, zoom_pull_count: 0, zoom_pulled_at: null })
+      .update({ zoom_meeting_id: z.id, link: z.join_url || m.link, zoom_start_url: z.start_url, zoom_password: z.password, zoom_registration_url: m.needs_registration ? z.registration_url || null : null, zoom_error: null, zoom_pull_count: 0, zoom_pulled_at: null })
       .eq('id', id)
     return { ok: true, zoom_id: z.id }
   } catch (e) {
     await admin.from('meetings').update({ zoom_error: (e as Error).message }).eq('id', id)
     return { error: (e as Error).message }
+  }
+}
+
+// ---------------- recurring meetings (a series on one Zoom recurring meeting) ----------------
+const istDay = (iso: string) => new Date(Date.parse(iso) + 330 * 60_000).toISOString().slice(0, 10)
+/** a Zoom meeting UUID in a URL path (Zoom: double-encode one that starts with "/" or has "//") */
+const uuidPath = (u: string) => (u.startsWith('/') || u.includes('//') ? encodeURIComponent(encodeURIComponent(u)) : encodeURIComponent(u))
+
+/** Zoom's occurrences of the recurring meeting → each session row gets its occurrence id (matched by India date) */
+async function mapOccurrences(admin: SupabaseClient, a: Account, zoomId: string, seriesId: string) {
+  const got = await zoom(a, 'GET', `/meetings/${zoomId}?show_previous_occurrences=true`)
+  const byDay = new Map<string, string>()
+  for (const o of (got.occurrences as Row[]) ?? []) if (o.start_time && o.occurrence_id) byDay.set(istDay(String(o.start_time)), String(o.occurrence_id))
+  const { data: rows } = await admin.from('meetings').select('id, meeting_date, zoom_occurrence_id').eq('series_id', seriesId)
+  for (const r of (rows ?? []) as Row[]) {
+    const occ = byDay.get(String(r.meeting_date)) ?? null
+    if (occ && occ !== r.zoom_occurrence_id) await admin.from('meetings').update({ zoom_occurrence_id: occ }).eq('id', String(r.id))
+  }
+  return got
+}
+
+/** the settings of a meeting with Zoom's own registration (people register for the session they pick), or without */
+const regSettings = (on: boolean, recurring: boolean) =>
+  on ? { approval_type: 0, ...(recurring ? { registration_type: 2 } : {}) } : { approval_type: 2 }
+
+/** a session of a series: the first sync makes the one recurring Zoom meeting; later ones move / rename its occurrence */
+async function syncSeries(admin: SupabaseClient, a: Account, m: Row, topic: string) {
+  const sid = String(m.series_id)
+  const { data: all } = await admin.from('meetings').select('id, meeting_date, start_time, end_time, status, zoom_meeting_id').eq('series_id', sid).order('meeting_date')
+  const rows = (all ?? []) as Row[]
+  const zoomId = String(m.zoom_meeting_id ?? rows.find((r) => r.zoom_meeting_id)?.zoom_meeting_id ?? '')
+  const reg = !!m.needs_registration
+  try {
+    if (!zoomId) {
+      const live = rows.filter((r) => r.status !== 'cancelled')
+      const first = live[0] ?? m
+      const last = live[live.length - 1] ?? m
+      const days = [...new Set(((m.repeat_days as number[]) ?? []).length ? (m.repeat_days as number[]) : live.map((r) => new Date(`${r.meeting_date}T00:00:00Z`).getUTCDay()))]
+      const made = await zoom(a, 'POST', `/users/${hostOf(a)}/meetings`, {
+        topic: topic.slice(0, 200),
+        type: 8,
+        start_time: `${first.meeting_date}T${hms(String(first.start_time))}`,
+        timezone: 'Asia/Kolkata',
+        duration: minutesBetween(String(m.start_time), String(m.end_time)),
+        recurrence: {
+          type: 2,
+          repeat_interval: 1,
+          weekly_days: days.map((d) => d + 1).sort().join(','),
+          end_date_time: `${(m.repeat_until as string) || last.meeting_date}T18:29:00Z`,
+        },
+        settings: { join_before_host: true, waiting_room: false, auto_recording: a.cloud_record ? 'cloud' : 'none', ...regSettings(reg, true) },
+      })
+      const zid = String(made.id)
+      const got = await mapOccurrences(admin, a, zid, sid)
+      await admin
+        .from('meetings')
+        .update({
+          zoom_meeting_id: zid,
+          link: String(got.join_url ?? made.join_url ?? ''),
+          zoom_start_url: String(made.start_url ?? ''),
+          zoom_password: String(made.password ?? ''),
+          zoom_registration_url: reg ? String(got.registration_url ?? made.registration_url ?? '') || null : null,
+          zoom_error: null,
+        })
+        .eq('series_id', sid)
+        .neq('status', 'cancelled')
+      // sessions picked on days Zoom doesn't repeat on (none, normally): left as they are
+      return { ok: true, zoom_id: zid }
+    }
+    // the series' name / registration (whole meeting), then this session's own time (its occurrence)
+    await zoom(a, 'PATCH', `/meetings/${zoomId}`, { topic: topic.slice(0, 200), settings: regSettings(reg, true) })
+    let occ = String(m.zoom_occurrence_id ?? '')
+    if (!occ) {
+      await mapOccurrences(admin, a, zoomId, sid)
+      const { data: again } = await admin.from('meetings').select('zoom_occurrence_id').eq('id', String(m.id)).maybeSingle()
+      occ = String(again?.zoom_occurrence_id ?? '')
+    }
+    if (occ) await zoom(a, 'PATCH', `/meetings/${zoomId}?occurrence_id=${occ}`, { start_time: `${m.meeting_date}T${hms(String(m.start_time))}`, timezone: 'Asia/Kolkata', duration: minutesBetween(String(m.start_time), String(m.end_time)) })
+    const got = await zoom(a, 'GET', `/meetings/${zoomId}`)
+    await admin
+      .from('meetings')
+      .update({ zoom_meeting_id: zoomId, link: String(got.join_url ?? m.link ?? ''), zoom_start_url: String(got.start_url ?? ''), zoom_password: String(got.password ?? ''), zoom_registration_url: reg ? String(got.registration_url ?? '') || null : null, zoom_error: null })
+      .eq('id', String(m.id))
+    return { ok: true, zoom_id: zoomId }
+  } catch (e) {
+    await admin.from('meetings').update({ zoom_error: (e as Error).message }).eq('id', String(m.id))
+    return { error: (e as Error).message }
+  }
+}
+
+/** a session of a series: the key of its held meeting (its instance UUID, by India date) for reports / recordings; null = not held yet */
+async function sessionKey(a: Account, kind: 'meeting' | 'event', row: Row, zoomId: string): Promise<string | null> {
+  if (kind !== 'meeting' || !row.series_id) return zoomId
+  try {
+    const got = await zoom(a, 'GET', `/past_meetings/${zoomId}/instances`)
+    const hit = ((got.meetings as Row[]) ?? []).filter((x) => x.start_time && istDay(String(x.start_time)) === String(row.meeting_date)).pop()
+    return hit?.uuid ? uuidPath(String(hit.uuid)) : null
+  } catch {
+    return null
   }
 }
 
@@ -298,7 +399,8 @@ async function removeZoom(admin: SupabaseClient, b: Row) {
   const a = await loadAccount(admin, b.account)
   if (a && b.zoom_id) {
     try {
-      await zoom(a, 'DELETE', `/${b.kind === 'webinar' ? 'webinars' : 'meetings'}/${b.zoom_id}`)
+      // a session of a series: only its occurrence
+      await zoom(a, 'DELETE', `/${b.kind === 'webinar' ? 'webinars' : 'meetings'}/${b.zoom_id}${b.occurrence ? `?occurrence_id=${encodeURIComponent(String(b.occurrence))}` : ''}`)
     } catch (e) {
       if (!(e instanceof ZoomError) || e.status !== 404) console.log('zoom delete', (e as Error).message)
     }
@@ -337,6 +439,8 @@ async function pull(admin: SupabaseClient, kind: 'meeting' | 'event', id: string
   if (!a) return { error: 'Its Zoom account was removed or switched off.' }
   const isWebinar = kind === 'event' && row.zoom_kind === 'webinar'
   const notes: string[] = []
+  // a session of a series: its own held meeting (the recurring meeting's instance on that date)
+  const sKey = await sessionKey(a, kind, row, String(zoomId))
 
   // 1. who joined (several joins of one person are added up)
   let participants: Row[] = []
@@ -344,8 +448,8 @@ async function pull(admin: SupabaseClient, kind: 'meeting' | 'event', id: string
     // the report (scope report:read:…:admin); an account connected without it (e.g. Connect with Zoom): the past
     // meeting / webinar participants (scope meeting:read:list_past_participants / webinar:read:list_past_participants)
     const w = isWebinar ? 'webinars' : 'meetings'
-    participants = await zoomAll(a, `/report/${w}/${zoomId}/participants`, 'participants').catch((e) =>
-      e instanceof ZoomError && /scope/i.test(e.message) ? zoomAll(a, `/past_${w}/${zoomId}/participants`, 'participants') : Promise.reject(e),
+    participants = await zoomAll(a, `/report/${w}/${sKey ?? '0'}/participants`, 'participants').catch((e) =>
+      e instanceof ZoomError && /scope/i.test(e.message) ? zoomAll(a, `/past_${w}/${sKey ?? '0'}/participants`, 'participants') : Promise.reject(e),
     )
   } catch (e) {
     // 3001 "Meeting does not exist" = not held yet, or Zoom hasn't made the report yet
@@ -420,7 +524,7 @@ async function pull(admin: SupabaseClient, kind: 'meeting' | 'event', id: string
     // webinars: past_webinars (scope webinar:read:past_qa:admin), else the report
     const qa = isWebinar
       ? await zoom(a, 'GET', `/past_webinars/${zoomId}/qa`).catch(() => zoom(a, 'GET', `/report/webinars/${zoomId}/qa`))
-      : await zoom(a, 'GET', `/report/meetings/${zoomId}/qa`).catch(() => zoom(a, 'GET', `/past_meetings/${zoomId}/qa`))
+      : await zoom(a, 'GET', `/report/meetings/${sKey ?? '0'}/qa`).catch(() => zoom(a, 'GET', `/past_meetings/${sKey ?? '0'}/qa`))
     for (const q of (qa.questions as Row[]) ?? []) {
       const email = norm(q.email)
       const name = String(q.name ?? '').trim()
@@ -447,7 +551,7 @@ async function pull(admin: SupabaseClient, kind: 'meeting' | 'event', id: string
     try {
       const pl = isWebinar
         ? await zoom(a, 'GET', `/past_webinars/${zoomId}/polls`).catch(() => zoom(a, 'GET', `/report/webinars/${zoomId}/polls`))
-        : await zoom(a, 'GET', `/past_meetings/${zoomId}/polls`).catch(() => zoom(a, 'GET', `/report/meetings/${zoomId}/polls`))
+        : await zoom(a, 'GET', `/past_meetings/${sKey ?? '0'}/polls`).catch(() => zoom(a, 'GET', `/report/meetings/${sKey ?? '0'}/polls`))
       pollsFound = true
       for (const q of (pl.questions as Row[]) ?? []) {
         const email = norm(q.email)
@@ -473,7 +577,7 @@ async function pull(admin: SupabaseClient, kind: 'meeting' | 'event', id: string
   // 3. chat, from the cloud recording
   let chatFound = false
   try {
-    const rec = await zoom(a, 'GET', `/meetings/${zoomId}/recordings`)
+    const rec = await zoom(a, 'GET', `/meetings/${sKey ?? '0'}/recordings`)
     const started = rec.start_time ? Date.parse(String(rec.start_time)) : 0
     for (const f of ((rec.recording_files as Row[]) ?? []).filter((f) => f.file_type === 'CHAT' && f.download_url)) {
       const res = await fetch(`${f.download_url}${String(f.download_url).includes('?') ? '&' : '?'}access_token=${await tokenFor(a)}`)
@@ -575,7 +679,10 @@ async function findRecording(admin: SupabaseClient, kind: 'meeting' | 'event', i
   if (!a) return { found: false }
   let rec: Row
   try {
-    rec = await zoom(a, 'GET', `/meetings/${zoomId}/recordings`)
+    // a session of a series: its own held meeting; not held yet = no recording yet
+    const key = await sessionKey(a, kind, row, String(zoomId))
+    if (!key) return say({ found: false, note: 'Recording: none on Zoom yet.' }, 'none')
+    rec = await zoom(a, 'GET', `/meetings/${key}/recordings`)
   } catch (e) {
     // 3301: no recording (not recorded, or not cloud recording)
     if (e instanceof ZoomError && (e.status === 404 || e.code === 3301)) return say({ found: false, note: 'Recording: none on Zoom (was cloud recording on?).' }, 'none')
@@ -973,13 +1080,43 @@ Deno.serve(async (req) => {
     return fail('Unknown action')
   }
 
+  // ---- anyone with the link: <app>/join/<meeting-id> → the Zoom meeting (its registration form when it needs one) ----
+  if (action === 'join') {
+    const zid = String(b.zoom_id ?? '').replace(/\D/g, '')
+    const tid = String(b.tenant_id ?? '')
+    if (zid.length < 9 || !/^[0-9a-f-]{36}$/i.test(tid)) return fail('Meeting not found.', 404)
+    const { data: rows } = await admin
+      .from('meetings')
+      .select('title, meeting_date, start_time, end_time, status, link, needs_registration, zoom_registration_url')
+      .eq('tenant_id', tid)
+      .eq('zoom_meeting_id', zid)
+      .neq('status', 'cancelled')
+      .order('meeting_date')
+      .order('start_time')
+    const list = (rows ?? []) as Row[]
+    if (!list.length) return fail('This meeting is no longer on.', 404)
+    // the session on now, else the next one, else the last one
+    const now = Date.now()
+    const at = (r: Row, t: string) => Date.parse(`${r.meeting_date}T${String(r[t]).slice(0, 5)}:00+05:30`)
+    const pick = list.find((r) => at(r, 'end_time') >= now) ?? list[list.length - 1]
+    const url = pick.needs_registration && pick.zoom_registration_url ? String(pick.zoom_registration_url) : String(pick.link ?? '')
+    if (!url.startsWith('http')) return fail('The meeting link isn’t ready yet — please try again in a minute.', 404)
+    return json({ url, title: pick.title ?? null, date: pick.meeting_date, start: String(pick.start_time).slice(0, 5), end: String(pick.end_time).slice(0, 5), ended: at(pick, 'end_time') < now })
+  }
+
   // ---- anyone with the link: <app>/zoom/<meeting-id> ----
   if (action === 'watch') {
-    const zid = String(b.zoom_id ?? '').replace(/\D/g, '')
+    // <meeting-id>, or <meeting-id>-<yyyymmdd> for one session of a recurring meeting
+    const [rawId, rawDay] = String(b.zoom_id ?? '').split('-')
+    const zid = rawId.replace(/\D/g, '')
+    const day = /^\d{8}$/.test(rawDay ?? '') ? `${rawDay.slice(0, 4)}-${rawDay.slice(4, 6)}-${rawDay.slice(6)}` : null
     const tid = String(b.tenant_id ?? '')
     if (zid.length < 9 || !/^[0-9a-f-]{36}$/i.test(tid)) return fail('Recording not found.', 404)
     const [{ data: m }, { data: ev }] = await Promise.all([
-      admin.from('meetings').select('id').eq('tenant_id', tid).eq('zoom_meeting_id', zid).limit(1).maybeSingle(),
+      (day ? admin.from('meetings').select('id').eq('tenant_id', tid).eq('zoom_meeting_id', zid).eq('meeting_date', day) : admin.from('meetings').select('id').eq('tenant_id', tid).eq('zoom_meeting_id', zid))
+        .order('meeting_date', { ascending: false })
+        .limit(1)
+        .maybeSingle(),
       admin.from('events').select('id').eq('tenant_id', tid).eq('zoom_webinar_id', zid).limit(1).maybeSingle(),
     ])
     if (!m && !ev) return fail('Recording not found.', 404)
