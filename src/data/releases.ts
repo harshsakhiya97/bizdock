@@ -13,6 +13,27 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.47',
+    date: '2026-12-01',
+    title: 'Team Members does it all: teams, leads, KRAs and access in one place',
+    summary: 'Teams & Roles and Access Control are now inside Team Members. A team is its own role, a person can be in several teams (member in one, lead in another), KRAs can be marked For lead, and lists keep their filters when you come back.',
+    new: [
+      'Team Members: Add team, team settings (name, where it sits, access), Download PNG of the organisation chart.',
+      'A person can be in several teams, ticking Lead in the ones they lead. They get every team\'s KRAs (the For lead ones where they lead) and can open what any of their teams can.',
+      'KRAs: For lead checkbox; the lead gets the For lead KRAs, members get the rest, each with its own total weight.',
+      'List view: Team and Role & access tabs; each team has KRAs and Access actions (access opens in a side panel).',
+      'A team member\'s login email can be changed.',
+    ],
+    improved: [
+      'Coach Lead, Video Editing Lead and Social Media Lead merged into their teams (lead ticked on the person).',
+      'Opening a record and pressing Back keeps the list\'s search, filters, sort and page (Invoices, Payments, Purchases, Enrolled, Tasks, Workflows, Team Members).',
+      'Page header buttons stay on the right; Export CSV shows and hides without a jump.',
+      'Performance page: tighter spacing, Dashboard of picker beside Add-on task.',
+      'Organisation chart: line to a team with only one team under it.',
+    ],
+    removed: ['Teams & Roles and Access Control from the side menu (now in Team Members).'],
+  },
+  {
     version: '0.46',
     date: '2026-11-30',
     title: 'Billing → Purchases, column sorting, bigger pages, Export CSV everywhere',
