@@ -22,6 +22,7 @@ export const releases: Release[] = [
     ],
     improved: [
       'My Calendar → All team members: team (internal) meetings are seen by whoever may see others’ calendars (owner, or Meetings → View), not only by their members.',
+      'Registration questions: every option of a Single choice question can be removed.',
     ],
   },
   {
