@@ -13,6 +13,18 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.48',
+    date: '2026-12-01',
+    title: 'Team meetings for all, delete a recurring meeting',
+    summary: 'My Calendar → All team members shows everyone’s team meetings; deleting a recurring meeting asks: only this session, or all sessions not held yet.',
+    new: [
+      'Delete a recurring meeting: Only this session, or All sessions not held yet (as for webinars). Sessions already held stay, with their attendance and recordings.',
+    ],
+    improved: [
+      'My Calendar → All team members: team (internal) meetings are seen by whoever may see others’ calendars (owner, or Meetings → View), not only by their members.',
+    ],
+  },
+  {
     version: '0.47',
     date: '2026-12-01',
     title: 'Registration questions',
