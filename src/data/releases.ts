@@ -13,6 +13,18 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.49',
+    date: '2026-12-01',
+    title: 'A simpler dashboard: revenue, leads and new students',
+    summary: 'The dashboard now shows only what Manifest Anything uses: revenue, leads, new students, lead quality, team and what needs attention.',
+    new: ['Dashboard chart: new students per day (first purchase), beside revenue and leads.'],
+    improved: ['Dashboard: the date range sits beside the heading; Profit and Lead quality side by side.'],
+    removed: [
+      'Dashboard: ad spend, expenses, profit, top campaigns, funnels, calls (Callyzer), studio bookings, meetings, billing and call outcomes cards.',
+      'Export CSV on dashboards.',
+    ],
+  },
+  {
     version: '0.48',
     date: '2026-12-01',
     title: 'My Day shows today\'s tasks, KRAs by Member / Lead, drag teams on the chart, everyone can manage the team',
