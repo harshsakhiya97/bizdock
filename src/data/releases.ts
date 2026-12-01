@@ -13,6 +13,24 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.48',
+    date: '2026-12-01',
+    title: 'My Day shows today\'s tasks, KRAs by Member / Lead, drag teams on the chart, everyone can manage the team',
+    summary: 'My Day is now about today\'s tasks; the KRAs panel has Member and Lead tabs; on the organisation chart you can drag a team under another and drag to move around; anyone with the access can add people and change teams.',
+    new: [
+      'My Day: overdue tasks, tasks today, waiting for review and done today; mark a task done from there; leads see what is waiting for them to verify; next 7 days.',
+      'KRAs: Member and Lead tabs with their own total weight; Add KRA on the Lead tab is a lead KRA.',
+      'Organisation chart: drag a team card onto another to put it under that team; drag the empty space to move around.',
+    ],
+    improved: [
+      'Team Members: Add team, Add member, team settings, KRAs and access are open to everyone given that access (not only Owner and Admin / HR). The Owner stays protected.',
+      'Organisation chart PNG uses the app\'s fonts, so names stay on one line.',
+      'Team settings label in the KRAs panel.',
+    ],
+    fixed: ['Logging in could sign some people straight out again (the page then showed “permission denied”).'],
+    removed: ['My Day: follow-ups, leads without a follow-up and pipeline (still on Follow-ups and Leads).'],
+  },
+  {
     version: '0.47',
     date: '2026-12-01',
     title: 'Team Members does it all: teams, leads, KRAs and access in one place',
