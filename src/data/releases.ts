@@ -13,6 +13,15 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.45',
+    date: '2026-12-01',
+    title: 'Meeting title',
+    summary: 'A meeting with a lead can have its own title, which is also the Zoom meeting’s name.',
+    new: [
+      'Schedule meeting: optional Title for a meeting with a lead (e.g. “Proposal walkthrough”). The Zoom meeting is named with it (else “Meeting with <lead>”); changing the title renames the Zoom meeting.',
+    ],
+  },
+  {
     version: '0.44',
     date: '2026-11-30',
     title: 'Recording notes',
