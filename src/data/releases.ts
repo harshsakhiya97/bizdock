@@ -13,6 +13,15 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.47',
+    date: '2026-12-01',
+    title: 'Registration questions',
+    summary: 'A meeting that needs registration can have its own questions on Zoom’s registration form.',
+    new: [
+      'Schedule meeting → Needs registration → Registration questions: add questions (Short text or Single choice with options), each Required or not. They go on the Zoom meeting’s registration form; Zoom still asks first name and email. Changing them later updates Zoom (a recurring meeting shares one form).',
+    ],
+  },
+  {
     version: '0.46',
     date: '2026-12-01',
     title: 'Recurring meetings, Zoom registration, common join link',
