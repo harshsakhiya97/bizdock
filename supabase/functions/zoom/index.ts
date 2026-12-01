@@ -266,6 +266,7 @@ async function syncMeeting(admin: SupabaseClient, id: string) {
   if (m.series_id) return await syncSeries(admin, a, m, topic)
   try {
     const z = await upsertZoom(a, 'meeting', m.zoom_meeting_id, topic, m.meeting_date, m.start_time, m.end_time, false, !!m.needs_registration)
+    await putQuestions(a, z.id, m)
     await admin
       .from('meetings')
       .update({ zoom_meeting_id: z.id, link: z.join_url || m.link, zoom_start_url: z.start_url, zoom_password: z.password, zoom_registration_url: m.needs_registration ? z.registration_url || null : null, zoom_error: null, zoom_pull_count: 0, zoom_pulled_at: null })
@@ -299,6 +300,21 @@ async function mapOccurrences(admin: SupabaseClient, a: Account, zoomId: string,
 const regSettings = (on: boolean, recurring: boolean) =>
   on ? { approval_type: 0, ...(recurring ? { registration_type: 2 } : {}) } : { approval_type: 2 }
 
+/** the meeting's registration questions → Zoom's registration form (custom questions: short text / single choice) */
+async function putQuestions(a: Account, zoomId: string, m: Row) {
+  if (!m.needs_registration) return
+  const qs = ((m.reg_questions as Row[]) ?? []).filter((q) => String(q.title ?? '').trim())
+  await zoom(a, 'PATCH', `/meetings/${zoomId}/registrants/questions`, {
+    questions: [],
+    custom_questions: qs.map((q) => ({
+      title: String(q.title).trim().slice(0, 300),
+      type: q.type === 'single' ? 'single' : 'short',
+      required: !!q.required,
+      ...(q.type === 'single' ? { answers: ((q.answers as string[]) ?? []).map((x) => String(x).trim()).filter(Boolean) } : {}),
+    })),
+  })
+}
+
 /** a session of a series: the first sync makes the one recurring Zoom meeting; later ones move / rename its occurrence */
 async function syncSeries(admin: SupabaseClient, a: Account, m: Row, topic: string) {
   const sid = String(m.series_id)
@@ -327,6 +343,7 @@ async function syncSeries(admin: SupabaseClient, a: Account, m: Row, topic: stri
         settings: { join_before_host: true, waiting_room: false, auto_recording: a.cloud_record ? 'cloud' : 'none', ...regSettings(reg, true) },
       })
       const zid = String(made.id)
+      await putQuestions(a, zid, m)
       const got = await mapOccurrences(admin, a, zid, sid)
       await admin
         .from('meetings')
@@ -345,6 +362,7 @@ async function syncSeries(admin: SupabaseClient, a: Account, m: Row, topic: stri
     }
     // the series' name / registration (whole meeting), then this session's own time (its occurrence)
     await zoom(a, 'PATCH', `/meetings/${zoomId}`, { topic: topic.slice(0, 200), settings: regSettings(reg, true) })
+    await putQuestions(a, zoomId, m)
     let occ = String(m.zoom_occurrence_id ?? '')
     if (!occ) {
       await mapOccurrences(admin, a, zoomId, sid)
