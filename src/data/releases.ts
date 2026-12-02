@@ -21,6 +21,9 @@ export const releases: Release[] = [
       'Workflows: an exit can have several lines out — the steps after it run at the same time, each as its own branch (its own run in Runs, “Branch: goes on to …”). Works after any step, Switch / Yes-No path and AI call result. Branches that meet at the same step run it once.',
       'Free meeting slots API (pride.viralsakhiya.com/pride/api/slots.php, with an API key): Harsh’s free 1-hour slots for the next 3 working days (Mon–Fri 10–7, Sat 10–2), leaving out his meetings and booked calls.',
     ],
+    improved: [
+      'Workflow → Runs: a lead’s branches show in its run’s row, each starting right under where it branched off (Trigger → Bulk WhatsApp → AI call, ↳ WhatsApp); opening the run shows each branch’s own log (Branch 1, Branch 2 …).',
+    ],
   },
   {
     version: '0.48',
