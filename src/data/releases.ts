@@ -13,6 +13,13 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.54',
+    date: '2026-12-02',
+    title: 'Who can add a purchase',
+    summary: 'Add purchase on a lead is shown only to the people allowed to add purchases.',
+    improved: ['Lead → Purchases: Add purchase only for the people allowed (Sourav, Harshit and Harsh).'],
+  },
+  {
     version: '0.53',
     date: '2026-12-02',
     title: 'My Day: mark others’ tasks done',
