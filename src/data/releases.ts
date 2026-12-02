@@ -13,6 +13,16 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.49',
+    date: '2026-12-02',
+    title: 'Parallel workflow branches, free-slots API',
+    summary: 'A workflow step can lead to several steps at once — each line becomes its own branch for the lead; and a public API gives Harsh’s free meeting slots.',
+    new: [
+      'Workflows: an exit can have several lines out — the steps after it run at the same time, each as its own branch (its own run in Runs, “Branch: goes on to …”). Works after any step, Switch / Yes-No path and AI call result. Branches that meet at the same step run it once.',
+      'Free meeting slots API (pride.viralsakhiya.com/pride/api/slots.php, with an API key): Harsh’s free 1-hour slots for the next 3 working days (Mon–Fri 10–7, Sat 10–2), leaving out his meetings and booked calls.',
+    ],
+  },
+  {
     version: '0.48',
     date: '2026-12-01',
     title: 'Team meetings for all, delete a recurring meeting',
