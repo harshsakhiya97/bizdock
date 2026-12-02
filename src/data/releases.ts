@@ -13,6 +13,14 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.51',
+    date: '2026-12-02',
+    title: 'Lead page: when the lead came in',
+    summary: 'A lead shows the date and time it came in, and Follow-ups no longer has a Callyzer tab.',
+    improved: ['Lead page: the date and time the lead came in, with how long ago, e.g. 2 Dec 2026, 3:31 pm (1h ago).'],
+    removed: ['The Callyzer tab under a lead’s Follow-ups.'],
+  },
+  {
     version: '0.50',
     date: '2026-12-02',
     title: 'Personal Branding, boards, affiliate links and course levels',
