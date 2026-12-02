@@ -13,6 +13,43 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.50',
+    date: '2026-12-02',
+    title: 'Personal Branding, boards, affiliate links and course levels',
+    summary: 'A second business (Personal Branding), Board views for leads and students, affiliate links for courses, payments in rupees, and course levels.',
+    new: [
+      'Personal Branding: a second business, run like a paid podcast (leads, podcasts, invoices, payments). Switch businesses (or All businesses) from the top bar; only the Owner, Admin / HR and PR / Collaboration see it.',
+      'Personal Branding leads: Inbound / Outbound on add and edit, with a filter.',
+      'Billing → Affiliate links: a link per course (your own text or a generated code, checked as you type), with tags, a team member or student and UTMs. Every click and purchase is counted; click a number to see the list.',
+      'Affiliate clicks: app or browser, device, city, new or repeat visitor, and the purchase made after the click.',
+      'Purchases keep their UTMs and the affiliate link; a student shows their latest UTMs under More fields.',
+      'Leads → Board: Lead, Follow-ups, Not interested. Drag to Follow-ups to log a call, to Not interested to close it.',
+      'Students → Board: one column per course level; a student is under the highest level they bought. Hover a card for all their courses, a column title for its courses.',
+      'Masters → Courses: a level for each course (0 by default), TagMango courses too.',
+      '1-1 consultations: their own page, with List and Calendar views.',
+      'Webinars: for anyone, or for students of chosen courses (they are registered automatically).',
+      'Purchases: Print invoice from the purchase and from the Purchases tab.',
+      'Tasks: delete a task (the person who gave it, the Owner, Admin / HR and support).',
+    ],
+    improved: [
+      'Dollar and euro orders from TagMango are saved in rupees at that day’s rate (old orders too).',
+      'Every filter takes several values (tick boxes, with search).',
+      'Payments show the time and are sorted by date and time; a student’s purchases show the time too.',
+      'Tasks: a KRA column and KRA filter instead of Type; a KRA is the category a task counts under.',
+      'Owner, Admin and support can give tasks to anyone; others to themselves and their team mates.',
+      'Masters → Company: only the GSTIN is asked; the state, state code and PAN come from it (and a wrong GSTIN is caught).',
+      'A busy moment (timeout) is tried again before an error shows; lead lists read only the business picked.',
+      'One loading screen with the Manifest Anything logo from the first moment.',
+      'Lead meetings are called 1-1 consultations.',
+    ],
+    removed: [
+      'Automatic daily KRA tasks (tasks are only the ones people give).',
+      'Refund on a purchase in the CRM (refunds come from TagMango).',
+      'Funnel and Funnel step filters on Personal Branding leads.',
+      'The AI calling service’s name in messages.',
+    ],
+  },
+  {
     version: '0.49',
     date: '2026-12-01',
     title: 'A simpler dashboard: revenue, leads and new students',
