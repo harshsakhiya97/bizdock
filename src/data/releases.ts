@@ -13,6 +13,13 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.53',
+    date: '2026-12-02',
+    title: 'My Day: mark others’ tasks done',
+    summary: 'The Owner can mark a team member’s task done from My Day, as on the Tasks page.',
+    improved: ['My Day → Today’s tasks: the Done button on team members’ open tasks for the Owner (as on Tasks).'],
+  },
+  {
     version: '0.52',
     date: '2026-12-02',
     title: 'My Day: the KRA of each task',
