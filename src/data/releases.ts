@@ -13,6 +13,13 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.52',
+    date: '2026-12-02',
+    title: 'My Day: the KRA of each task',
+    summary: 'Today’s tasks on My Day show the KRA each task counts under.',
+    improved: ['My Day → Today’s tasks: a KRA column (its code and name), as on the Tasks page.'],
+  },
+  {
     version: '0.51',
     date: '2026-12-02',
     title: 'Lead page: when the lead came in',
