@@ -35,7 +35,7 @@ type Run = {
   event_id: string | null
   created_at: string
   /** progress inside a step that runs over time */
-  state: { bulk?: { node: string; i: number } | null; vars?: Record<string, string>; hops?: number; lead_found?: boolean; event_id?: string; tries?: number; ai_call?: { node: string; id: string | null; since: number; try?: number; started?: number } | null; after_ai?: { node: string; call: string; since: number } | null; sub?: string | null } | null
+  state: { bulk?: { node: string; i: number } | null; vars?: Record<string, string>; hops?: number; lead_found?: boolean; event_id?: string; tries?: number; ai_call?: { node: string; id: string | null; since: number; try?: number; started?: number } | null; after_ai?: { node: string; call: string; since: number } | null; sub?: string | null; start?: string | null; family?: string | null; forked?: boolean; forks?: string[] } | null
 }
 type LogLine = { at: string; node_id: string; kind: string; status: 'ok' | 'skipped' | 'failed' | 'waiting' | 'stopped'; detail: string }
 
@@ -93,9 +93,77 @@ async function advance(admin: SupabaseClient, run: Run) {
   const nodes = (wf.nodes ?? []) as Node[]
   const edges = (wf.edges ?? []) as Edge[]
   const byId = new Map(nodes.map((n) => [n.id, n]))
-  const nextOf = (id: string) => {
-    const e = edges.find((x) => x.source === id && !x.sourceHandle) ?? edges.find((x) => x.source === id)
-    return e ? byId.get(e.target) ?? null : null
+  // the lines out of a step's exit (a step without named exits: its plain lines, else any)
+  const outOf = (id: string, handle?: string) => {
+    if (handle !== undefined) return edges.filter((x) => x.source === id && x.sourceHandle === handle)
+    const plain = edges.filter((x) => x.source === id && !x.sourceHandle)
+    return plain.length ? plain : edges.filter((x) => x.source === id).slice(0, 1)
+  }
+  // several lines out of one exit: this run takes the first, each other line gets its own run (a branch), started now
+  const fork = async (from: Node | string, list: Edge[]) => {
+    const fromId = typeof from === 'string' ? from : from.id
+    const kind = typeof from === 'string' ? byId.get(from)?.type ?? 'step' : from.type
+    if (list.length < 2) return
+    // once per exit in a run (a step that waits and is tried again doesn't branch again)
+    const key = `${fromId}|${list[0].sourceHandle ?? ''}`
+    if ((state.forks ?? []).includes(key)) return
+    state.forks = [...(state.forks ?? []), key]
+    for (const e of list.slice(1)) {
+      const target = byId.get(e.target)
+      if (!target) continue
+      await admin.from('workflow_runs').insert({
+        tenant_id: run.tenant_id,
+        workflow_id: run.workflow_id,
+        lead_id: run.lead_id,
+        status: 'waiting',
+        node_id: fromId,
+        next_at: new Date().toISOString(),
+        log: [{ at: new Date().toISOString(), node_id: fromId, kind, status: 'ok', detail: `Branch: goes on to “${String(target.data?.label ?? target.data?.name ?? target.type)}” at the same time` }],
+        is_test: run.is_test,
+        test_data: run.test_data,
+        payload: run.payload,
+        // the form post and the webinar date stay with it (in its state: one run per post / date)
+        state: {
+          ...state,
+          bulk: null,
+          ai_call: null,
+          after_ai: null,
+          start: e.target,
+          family: state.family ?? run.id,
+          forked: false,
+          forks: state.forks,
+          sub: run.submission_id ?? state.sub ?? null,
+          event_id: run.event_id ?? state.event_id,
+          vars: { ...(state.vars ?? {}), submitted_at: ctx.vars.submitted_at },
+        },
+      })
+    }
+    state.forked = true
+  }
+  const nextOf = async (id: string) => {
+    const list = outOf(id)
+    await fork(id, list)
+    return list[0] ? byId.get(list[0].target) ?? null : null
+  }
+  /** the step down a named exit (Switch path, AI call result …), branching when it has several lines */
+  const viaHandle = async (n: Node, handle: string) => {
+    const list = outOf(n.id, handle)
+    await fork(n, list)
+    return list[0] ? byId.get(list[0].target) ?? null : null
+  }
+  // branches meeting at the same step: it runs once (the first branch to get there), the others end there
+  const doneByBranch = async (nodeId: string) => {
+    if (!state.family && !state.forked) return false
+    const fam = state.family ?? run.id
+    const { data } = await admin
+      .from('workflow_runs')
+      .select('id')
+      .neq('id', run.id)
+      .or(`id.eq.${fam},state->>family.eq.${fam}`)
+      .eq('workflow_id', run.workflow_id)
+      .contains('log', [{ node_id: nodeId }])
+      .limit(1)
+    return !!data?.length
   }
 
   const ctx = await context(admin, run, (wf.funnel_id as string | null) ?? null)
@@ -123,11 +191,22 @@ async function advance(admin: SupabaseClient, run: Run) {
   let resume = (byId.get(at)?.type === 'bulk_whatsapp' && state.bulk?.node === at) || (byId.get(at)?.type === 'ai_call' && (state.ai_call?.node === at || state.after_ai?.node === at))
   // a Switch / Yes-No step picks the next step itself
   let jump: Node | null | undefined
+  // a branch run starts at its own step
+  if (state.start) {
+    jump = byId.get(state.start) ?? null
+    state.start = null
+    resume = false
+  }
   for (let i = 0; i < MAX_STEPS; i++) {
-    const n = resume ? byId.get(at)! : jump !== undefined ? jump : nextOf(at)
+    const n = resume ? byId.get(at)! : jump !== undefined ? jump : await nextOf(at)
+    const resumed = resume
     resume = false
     jump = undefined
     if (!n) return save({ status: 'done', node_id: at, error: null })
+    if (!resumed && (await doneByBranch(n.id))) {
+      note(n, 'stopped', 'Another branch of this workflow already ran this step: this branch ends here.')
+      return save({ status: 'done', node_id: at, error: null })
+    }
     const d = n.data ?? {}
 
     if (n.type === 'whatsapp') {
@@ -347,14 +426,13 @@ async function advance(admin: SupabaseClient, run: Run) {
       const tries = Math.max(1, Math.min(10, Math.round(Number(d.tries ?? 3)) || 3))
       const gap = Math.max(5, Math.min(1440, Math.round(Number(d.retry_every ?? 30)) || 30))
       const OUT: Record<string, string> = { interested: 'Interested', callback: 'Call back', deferred: 'Later', declined: 'Not interested' }
-      const go = (handle: string, label: string, detail: string) => {
-        const edge = edges.find((x) => x.source === n.id && x.sourceHandle === handle)
-        if (!edge) {
+      const go = async (handle: string, label: string, detail: string) => {
+        if (!outOf(n.id, handle).length) {
           note(n, 'ok', `${detail}: “${label}” has no next step, so the workflow ends here.`)
           return null
         }
         note(n, 'ok', detail)
-        return byId.get(edge.target) ?? null
+        return await viaHandle(n, handle)
       }
 
       // the second run: Received & lead updated
@@ -380,7 +458,7 @@ async function advance(admin: SupabaseClient, run: Run) {
         }
         if (call) await admin.from('ai_calls').update({ lead_synced_at: new Date().toISOString() }).eq('id', call.id)
         state.after_ai = null
-        const next = go('updated', 'Received & lead updated', `Received & lead updated · ${hasTranscript ? 'transcript saved' : 'no transcript'} · ${insight}`)
+        const next = await go('updated', 'Received & lead updated', `Received & lead updated · ${hasTranscript ? 'transcript saved' : 'no transcript'} · ${insight}`)
         if (!next) return save({ status: 'done', node_id: n.id, error: null })
         jump = next
         at = n.id
@@ -438,7 +516,7 @@ async function advance(admin: SupabaseClient, run: Run) {
           // can't be placed (no number, not connected, …): Not received
           note(n, 'failed', `AI call not placed: ${msg}`)
           state.ai_call = null
-          const next = go('not_reached', 'Not received', 'Not received (the call could not be placed)')
+          const next = await go('not_reached', 'Not received', 'Not received (the call could not be placed)')
           if (!next) return save({ status: 'done', node_id: n.id, error: null })
           jump = next
           at = n.id
@@ -468,7 +546,7 @@ async function advance(admin: SupabaseClient, run: Run) {
         const got = { ai_call_outcome: 'Not received', ai_call_summary: '' }
         state.vars = { ...(state.vars ?? {}), ...got }
         Object.assign(ctx.vars, got)
-        const next = go('not_reached', `Not received after ${tries} ${tries === 1 ? 'try' : 'tries'}`, `Not received after ${attempt} ${attempt === 1 ? 'call' : 'calls'} (last: ${why})`)
+        const next = await go('not_reached', `Not received after ${tries} ${tries === 1 ? 'try' : 'tries'}`, `Not received after ${attempt} ${attempt === 1 ? 'call' : 'calls'} (last: ${why})`)
         if (!next) return save({ status: 'done', node_id: n.id, error: null })
         jump = next
         at = n.id
@@ -503,7 +581,7 @@ async function advance(admin: SupabaseClient, run: Run) {
           },
         })
       }
-      const next = go('received', 'Received', `Received (call ${attempt} of ${tries}) · ${got.ai_call_outcome}${call?.summary ? ` · ${String(call.summary).slice(0, 160)}` : ''}`)
+      const next = await go('received', 'Received', `Received (call ${attempt} of ${tries}) · ${got.ai_call_outcome}${call?.summary ? ` · ${String(call.summary).slice(0, 160)}` : ''}`)
       if (!next) return save({ status: 'done', node_id: n.id, error: null })
       jump = next
     } else if (n.type === 'wait') {
@@ -548,13 +626,13 @@ async function advance(admin: SupabaseClient, run: Run) {
       }
       if (!hit && n.type === 'condition') hit = { id: 'no', label: 'No' }
       if (!hit && other) hit = { id: other.id, label: String(other.label ?? '').trim() || 'Else' }
-      const edge = hit ? edges.find((e) => e.source === n.id && e.sourceHandle === hit!.id) : null
+      const edge = hit ? outOf(n.id, hit.id)[0] ?? null : null
       if (!hit || !edge) {
         note(n, 'ok', !run.lead_id && !cases.some((c) => c.field?.startsWith('v:')) && !other ? 'No lead to check: the workflow ends here.' : hit ? `Went down “${hit.label}”; it has no next step, so the workflow ends here.` : 'The lead matched no path: the workflow ends here.')
         return save({ status: 'done', node_id: n.id, error: null })
       }
       note(n, 'ok', `Went down “${hit.label}”`)
-      jump = byId.get(edge.target) ?? null
+      jump = await viaHandle(n, hit.id)
     } else {
       note(n, 'skipped', `${n.type} steps are not running yet.`)
     }
