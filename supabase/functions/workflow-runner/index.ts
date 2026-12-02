@@ -35,7 +35,7 @@ type Run = {
   event_id: string | null
   created_at: string
   /** progress inside a step that runs over time */
-  state: { bulk?: { node: string; i: number } | null; vars?: Record<string, string>; hops?: number; lead_found?: boolean; event_id?: string; tries?: number; ai_call?: { node: string; id: string | null; since: number; try?: number; started?: number } | null; after_ai?: { node: string; call: string; since: number } | null; sub?: string | null; start?: string | null; family?: string | null; forked?: boolean; forks?: string[] } | null
+  state: { bulk?: { node: string; i: number } | null; vars?: Record<string, string>; hops?: number; lead_found?: boolean; event_id?: string; tries?: number; ai_call?: { node: string; id: string | null; since: number; try?: number; started?: number } | null; after_ai?: { node: string; call: string; since: number } | null; sub?: string | null; start?: string | null; begun?: boolean; family?: string | null; forked?: boolean; forks?: string[] } | null
 }
 type LogLine = { at: string; node_id: string; kind: string; status: 'ok' | 'skipped' | 'failed' | 'waiting' | 'stopped'; detail: string }
 
@@ -129,6 +129,7 @@ async function advance(admin: SupabaseClient, run: Run) {
           ai_call: null,
           after_ai: null,
           start: e.target,
+          begun: false,
           family: state.family ?? run.id,
           forked: false,
           forks: state.forks,
@@ -192,9 +193,10 @@ async function advance(admin: SupabaseClient, run: Run) {
   // a Switch / Yes-No step picks the next step itself
   let jump: Node | null | undefined
   // a branch run starts at its own step
-  if (state.start) {
+  // (start stays in the state: the Runs list shows the branch from it)
+  if (state.start && !state.begun) {
     jump = byId.get(state.start) ?? null
-    state.start = null
+    state.begun = true
     resume = false
   }
   for (let i = 0; i < MAX_STEPS; i++) {
