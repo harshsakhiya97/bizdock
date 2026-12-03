@@ -9,6 +9,9 @@
 //
 // Secret ZOOM_WEBHOOK_SECRET = the app's Secret Token (Zoom app → Features → Secret Token). It checks Zoom's
 // signature on every call and answers Zoom's endpoint validation.
+//
+// Also (from the database, x-cron-secret): { action: 'title', recording_id } — once an imported recording's AI summary
+// is written, its meeting is renamed "<who it was with> - <purpose>" (Gemini, from the summary and transcript).
 import { createClient } from 'npm:@supabase/supabase-js@2.49.4'
 
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } })
@@ -28,8 +31,80 @@ const same = (a: string, b: string) => {
   return d === 0
 }
 
+const admin = () => createClient(Deno.env.get('SUPABASE_URL')!, Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!, { auth: { persistSession: false } })
+
+const TITLE_PROMPT = `You name a recorded meeting for a CRM calendar. Read its summary and transcript and write ONE line:
+"<Name> - <purpose>"
+- <Name>: who the host met with — the other speaker(s) in the transcript, by first name or full name as they appear, never the host and never a word like "Team" or "Client". Two people: "A & B"; more: "A & 2 others". Only the host speaks: leave the name out and write just the purpose.
+- <purpose>: what the meeting was about, in a few plain English words (e.g. "Podcast proposal call", "VSL script review", "AI automation demo").
+- At most 45 characters in total. No quotes, no date, no emoji, no full stop at the end.
+- If there is too little to tell (empty or a few seconds of silence), set sure to false.`
+
+/** an imported recording's meeting → "<who> - <purpose>" */
+async function nameMeeting(recordingId: string) {
+  const db = admin()
+  const { data: r } = await db.from('meeting_recordings').select('id, tenant_id, meeting_id, summary, transcript').eq('id', recordingId).maybeSingle()
+  if (!r?.meeting_id) return { skipped: 'no recording' }
+  const { data: m } = await db.from('meetings').select('id, zoom_import, assigned_to').eq('id', r.meeting_id).maybeSingle()
+  if (!m?.zoom_import) return { skipped: 'not imported' }
+  if (!r.summary && !r.transcript) return { skipped: 'no summary' }
+  const { data: conn } = await db.from('integrations').select('id, config').eq('tenant_id', r.tenant_id).eq('provider', 'gemini').eq('is_enabled', true).order('updated_at', { ascending: false }).limit(1).maybeSingle()
+  const cfg = (conn?.config ?? {}) as Record<string, string>
+  const key = String(cfg.api_key ?? '').trim()
+  if (!conn || !key) return { skipped: 'no Gemini' }
+  const model = String(cfg.model || 'gemini-flash-latest')
+  const { data: host } = await db.from('tenant_members').select('user_id').eq('id', m.assigned_to).maybeSingle()
+  const { data: prof } = host?.user_id ? await db.from('profiles').select('full_name').eq('id', host.user_id).maybeSingle() : { data: null }
+  // the speakers, most lines first ("[mm:ss] Name: text")
+  const count = new Map<string, number>()
+  for (const l of String(r.transcript ?? '').split('\n')) {
+    const who = l.match(/^\[[0-9:]+\]\s*([^:]{1,60}):/)?.[1]?.trim()
+    if (who) count.set(who, (count.get(who) ?? 0) + 1)
+  }
+  const speakers = [...count.entries()].sort((a, b) => b[1] - a[1]).map(([n]) => n)
+  const text = `${TITLE_PROMPT}\n\nHost: ${prof?.full_name ?? 'the host'}\nSpeakers (most lines first): ${speakers.join(', ') || 'unknown'}\n\nSUMMARY:\n${String(r.summary ?? '').slice(0, 8000)}\n\nTRANSCRIPT (start):\n${String(r.transcript ?? '').slice(0, 20000)}`
+  const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
+    method: 'POST',
+    headers: { 'x-goog-api-key': key, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      contents: [{ role: 'user', parts: [{ text }] }],
+      generationConfig: { temperature: 0.2, maxOutputTokens: 2000, responseMimeType: 'application/json', responseSchema: { type: 'OBJECT', properties: { title: { type: 'STRING' }, sure: { type: 'BOOLEAN' } }, required: ['title', 'sure'] } },
+    }),
+  })
+  const d = await res.json().catch(() => ({}))
+  if (!res.ok) throw new Error(d?.error?.message ? `Gemini: ${d.error.message}` : `Gemini error ${res.status}`)
+  const u = d?.usageMetadata ?? {}
+  await db.from('ai_usage').insert({ tenant_id: r.tenant_id, integration_id: conn.id, model, feature: 'meeting_title', input_tokens: Number(u.promptTokenCount ?? 0), output_tokens: Number(u.candidatesTokenCount ?? 0) + Number(u.thoughtsTokenCount ?? 0), member_id: null })
+  const out = ((d?.candidates?.[0]?.content?.parts ?? []) as { text?: string; thought?: boolean }[]).filter((p) => !p.thought).map((p) => p.text ?? '').join('')
+  let got: { title?: string; sure?: boolean } = {}
+  try {
+    got = JSON.parse(out)
+  } catch {
+    return { skipped: 'no answer' }
+  }
+  const title = String(got.title ?? '').replace(/\s+/g, ' ').replace(/^["'“]+|["'”.]+$/g, '').trim().slice(0, 60)
+  if (!got.sure || title.length < 3) return { skipped: 'unclear', title }
+  await db.from('meetings').update({ title }).eq('id', m.id)
+  return { ok: true, title }
+}
+
 Deno.serve(async (req) => {
   if (req.method !== 'POST') return json({ ok: true })
+
+  // from the database: name an imported recording's meeting
+  const cron = req.headers.get('x-cron-secret')
+  if (cron) {
+    const { data: want } = await admin().rpc('workflow_cron_secret')
+    if (!want || !same(cron, String(want))) return json({ error: 'Not allowed' }, 401)
+    const b = await req.json().catch(() => ({}))
+    if (b.action !== 'title' || !b.recording_id) return json({ error: 'Unknown action' }, 400)
+    try {
+      return json(await nameMeeting(String(b.recording_id)))
+    } catch (e) {
+      return json({ error: (e as Error).message }, 500)
+    }
+  }
+
   const secret = (Deno.env.get('ZOOM_WEBHOOK_SECRET') ?? '').trim()
   if (!secret) return json({ error: 'The webhook secret is not set up yet' }, 503)
 
@@ -60,8 +135,7 @@ Deno.serve(async (req) => {
   const rec = (p.object ?? {}) as Record<string, unknown>
   if (!account || !rec.id || !rec.uuid) return json({ ok: true, ignored: 'no meeting' })
 
-  const admin = createClient(Deno.env.get('SUPABASE_URL')!, Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!, { auth: { persistSession: false } })
-  const { data, error } = await admin.rpc('zoom_import_recording', { p_account: account, p_rec: { ...rec, id: String(rec.id) } })
+  const { data, error } = await admin().rpc('zoom_import_recording', { p_account: account, p_rec: { ...rec, id: String(rec.id) } })
   if (error) {
     console.log('zoom-webhook import', error.message)
     // 500: Zoom sends it again later

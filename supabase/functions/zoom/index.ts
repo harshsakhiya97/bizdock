@@ -865,6 +865,39 @@ const extOf = (p: string) => p.split('.').pop()?.toLowerCase() ?? ''
 const mimeOf = (p: string) => ({ mp4: 'video/mp4', m4a: 'audio/mp4', mp3: 'audio/mpeg', wav: 'audio/wav', webm: 'video/webm', mov: 'video/quicktime', ogg: 'audio/ogg', aac: 'audio/aac' })[extOf(p)] ?? 'application/octet-stream'
 
 /** one claimed recording: copy its files, then the transcript and summary (and the note on the lead) */
+/**
+ * A meeting made from an imported Zoom recording (Auto-import recordings): its title becomes "<client> - <purpose>"
+ * (4–6 words) from the AI summary and the transcript — only while it still has Zoom's own topic (a title someone
+ * typed is kept).
+ */
+async function titleImported(admin: SupabaseClient, g: { id: string; key: string; model: string }, recId: string) {
+  const { data: r } = await admin.from('meeting_recordings').select('tenant_id, meeting_id, title, summary, transcript').eq('id', recId).maybeSingle()
+  if (!r?.meeting_id || !r.summary) return { skipped: 'no summary' }
+  const { data: m } = await admin.from('meetings').select('id, title, zoom_import, assigned_to').eq('id', r.meeting_id).maybeSingle()
+  if (!m?.zoom_import || String(m.title ?? '').trim() !== String(r.title ?? '').trim()) return { skipped: 'not imported or already titled' }
+  const { data: host } = await admin.from('tenant_members').select('user_id').eq('id', m.assigned_to).maybeSingle()
+  const { data: prof } = host?.user_id ? await admin.from('profiles').select('full_name').eq('id', host.user_id).maybeSingle() : { data: null }
+  const hostName = String(prof?.full_name ?? '').trim()
+  const prompt = `Below are the AI summary and the start of the transcript of a business meeting in India (Hindi, English or Hinglish).
+Write the meeting's title, in English, as "<client name> - <purpose>", 4 to 6 words in all, e.g. "Dipankar Dey - Podcast proposal call" or "RK Enterprise - Automation demo".
+- <client name>: the main outside person (or their company) this meeting was with — NOT the host${hostName ? ` (${hostName})` : ''} or his own team (Pride, Viral Sakhiya). Take the name from the transcript (speaker names, how people are addressed) and the summary. Spell it properly with capitals.
+- If it was only the host's own team, use "Team" as the name.
+- <purpose>: 2–4 words, what the meeting was for.
+No quotes, no date, no full stop.
+
+SUMMARY:
+${String(r.summary).slice(0, 8000)}
+
+TRANSCRIPT (start):
+${String(r.transcript ?? '').slice(0, 12000)}`
+  const res = await geminiJson(g, [{ text: prompt }], { title: { type: 'STRING' } })
+  await admin.from('ai_usage').insert({ tenant_id: r.tenant_id, integration_id: g.id, model: g.model, feature: 'meeting_title', input_tokens: res.inTok, output_tokens: res.outTok, member_id: null })
+  const title = String(res.out.title ?? '').replace(/["“”.]+/g, '').replace(/\s+/g, ' ').trim().slice(0, 80)
+  if (!title) return { skipped: 'no title' }
+  await admin.from('meetings').update({ title }).eq('id', m.id).eq('zoom_import', true)
+  return { title }
+}
+
 async function workRecording(admin: SupabaseClient, id: string, deadline: number) {
   const { data: r } = await admin.from('meeting_recordings').select('*').eq('id', id).maybeSingle()
   if (!r) return
@@ -957,6 +990,8 @@ async function workRecording(admin: SupabaseClient, id: string, deadline: number
     }
     await admin.from('ai_usage').insert({ tenant_id: r.tenant_id, integration_id: g.id, model: g.model, feature: 'meeting_summary', input_tokens: inTok, output_tokens: outTok, member_id: null })
     await admin.from('meeting_recordings').update({ transcript: transcript || null, summary: summary || null, ai_status: 'done', ai_error: null, ai_at: new Date().toISOString() }).eq('id', id)
+    // an imported recording's meeting: "<client> - <purpose>" as its title
+    if (summary) await titleImported(admin, g, id).catch((e) => console.log('title', (e as Error).message))
     // the summary as a note on the meeting's lead (once)
     if (summary && r.meeting_id && !r.note_added) {
       const { data: m } = await admin.from('meetings').select('lead_id, meeting_date, kind').eq('id', r.meeting_id).maybeSingle()
@@ -1015,6 +1050,31 @@ Deno.serve(async (req) => {
           done.push({ ...d, ...(await findRecording(admin, d.kind, d.id)) })
         } catch (e) {
           done.push({ ...d, error: (e as Error).message })
+        }
+      }
+      return json({ done })
+    }
+    if (action === 'rec_titles') {
+      // imported recordings' meetings still named after Zoom's topic → "<client> - <purpose>" (up to 15 a call)
+      const { data: recs } = await admin
+        .from('meeting_recordings')
+        .select('id, tenant_id, title, meeting:meetings!inner(title, zoom_import)')
+        .eq('meetings.zoom_import', true)
+        .eq('ai_status', 'done')
+        .not('summary', 'is', null)
+        .limit(200)
+      const todo = ((recs ?? []) as unknown as { id: string; tenant_id: string; title: string; meeting: { title: string } }[]).filter((x) => String(x.meeting?.title ?? '').trim() === String(x.title ?? '').trim()).slice(0, 15)
+      const done = []
+      for (const x of todo) {
+        const g = await geminiFor(admin, x.tenant_id)
+        if ('error' in g) {
+          done.push({ id: x.id, error: g.error })
+          continue
+        }
+        try {
+          done.push({ id: x.id, ...(await titleImported(admin, g, x.id)) })
+        } catch (e) {
+          done.push({ id: x.id, error: (e as Error).message })
         }
       }
       return json({ done })
