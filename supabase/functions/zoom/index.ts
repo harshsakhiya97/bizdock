@@ -303,9 +303,14 @@ const regSettings = (on: boolean, recurring: boolean) =>
 /** the meeting's registration questions → Zoom's registration form (custom questions: short text / single choice) */
 async function putQuestions(a: Account, zoomId: string, m: Row) {
   if (!m.needs_registration) return
-  const qs = ((m.reg_questions as Row[]) ?? []).filter((q) => String(q.title ?? '').trim())
+  const all = ((m.reg_questions as Row[]) ?? []).filter((q) => String(q.title ?? '').trim())
+  // Zoom's own fields (city, phone …); last name is always asked, required
+  const ZOOM_FIELDS = ['address', 'city', 'country', 'zip', 'state', 'phone', 'industry', 'org', 'job_title', 'purchasing_time_frame', 'role_in_purchase_process', 'no_of_employees', 'comments']
+  const fields = new Map<string, boolean>([['last_name', true]])
+  for (const q of all) if (ZOOM_FIELDS.includes(String(q.field ?? ''))) fields.set(String(q.field), !!q.required)
+  const qs = all.filter((q) => !ZOOM_FIELDS.includes(String(q.field ?? '')))
   await zoom(a, 'PATCH', `/meetings/${zoomId}/registrants/questions`, {
-    questions: [],
+    questions: [...fields].map(([field_name, required]) => ({ field_name, required })),
     custom_questions: qs.map((q) => ({
       title: String(q.title).trim().slice(0, 300),
       type: q.type === 'single' ? 'single' : 'short',
