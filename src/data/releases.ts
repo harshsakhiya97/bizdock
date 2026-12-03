@@ -13,6 +13,20 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.50',
+    date: '2026-12-03',
+    title: 'Auto-import Zoom recordings by meeting ID',
+    summary: 'A Zoom account can list meeting IDs (like someone’s personal meeting) — every cloud recording of them lands in that team member’s account as its own Done meeting, with video, AI summary and transcript.',
+    new: [
+      'System Connections → Zoom account → Settings → Auto-import recordings: add a Zoom meeting ID and a team member (as many as you like). Each recording of that meeting arrives about 30 minutes after it ends (Zoom webhook “All Recordings have completed”).',
+    ],
+    improved: [
+      'Meetings made from imported recordings show just the Recording section and never create or change anything in Zoom.',
+      'Zoom keys setup prompt: also asks for the past sessions and user recordings scopes.',
+      'Recordings up to 5 GB are copied with their video (long meetings no longer fall back to audio only).',
+    ],
+  },
+  {
     version: '0.49',
     date: '2026-12-02',
     title: 'Parallel workflow branches, free-slots API',
