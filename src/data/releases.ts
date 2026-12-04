@@ -13,6 +13,21 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.52',
+    date: '2026-12-04',
+    title: 'Collections & EMI, Ledger, Bank reconciliation, more connections',
+    summary: 'Three new Payments pages (Collections & EMI, Ledger, Bank reconciliation), an Activity Log, and System Connections for TagMango, WhatsApp via Interakt and FlexiFunnels.',
+    new: [
+      'Payments → Collections & EMI: every unpaid EMI and balance (overdue, due in 7 / 30 days, all due), overdue by age, a WhatsApp reminder and Collect (opens the invoice) on each row; CSV.',
+      'Payments → Ledger: invoices (debit) and payments received (credit) with opening, running and closing balance, by client or billing company; CSV and Print.',
+      'Payments → Bank reconciliation: upload a bank statement CSV; its credits are matched with the payments recorded (UTR / reference, or the same amount within 3 days): Queries to be resolved, Matched, Not in bank yet.',
+      'Activity Log: who did what on which lead, across the workspace (can be hidden per workspace).',
+      'System Connections → FlexiFunnels: pick a funnel and get two webhook URLs to paste in FlexiFunnels — opt-ins become leads, purchases are logged as payments.',
+      'System Connections → TagMango, and Interakt as a WhatsApp provider.',
+    ],
+    improved: ['Access Control leaves out the pages hidden for the workspace, the same as the side menu.'],
+  },
+  {
     version: '0.51',
     date: '2026-12-04',
     title: 'HR & Payroll, done meetings at a glance, registration fields',
