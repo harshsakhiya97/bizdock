@@ -13,6 +13,31 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.55',
+    date: '2026-12-04',
+    title: 'Subscriptions, course reports and Rectify Data',
+    summary: 'A Subscriptions module with part payments and dues, course cards and reports on the dashboard, a 9-hour shift on attendance, simpler tasks, and the Inner Circle sheet in the CRM.',
+    new: [
+      'Subscriptions (side menu): plans (batch series, fixed courses, courses coming later), add a subscription with a payment plan of parts, Dues tab with last paid, next due and renewal; TagMango Edition purchases become subscriptions.',
+      'Lead page → Subscriptions tab: cards with amount, paid, pending, last paid, next due and renewal; add a payment, set the next due, add a subscription.',
+      'Expiry reminders on WhatsApp for subscriptions (once the template is approved).',
+      'Course reports (side menu): students and revenue per course and batch, with a multi-select course filter.',
+      'Rectify Data (support, Owner and admin): mark manual TagMango accesses as subscription, free or course, with a "why it looks off" column.',
+      'Dashboard: course cards (students, leads, revenue) that follow the date filter; each person can edit their own list and compare as cards or a table.',
+      'Leads: a Payment tries column (failed TagMango payments), shown on the lead page and in AI Insights; leads who tried to pay are marked Hot.',
+      'Affiliate links: a Created column and an export of each link’s clicks with buyers and revenue.',
+      'Checkout: a WhatsApp summary of the day’s tasks to the team lead (or the Owner).',
+    ],
+    improved: [
+      'Students: latest purchase first by default.',
+      'Attendance: a 9-hour shift from check-in (+30 min when late after 9:15), with the time to leave and an early-checkout warning.',
+      'Tasks: team leads can assign to any team, members to their own team; Mark done finishes a task (no approval step).',
+      'Lead page: Purchases is now Courses.',
+      'Add purchase: Give it free (₹0) sits in the Payment plan and hides the parts.',
+      'Inner Circle sheet imported: 90 subscriptions with 240 payments.',
+    ],
+  },
+  {
     version: '0.54',
     date: '2026-12-02',
     title: 'Who can add a purchase',
