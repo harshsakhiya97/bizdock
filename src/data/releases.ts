@@ -13,6 +13,22 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.51',
+    date: '2026-12-04',
+    title: 'HR & Payroll, done meetings at a glance, registration fields',
+    summary: 'A new HR & Payroll menu (holidays, leave requests, monthly summary, salary with pay slips, staff details, HR settings); done meetings open short with the recording first; Zoom registration can use Zoom’s own fields.',
+    new: [
+      'HR & Payroll (Owner and Tech Support only): Holidays, Leave requests with approve / reject, Monthly summary, Salary (worked out from attendance and leave; edit, recalculate, mark paid, print the pay slip), Staff details (employee ID, basic salary, UAN / PF, bank) and HR settings (timings, late-mark rule, extra-day pay, paid leaves, per-day salary, pay slip details).',
+      'Registration questions: First name, Last name and Email are always asked; pick Zoom’s own fields (Phone, City, Organization …), the ready-made Branch question, or Other for your own.',
+      'Imported Zoom recordings get a title like “Client - purpose” from their AI summary and transcript.',
+    ],
+    improved: [
+      'A done meeting opens short: who, when, the link and Edit details on top, then its comment and recording.',
+      'Join shows only on meetings not held yet.',
+      'Attendance: Extra days and Holidays cards; holidays and approved leave from HR & Payroll count in it.',
+    ],
+  },
+  {
     version: '0.50',
     date: '2026-12-03',
     title: 'Auto-import Zoom recordings by meeting ID',
