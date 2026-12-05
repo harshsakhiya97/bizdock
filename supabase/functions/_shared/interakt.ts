@@ -150,6 +150,12 @@ export async function interaktSend(cfg: Cfg, to: string, template: string, param
   return { id: d.id ? String(d.id) : null, text }
 }
 
+/** a free text reply (only inside WhatsApp's 24-hour window after the person last wrote) */
+export async function interaktText(cfg: Cfg, to: string, message: string) {
+  const d = await interakt(cfg, 'POST', '/v1/public/message/', { ...splitPhone(to), type: 'Text', callbackData: 'bizdock', data: { message } })
+  return { id: d.id ? String(d.id) : null }
+}
+
 const LANG: Record<string, string> = { en: 'English', en_US: 'English (US)', en_GB: 'English (UK)', hi: 'Hindi', gu: 'Gujarati', mr: 'Marathi', ta: 'Tamil', te: 'Telugu', kn: 'Kannada', bn: 'Bengali', pa: 'Punjabi', ml: 'Malayalam' }
 const CAT: Record<string, string> = { MARKETING: 'Marketing', UTILITY: 'Utility', AUTHENTICATION: 'Authentication' }
 

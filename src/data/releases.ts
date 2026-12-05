@@ -13,6 +13,22 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.58',
+    date: '2026-12-05',
+    title: 'WhatsApp live chat: reply freely for 24 hours',
+    summary: 'When someone writes to you, reply freely in the chat for 24 hours (with emojis); templates open in a side panel with a preview, Live chats have their own filter, and the side menu counts the chats waiting for a reply.',
+    new: [
+      'Individual chat: type a reply (with emojis) while the 24-hour window is open; outside it, only templates.',
+      'Individual chat: All / Live chat filter with counts, and a Live tag on chats you can reply to freely.',
+      'Side menu → WhatsApp → Individual chat: a count of live chats waiting for our reply.',
+    ],
+    improved: [
+      'Sending a template opens on the right: the WhatsApp preview first, then the fields to fill in.',
+      'Dropdowns are wide enough for long names (and wrap the longest).',
+    ],
+    removed: ['Lead page → Follow-ups → WhatsApp: the Send WhatsApp button (the chat below has Reply and templates).'],
+  },
+  {
     version: '0.57',
     date: '2026-12-05',
     title: 'Campaigns: every recipient, and course & plan filters for customers',

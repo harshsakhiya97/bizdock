@@ -4,13 +4,14 @@
 //   POST { tenant_id, action: 'create', template: {...WATI body} } → { ok, result }
 //   POST { tenant_id, action: 'delete', waba_id, name, language }  → { ok }
 //   POST { tenant_id, action: 'send', phone, template, params, body?, lead_id? }  → { ok }  (WhatsApp logs → Chats; kept in the logs)
+//   POST { tenant_id, action: 'text', phone, text, lead_id? }  → { ok }  a free reply, only within 24 hours of the person's last message
 //
 // Who may do what is checked with the CALLER's token (public.wa_can): list = any member of the workspace,
 // send = WhatsApp chats / campaigns or System Connections, create / delete = WhatsApp templates or System Connections.
 // The provider keys are then read on the server and never reach the browser.
 // Providers: WATI and Interakt (Dovesoft / AiSensy / Meta answer "not supported yet").
 import { createClient } from 'npm:@supabase/supabase-js@2.49.4'
-import { interaktCreate, interaktList, interaktSend } from '../_shared/interakt.ts'
+import { interaktCreate, interaktList, interaktSend, interaktText } from '../_shared/interakt.ts'
 
 const cors = {
   'Access-Control-Allow-Origin': '*',
@@ -40,7 +41,7 @@ Deno.serve(async (req) => {
   const tenantId = String(body.tenant_id ?? '')
   if (!tenantId) return fail('Missing workspace')
 
-  const what = body.action === 'list' ? 'list' : body.action === 'send' ? 'send' : 'manage'
+  const what = body.action === 'list' ? 'list' : body.action === 'send' || body.action === 'text' ? 'send' : 'manage'
   const { data: allowed } = await asCaller.rpc('wa_can', { p_tenant: tenantId, p_what: what })
   if (!allowed) return fail(what === 'send' ? 'Your role can’t send WhatsApp messages.' : 'Your role can’t change WhatsApp templates.', 403)
 
@@ -54,6 +55,51 @@ Deno.serve(async (req) => {
   if (!row) return fail('Connect WhatsApp first (System Connections).', 404)
   if (!row.is_enabled) return fail('WhatsApp is paused. Turn it on in System Connections.')
   const cfg = (row.config ?? {}) as Record<string, string>
+
+  // a free text reply: WhatsApp allows it only within 24 hours of the person's last message (the "customer service window")
+  if (body.action === 'text') {
+    let to = String(body.phone ?? '').replace(/\D/g, '')
+    if (to.startsWith('00')) to = to.slice(2)
+    if (to.length === 11 && to.startsWith('0')) to = to.slice(1)
+    if (to.length === 10) to = `91${to}`
+    if (to.length < 11) return fail('Not a valid WhatsApp number.')
+    const text = String(body.text ?? '').trim()
+    if (!text) return fail('Type a message.')
+    if (text.length > 4096) return fail('That message is too long (4,096 characters at most).')
+    const { data: lastIn } = await admin
+      .from('whatsapp_logs')
+      .select('sent_at')
+      .eq('tenant_id', tenantId)
+      .eq('direction', 'in')
+      .like('phone', `%${to.slice(-10)}`)
+      .order('sent_at', { ascending: false })
+      .limit(1)
+      .maybeSingle()
+    if (!lastIn || Date.now() - new Date(String(lastIn.sent_at)).getTime() > 24 * 3_600_000)
+      return fail('The 24-hour window is closed: they haven’t written in the last 24 hours. Send an approved template instead.')
+    const { data: member } = await admin.from('tenant_members').select('id').eq('tenant_id', tenantId).eq('user_id', me.user.id).maybeSingle()
+    const leadId = typeof body.lead_id === 'string' && body.lead_id ? body.lead_id : null
+    const log = { tenant_id: tenantId, direction: 'out', phone: to, lead_id: leadId, template: null, body: text, source: 'app', sent_by: member?.id ?? null }
+    try {
+      let id: string | null = null
+      if (cfg.vendor === 'interakt') id = (await interaktText(cfg, to, text)).id
+      else if (cfg.vendor === 'wati') {
+        const base = (cfg.api_endpoint ?? '').trim().replace(/\/+$/, '').replace(/\/api\/v\d.*$/, '')
+        const token = (cfg.access_token ?? '').trim().replace(/^Bearer\s+/i, '')
+        const res = await fetch(`${base}/api/v1/sendSessionMessage/${to}?messageText=${encodeURIComponent(text)}`, { method: 'POST', headers: { Authorization: `Bearer ${token}`, accept: 'application/json' } })
+        const d = (await res.json().catch(() => ({}))) as Record<string, unknown>
+        if (!res.ok || d.result === false) throw new Error(String(d.info ?? d.message ?? `WATI didn't send it (error ${res.status}).`))
+        const m = (d.message ?? {}) as Record<string, unknown>
+        id = m.whatsappMessageId ? String(m.whatsappMessageId) : m.id ? String(m.id) : null
+      } else return fail('Replies from this WhatsApp provider aren’t supported yet.')
+      await admin.from('whatsapp_logs').insert({ ...log, status: 'sent', wati_id: id })
+      if (leadId) await admin.from('lead_messages').insert({ tenant_id: tenantId, lead_id: leadId, channel: 'whatsapp', title: 'Reply', body: text, via: 'app' })
+      return json({ ok: true })
+    } catch (e) {
+      await admin.from('whatsapp_logs').insert({ ...log, status: 'failed', error: (e as Error).message.slice(0, 300) })
+      return fail((e as Error).message ?? 'Something went wrong', 502)
+    }
+  }
   if (cfg.vendor === 'interakt') {
     try {
       switch (body.action) {
