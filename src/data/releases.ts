@@ -13,6 +13,17 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.57',
+    date: '2026-12-05',
+    title: 'Campaigns: every recipient, and course & plan filters for customers',
+    summary: 'A campaign shows all its recipients (not just the first 1,000), and the Customers audience loads at once with Courses and Subscription plans filters.',
+    new: ['New campaign → Customers: Courses and Subscription plans filters (multi-select; a plan counts while the subscription is running).'],
+    fixed: [
+      'Campaign details: the list of people shows everyone, not only the first 1,000.',
+      'New campaign → Customers: no longer stuck on Loading… (the students are worked out on the server).',
+    ],
+  },
+  {
     version: '0.56',
     date: '2026-12-05',
     title: 'WhatsApp delivery and replies from Interakt',
