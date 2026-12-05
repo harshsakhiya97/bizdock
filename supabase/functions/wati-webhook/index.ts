@@ -5,6 +5,10 @@
 //   sentMessageDELIVERED / sentMessageREAD / templateMessageFailed … → delivered / read time or failure on the log
 //     (these carry no number: matched on WATI's ids, else the number inside the wamid and that number's latest send)
 //
+// Interakt's webhook (same URL, Interakt → Settings → Developer Setting) is read too: its events
+//   message_received / message_api_delivered / message_api_read / message_api_failed (and the campaign_* ones)
+// are turned into WATI's shape first (fromInterakt), so everything below treats both the same.
+//
 // Always answers 200 (WATI retries otherwise); unknown events are ignored.
 //
 // In batches: a customer's message goes in at once; every other update is only noted in wati_events (one quick
@@ -49,6 +53,26 @@ const when = (raw: unknown) => {
 const must = (r: { error: { message: string } | null }) => {
   if (r.error) throw new Error(r.error.message)
 }
+/** an Interakt event in WATI's shape; null = not one we use (e.g. "sent": the log already has Interakt's id) */
+const fromInterakt = (b: Row): Row | null => {
+  const type = String(b.type ?? '')
+  const d = (b.data ?? {}) as Row
+  const m = (d.message ?? {}) as Row
+  const c = (d.customer ?? {}) as Row
+  const waId = String(c.channel_phone_number ?? '') || `${String(c.country_code ?? '').replace(/\D/g, '')}${String(c.phone_number ?? '')}`
+  const id = String(m.id ?? '')
+  const utc = (v: unknown) => (v ? `${String(v).replace(' ', 'T')}${/Z|[+-]\d\d:?\d\d$/.test(String(v)) ? '' : 'Z'}` : String(b.timestamp ?? ''))
+  if (/received/i.test(type)) {
+    const text = String(m.message ?? '').trim() || (m.message_content_type ? `[${String(m.message_content_type)}]` : '')
+    return { eventType: 'message', waId, text, id, timestamp: utc(m.received_at_utc) }
+  }
+  if (/_read$/i.test(type)) return { eventType: 'sentMessageREAD', waId, id, timestamp: utc(m.seen_at_utc) }
+  if (/_delivered$/i.test(type)) return { eventType: 'sentMessageDELIVERED', waId, id, timestamp: utc(m.delivered_at_utc) }
+  if (/_failed$/i.test(type)) return { eventType: 'templateMessageFailed', waId, id, failedDetail: String(m.channel_failure_reason ?? '') || 'WhatsApp couldn’t deliver it', timestamp: utc(b.timestamp) }
+  return null
+}
+const isInterakt = (b: Row) => typeof b.type === 'string' && typeof b.data === 'object' && b.data !== null && 'message' in (b.data as Row)
+
 /** a customer's message (goes in at once), else a status update (goes in the batch) */
 const isIncoming = (b: Row) => {
   const event = String(b.eventType ?? b.event ?? '').trim()
@@ -224,6 +248,14 @@ Deno.serve(async (req) => {
     b = await req.json()
   } catch {
     return ok({ ok: false, error: 'Send JSON' })
+  }
+  if (isInterakt(b)) {
+    const w = fromInterakt(b)
+    if (!w) {
+      await admin.from('whatsapp_hooks').update({ last_event_at: new Date().toISOString() }).eq('tenant_id', tenant)
+      return ok({ ok: true, ignored: String(b.type) })
+    }
+    b = w
   }
 
   if (isIncoming(b)) {

@@ -13,6 +13,15 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.56',
+    date: '2026-12-05',
+    title: 'WhatsApp delivery and replies from Interakt',
+    summary: 'Campaigns and messages sent through Interakt now show delivered, read and failed, and customer replies come into Chats.',
+    new: ['System Connections → WhatsApp (Interakt): the webhook URL to paste in Interakt, on the CRM’s own address (<CRM>/webhook/?key=…), with the last event received.'],
+    improved: ['WhatsApp campaigns and logs (Interakt): delivered, read and failed (with the reason) are tracked, and replies show in Chats.'],
+    fixed: ['WhatsApp to numbers outside India: the country code is read correctly (e.g. +61 Australia was sent as +6).'],
+  },
+  {
     version: '0.55',
     date: '2026-12-04',
     title: 'Subscriptions, course reports and Rectify Data',

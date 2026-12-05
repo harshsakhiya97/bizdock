@@ -109,13 +109,19 @@ export async function interaktFind(cfg: Cfg, name: string) {
 }
 
 /** "+91 98765 43210" / "919876543210" / "9876543210" → { countryCode: '+91', phoneNumber: '9876543210' } */
+const TWO_DIGIT = new Set(['20', '27', '30', '31', '32', '33', '34', '36', '39', '40', '41', '43', '44', '45', '46', '47', '48', '49', '51', '52', '53', '54', '55', '56', '57', '58', '60', '61', '62', '63', '64', '65', '66', '81', '82', '84', '86', '90', '91', '92', '93', '94', '95', '98'])
+/** a number → Interakt's country code + number: 10 digits are Indian; otherwise the country code is read from the front (e.g. 61 3 5034 5555 → +61) */
 export function splitPhone(raw: string) {
   let d = String(raw ?? '').replace(/\D/g, '')
   if (d.startsWith('00')) d = d.slice(2)
   if (d.length === 11 && d.startsWith('0')) d = d.slice(1)
   if (d.length === 10) return { countryCode: '+91', phoneNumber: d }
   if (d.length === 12 && d.startsWith('91')) return { countryCode: '+91', phoneNumber: d.slice(2) }
-  if (d.length > 10) return { countryCode: `+${d.slice(0, d.length - 10)}`, phoneNumber: d.slice(-10) }
+  if (d.length > 10) {
+    // the country code's own length (ITU): 1 and 7 are one digit, these are two, every other code is three
+    const cc = /^[17]/.test(d) ? d.slice(0, 1) : TWO_DIGIT.has(d.slice(0, 2)) ? d.slice(0, 2) : d.slice(0, 3)
+    return { countryCode: `+${cc}`, phoneNumber: d.slice(cc.length) }
+  }
   throw new Error('Not a valid WhatsApp number.')
 }
 
