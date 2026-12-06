@@ -9,6 +9,8 @@ import { WhatsNewPage } from '@/pages/WhatsNew'
 import { GitGraphPage } from '@/pages/GitGraph'
 import { TenantDetailPage } from '@/tenants/TenantDetailPage'
 import { TenantsPage } from '@/tenants/TenantsPage'
+import { EmailPage } from '@/mail/EmailPage'
+import { ConnectionsPage } from '@/connections/ConnectionsPage'
 
 export default function App() {
   return (
@@ -21,6 +23,8 @@ export default function App() {
               <Route path="/dashboard" element={<DashboardPage />} />
               <Route path="/clients" element={<TenantsPage />} />
               <Route path="/clients/:id" element={<TenantDetailPage />} />
+              <Route path="/email/*" element={<EmailPage />} />
+              <Route path="/connections" element={<ConnectionsPage />} />
               <Route path="/profile" element={<ProfilePage />} />
               <Route path="/whats-new" element={<WhatsNewPage />} />
               <Route path="/whats-new/git" element={<GitGraphPage />} />

@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { NavLink, Outlet, useLocation } from 'react-router'
 import { LogOut, Menu, PanelLeft } from 'lucide-react'
 import { displayName, useAuth } from '@/auth/useAuth'
@@ -7,6 +7,7 @@ import { LogoLockup } from '@/components/Logo'
 import { LogoutDialog } from '@/components/LogoutDialog'
 import { APP_VERSION } from '@/config'
 import { cn } from '@/lib/cn'
+import { MAIL_CHANGED, unreadCount } from '@/mail/api'
 import { NotificationBell } from './NotificationBell'
 import { metaFor, navSections, tabNames } from './nav'
 
@@ -31,6 +32,20 @@ export function AppLayout() {
   const Icon = meta.icon
   const name = displayName(profile?.full_name, user?.email)
   const email = profile?.email ?? user?.email ?? ''
+
+  // Email: unread conversations on the menu item (every minute, and straight after reading / checking mail)
+  const [mailUnread, setMailUnread] = useState(0)
+  useEffect(() => {
+    const load = () => void unreadCount().then(setMailUnread, () => undefined)
+    load()
+    const t = window.setInterval(load, 60_000)
+    window.addEventListener(MAIL_CHANGED, load)
+    return () => {
+      window.clearInterval(t)
+      window.removeEventListener(MAIL_CHANGED, load)
+    }
+  }, [])
+  const counts: Record<string, number> = { mail: mailUnread }
 
   const sections = navSections
   const tabs = sections.flatMap((s) => s.items).filter((i) => tabNames[i.to])
@@ -60,10 +75,11 @@ export function AppLayout() {
           {sections.map((section) => (
             <div key={section.title}>
               <div className="nav-section-label">{section.title}</div>
-              {section.items.map(({ to, label, icon: I }) => (
+              {section.items.map(({ to, label, icon: I, count }) => (
                 <NavLink key={to} to={to} className="nav-item" title={label} onClick={() => setMobileOpen(false)}>
                   <I size={17} strokeWidth={1.9} />
                   <span className="nav-text">{label}</span>
+                  {count && counts[count] > 0 && <span className="count-pill">{counts[count] > 99 ? '99+' : counts[count]}</span>}
                 </NavLink>
               ))}
             </div>

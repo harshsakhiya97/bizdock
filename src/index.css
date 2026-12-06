@@ -1,9 +1,12 @@
 @import "tailwindcss";
 @import "@fontsource-variable/inter";
+@import "@fontsource-variable/plus-jakarta-sans";
 
 /* Theme kit (Muzic Lover structure, BizDock colours). */
 @import "./styles/theme.css" layer(components);
 @import "./styles/app.css" layer(components);
+/* the "Soft Indigo" look on top (same as the Pride client app) */
+@import "./styles/soft.css" layer(components);
 
 /* Tailwind utilities read the same tokens */
 @theme inline {

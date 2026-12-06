@@ -13,6 +13,24 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.53',
+    date: '2026-12-06',
+    title: 'BizDock admin: Email and System Connections',
+    summary: 'The BizDock admin (admin.bizdock.in) gets its own Email — support@ / tech@ and other mailboxes read, answered and sent from the admin, laid out like Gmail — and a System Connections page to connect them. The admin now has the Pride look.',
+    new: [
+      'Admin → System Connections → Email: add as many mailboxes as you like (cPanel / own domain, Gmail / Google Workspace, Zoho, Yahoo or other); the service is picked from the email and fills in its servers; Keys and Prompt & steps tabs; check now, pause, settings, remove.',
+      'Admin → Email: Inbox, Unread, Sent and Scheduled with the mailbox dropdown, search, rows per page; new mail every 2 minutes; unread count in the menu.',
+      'Open an email: the whole conversation, “to Name ▾” with from / to / cc / date / subject, attachments, Reply, Reply all and Forward.',
+      'New Message window (bottom right, minimise / full screen): To / Cc / Bcc suggest people already in the mail, formatting (size, bold, colour, lists, align, quote), links, emoji, photos in the email, Drive links, attachments with a progress bar, signature on / off, plain text mode.',
+      'Schedule send: tomorrow morning / afternoon, Monday morning or any date and time (India time); Scheduled tab to see and cancel them.',
+    ],
+    improved: [
+      'Admin: same look as Pride (Soft Indigo colours, Plus Jakarta Sans headings), full-width pages.',
+      'Admin lists: 20 rows a page with a Rows dropdown.',
+      'Admin deploys with npm run deploy to admin.bizdock.in.',
+    ],
+  },
+  {
     version: '0.52',
     date: '2026-12-05',
     title: 'WhatsApp live chat',
