@@ -13,6 +13,12 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.56',
+    date: '2026-12-07',
+    title: 'Collections & EMI loads fast',
+    fixed: ['Collections & EMI: no more "statement timeout" — unpaid course EMIs are found straight away.'],
+  },
+  {
     version: '0.55',
     date: '2026-12-07',
     title: 'Collections & EMI: course EMIs, cleaner filters',
