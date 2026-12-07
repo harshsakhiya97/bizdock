@@ -9,8 +9,10 @@
 //   POST { action: 'again', state }  → { url }: another try with a new state (the app follows result.retry)
 //   POST { action: 'done', state }   → keep it as it is
 //
-// Secrets: ZOOM_OAUTH_CLIENT_ID, ZOOM_OAUTH_CLIENT_SECRET (the BizDock app's credentials). Tokens never reach the browser.
+// Secrets: ZOOM_OAUTH_CLIENT_ID, ZOOM_OAUTH_CLIENT_SECRET (the BizDock app's credentials), pasted in the admin
+// (System Connections → Zoom app; public.platform_secrets) or set as edge function secrets. Tokens never reach the browser.
 import { createClient } from 'npm:@supabase/supabase-js@2.49.4'
+import { platformSecret } from '../_shared/platform-secret.ts'
 
 const cors = {
   'Access-Control-Allow-Origin': '*',
@@ -28,8 +30,8 @@ type Result = { ok?: boolean; already?: boolean; message?: string; integration_i
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: cors })
   const admin = createClient(Deno.env.get('SUPABASE_URL')!, Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!, { auth: { persistSession: false } })
-  const clientId = (Deno.env.get('ZOOM_OAUTH_CLIENT_ID') ?? '').trim()
-  const clientSecret = (Deno.env.get('ZOOM_OAUTH_CLIENT_SECRET') ?? '').trim()
+  const clientId = await platformSecret(admin, 'ZOOM_OAUTH_CLIENT_ID')
+  const clientSecret = await platformSecret(admin, 'ZOOM_OAUTH_CLIENT_SECRET')
 
   // ---- from the app ----
   if (req.method === 'POST') {
