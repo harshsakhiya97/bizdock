@@ -13,6 +13,16 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.55',
+    date: '2026-12-07',
+    title: 'Collections & EMI: course EMIs, cleaner filters',
+    improved: [
+      'Collections & EMI also lists unpaid course-purchase EMIs (Collect opens the student).',
+      'Collections & EMI: tabs with their counts in the panel bar; Overdue by age is a dropdown in the filters row.',
+      'Bank reconciliation: tabs with their counts in the panel bar.',
+    ],
+  },
+  {
     version: '0.54',
     date: '2026-12-07',
     title: 'Side menu: indented sub-pages',
