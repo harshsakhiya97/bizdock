@@ -13,6 +13,16 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.59',
+    date: '2026-12-07',
+    title: 'Courses: drag to reorder',
+    summary: 'Put your course list in order by dragging, in Edit list and right on the dashboard.',
+    improved: [
+      'Dashboard → Courses: drag a card (or a table row) to reorder; saved as your list.',
+      'Courses → Edit list: drag rows by the grip instead of the up / down arrows.',
+    ],
+  },
+  {
     version: '0.57',
     date: '2026-12-07',
     title: 'Dropdowns with checkboxes: left-aligned',
