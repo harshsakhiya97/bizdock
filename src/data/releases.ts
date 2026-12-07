@@ -13,6 +13,12 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.54',
+    date: '2026-12-07',
+    title: 'Side menu: indented sub-pages',
+    improved: ['Side menu: sub-pages (Funnels, Workflows, WhatsApp chats …) sit indented under their group, as in Manifest Anything.'],
+  },
+  {
     version: '0.53',
     date: '2026-12-07',
     title: 'Courses like Manifest Anything: Students by level, course reports, sectioned menu',
