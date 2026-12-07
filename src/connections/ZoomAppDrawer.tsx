@@ -137,7 +137,7 @@ export function ZoomAppDrawer({
             />
           </div>
           <CopyUrl label="OAuth Redirect URL" url={ZOOM_REDIRECT_URL} hint="Paste in the Zoom app: OAuth Redirect URL and OAuth Allow List." />
-          <CopyUrl label="Event notification endpoint URL" url={ZOOM_EVENT_URL} hint="Paste in the Zoom app: Features → Event Subscription." />
+          <CopyUrl label="Event notification endpoint URL" url={ZOOM_EVENT_URL} hint="Paste in the Zoom app: Features → Event Subscription, and as the Deauthorization Notification Endpoint URL." />
         </form>
       ) : (
         <div className="stack">

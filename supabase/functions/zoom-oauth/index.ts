@@ -20,7 +20,9 @@ const cors = {
   'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
 }
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { ...cors, 'Content-Type': 'application/json' } })
-const redirectUri = () => `${Deno.env.get('SUPABASE_URL')}/functions/v1/zoom-oauth`
+// Zoom only accepts a redirect on a verified domain: bizdock.in/api/zoom-oauth.php hands the visit on to this function.
+// It must match the OAuth Redirect URL in BizDock's Zoom app exactly.
+const redirectUri = () => Deno.env.get('ZOOM_REDIRECT_URL') || 'https://bizdock.in/api/zoom-oauth.php'
 const authorizeUrl = (clientId: string, state: string) =>
   `https://zoom.us/oauth/authorize?${new URLSearchParams({ response_type: 'code', client_id: clientId, redirect_uri: redirectUri(), state })}`
 const newState = () => Array.from(crypto.getRandomValues(new Uint8Array(24)), (x) => x.toString(16).padStart(2, '0')).join('')

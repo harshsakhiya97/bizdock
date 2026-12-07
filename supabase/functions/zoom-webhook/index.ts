@@ -1,6 +1,7 @@
 // zoom-webhook: public — Zoom's event notifications (Event Subscriptions of a Zoom app).
 //
 //   POST https://<project>.supabase.co/functions/v1/zoom-webhook      (deploy with --no-verify-jwt)
+//   BizDock's own Zoom app calls https://bizdock.in/api/zoom-webhook.php, which forwards here unchanged (site-api/).
 //
 // "app_deauthorized" (the app removed from a Zoom account): that account's Zoom logins are deleted and it shows Reconnect.
 //

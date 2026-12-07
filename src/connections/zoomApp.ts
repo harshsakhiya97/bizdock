@@ -5,10 +5,10 @@ export type SecretKey = 'ZOOM_OAUTH_CLIENT_ID' | 'ZOOM_OAUTH_CLIENT_SECRET' | 'Z
 export type SecretStatus = { key: SecretKey; is_set: boolean; preview: string | null; updated_at: string | null }
 export type ZoomConnection = { tenant_name: string; zoom_email: string | null; status: string; last_error: string | null; connected_at: string }
 
-const FN = 'https://tnnjudehqalkgglzkfik.supabase.co/functions/v1'
-/** what goes into the Zoom app's settings */
-export const ZOOM_REDIRECT_URL = `${FN}/zoom-oauth`
-export const ZOOM_EVENT_URL = `${FN}/zoom-webhook`
+/** what goes into the Zoom app's settings: on bizdock.in (Zoom only accepts verified domains), forwarded to the
+ *  zoom-oauth / zoom-webhook functions by site-api/ (npm run deploy:api) */
+export const ZOOM_REDIRECT_URL = 'https://bizdock.in/api/zoom-oauth.php'
+export const ZOOM_EVENT_URL = 'https://bizdock.in/api/zoom-webhook.php'
 
 export async function zoomAppStatus() {
   const { data, error } = await supabase.rpc('admin_platform_secrets')

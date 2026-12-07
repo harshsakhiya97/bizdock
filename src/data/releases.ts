@@ -13,6 +13,19 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.56',
+    date: '2026-12-07',
+    title: 'Zoom app URLs on bizdock.in',
+    summary: 'Zoom only accepts web addresses on a domain BizDock owns, so the Zoom app now calls bizdock.in/api, which passes each call on to BizDock unchanged.',
+    new: [
+      'bizdock.in/api/zoom-oauth.php (Connect with Zoom return) and bizdock.in/api/zoom-webhook.php (recordings, URL validation, app removed): forward to the zoom-oauth and zoom-webhook functions. Uploaded with npm run deploy:api (site-api/).',
+    ],
+    improved: [
+      'Admin → System Connections → Zoom app shows the bizdock.in URLs to paste into Zoom (Redirect URL and Allow List; Event endpoint and Deauthorization endpoint).',
+      'zoom-oauth uses https://bizdock.in/api/zoom-oauth.php as its redirect URL. Accounts already connected keep working.',
+    ],
+  },
+  {
     version: '0.55',
     date: '2026-12-07',
     title: 'BizDock’s Zoom app: one-click Connect with Zoom for every client',

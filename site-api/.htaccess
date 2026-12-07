@@ -1,0 +1,4 @@
+# bizdock.in/api — BizDock's Zoom forwarders. Keep the website's page rewrites out of this folder.
+<IfModule mod_rewrite.c>
+  RewriteEngine Off
+</IfModule>
