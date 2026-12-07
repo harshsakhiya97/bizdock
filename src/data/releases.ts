@@ -13,6 +13,26 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.53',
+    date: '2026-12-07',
+    title: 'Courses like Manifest Anything: Students by level, course reports, sectioned menu',
+    summary: 'Parenting Coaching works like Manifest Anything: course dashboard, Leads and Students lists with a board by course level, course reports, course invoices / payments / purchases, a sectioned side menu and Amiett-style student pages; Podcast Studio keeps its studio pages.',
+    new: [
+      'Dashboard (course businesses): the course dashboard with major courses and a new Students by level section.',
+      'Leads and Students: server-side lists with List / Board; the Students board has a column per course level (hover a title for its courses).',
+      'Reports → Course reports: every course and batch with students, new students, leads (payment failed), revenue and refunds.',
+      'Billing (course businesses): Invoices, Payments and Purchases from TagMango and the CRM.',
+      'Masters → Courses: a Level for each course, and a Major course that groups its batches on the Dashboard.',
+      'Every list table can be sorted by clicking a column heading.',
+      'System Connections: every connection has Keys and Prompt & steps tabs.',
+    ],
+    improved: [
+      'Side menu in sections (Overview, Students, Billing, Reports, Team, Growth, Settings), by the business picked in the top bar; Access Control matches it.',
+      'Customers are called Students (and products Courses) in course businesses; Podcast Studio keeps Customers.',
+      'Student pages: Lead date and TagMango ID in Lead Information, a Courses tab and course invoices.',
+    ],
+  },
+  {
     version: '0.52',
     date: '2026-12-04',
     title: 'Collections & EMI, Ledger, Bank reconciliation, more connections',
