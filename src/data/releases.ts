@@ -13,6 +13,23 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.54',
+    date: '2026-12-07',
+    title: 'Instant meeting, copy invite on save, Zoom account clashes',
+    summary: 'Start a Zoom meeting in two clicks; new meetings wait until Zoom has made them and can copy the invite straight away; the Zoom account shows if it already has a meeting at that time.',
+    new: [
+      'My Calendar → Instant meeting: pick Lead or Team, the lead (or team members) and the Zoom account; it starts in 2 minutes for 1 hour.',
+      'Save & copy invite (Schedule) and Start & copy invite (Instant meeting): the Zoom invitation is copied once the meeting is made.',
+      'Under the Zoom account: a note when that account already has a meeting at the picked time (you can still create it).',
+    ],
+    improved: [
+      'A new Zoom meeting’s panel stays open until it’s made on Zoom (or shows Zoom’s error).',
+      'Calendar List view shows the whole month, past days too; no phone numbers in it.',
+      'A meeting marked No-show by itself goes back to Done when Zoom’s attendance later shows someone joined (e.g. it started late).',
+    ],
+    removed: ['Schedule meeting: the note under the Zoom account about creating on save.'],
+  },
+  {
     version: '0.53',
     date: '2026-12-06',
     title: 'BizDock admin: Email and System Connections',
