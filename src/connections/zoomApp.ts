@@ -13,7 +13,8 @@ export const ZOOM_EVENT_URL = 'https://bizdock.in/api/zoom-webhook.php'
 export async function zoomAppStatus() {
   const { data, error } = await supabase.rpc('admin_platform_secrets')
   if (error) throw new Error(error.message)
-  return (data ?? []) as SecretStatus[]
+  // the Zoom app's own keys (the list also holds the Google Ads app's)
+  return ((data ?? []) as SecretStatus[]).filter((k) => k.key.startsWith('ZOOM_'))
 }
 
 /** saves the filled-in keys (an empty one keeps what's saved) */

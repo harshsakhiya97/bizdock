@@ -11,8 +11,8 @@ const TABS = [
   ['steps', 'Prompt & steps'],
 ] as const
 
-/** a URL to paste into the Zoom app, with Copy */
-function CopyUrl({ label, url, hint }: { label: string; url: string; hint: string }) {
+/** a URL to paste into an app's settings (Zoom, Google), with Copy */
+export function CopyUrl({ label, url, hint }: { label: string; url: string; hint: string }) {
   const [copied, setCopied] = useState(false)
   return (
     <div className="span-2">

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Upload site-api/ (BizDock's Zoom forwarders) to bizdock.in/api by FTP:  npm run deploy:api
+# Upload site-api/ (BizDock's Zoom and Google forwarders) to bizdock.in/api by FTP:  npm run deploy:api
 # Same FTP account and password files as `npm run deploy` (deploy.config); only the folder differs.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -22,7 +22,7 @@ REMOTE="ftp://${FTP_HOST}:${FTP_PORT:-21}/${API_PATH#/}"
 REMOTE="${REMOTE%/}"
 
 cd site-api
-for f in .htaccess zoom-oauth.php zoom-webhook.php; do
+for f in .htaccess zoom-oauth.php zoom-webhook.php google-oauth.php; do
   echo "  ▸ $f"
   curl -sS --fail --ftp-create-dirs ${SSL[@]+"${SSL[@]}"} --user "${FTP_USER}:${PASS}" -T "$f" "${REMOTE}/${f}"
 done

@@ -13,6 +13,21 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.57',
+    date: '2026-12-08',
+    title: 'Connect Google Ads in one click; removing a Zoom account',
+    summary: 'BizDock now has its own Google app: its two keys are pasted once in the admin, and every client connects Google Ads with Google’s login and picks the ad accounts. Removing a Zoom account in a client’s CRM now works and says what happens to its meetings.',
+    new: [
+      'Admin → System Connections → Google Ads app: paste the Google Cloud OAuth Client ID and Client Secret once (Keys and Prompt & steps tabs, with the redirect URI to copy); see which clients have connected Google Ads and which need reconnecting. No developer token (Google ended them in September 2026; access follows the Cloud project’s level).',
+      'google-oauth function and bizdock.in/api/google-oauth.php (forwarder, npm run deploy:api): Google’s login → the ad accounts the login sees, also under its manager accounts → the client ticks which to bring in.',
+      'Database (add-only): google_oauth_states, google_oauth_tokens, google_ad_accounts.login_customer_id, google_oauth_result, admin_google_connections; platform_secrets accepts the Google app keys.',
+    ],
+    improved: [
+      'google-ads reads connections made with Connect Google Ads (BizDock’s Google app + the client’s Google login), each ad account through its manager account when needed. Connections with keys work as before.',
+      'Admin Zoom app card counts only the Zoom keys.',
+    ],
+  },
+  {
     version: '0.56',
     date: '2026-12-07',
     title: 'Zoom app URLs on bizdock.in',
