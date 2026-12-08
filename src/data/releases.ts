@@ -13,6 +13,17 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.60',
+    date: '2026-12-08',
+    title: 'Business and personal connections (My Google Drive); Drive Trash like Google’s',
+    summary: 'A connection is now the business’s (System Connections, optionally limited to chosen members) or one team member’s own (My connections, private).',
+    new: [
+      'Admin → Clients → Connections: My Google Drive (personal) per client.',
+      'Database: integrations.owner_member_id (personal, private: only that member reads / changes it — policies narrowed to business rows plus an own-row policy) and access_members (a business connection limited to members); integrations_list shows business ones only; my_connections, can_connect_personal; Zoom → Drive uses business Drives only.',
+      'google-oauth: Connect my Google Drive (personal); google-drive: each member sees the business Drives they may use plus their own; Trash shows only items trashed themselves, newest first.',
+    ],
+  },
+  {
     version: '0.59',
     date: '2026-12-08',
     title: 'Zoom recordings in Drive by meeting; one Google app card for Google Ads and Drive',

@@ -119,19 +119,24 @@ Deno.serve(async (req) => {
     if (b.action === 'start') {
       const tenantId = String(b.tenant_id ?? '')
       const kind = b.kind === 'drive' ? 'drive' : 'ads'
-      const what = kind === 'drive' ? 'Google Drive' : 'Google Ads'
-      const { data: may } = await asCaller.rpc('can_manage_integrations', { p_tenant: tenantId })
-      if (!may) return json({ error: `You need “Settings & integrations” access to connect ${what}.` }, 403)
+      // personal: the member's own Drive (My Profile → My connections), private to them; else the business's (System Connections)
+      const personal = kind === 'drive' && !!b.personal
+      const what = personal ? 'your own Google Drive' : kind === 'drive' ? 'Google Drive' : 'Google Ads'
+      const { data: may } = personal
+        ? await asCaller.rpc('can_connect_personal', { p_tenant: tenantId, p_module: 'drive' })
+        : await asCaller.rpc('can_manage_integrations', { p_tenant: tenantId })
+      if (!may) return json({ error: personal ? 'You aren’t allowed to connect your own Google Drive (Access Control → Drive).' : `You need “Settings & integrations” access to connect ${what}.` }, 403)
       const { data: t } = await admin.from('tenants').select('connections').eq('id', tenantId).maybeSingle()
-      if (!(t?.connections as Record<string, { allowed?: boolean }> | null)?.[kind === 'drive' ? 'google_drive' : 'google_ads']?.allowed)
-        return json({ error: `${what} isn’t enabled for your workspace. Ask BizDock to turn it on.` }, 400)
+      if (!(t?.connections as Record<string, { allowed?: boolean }> | null)?.[personal ? 'my_google_drive' : kind === 'drive' ? 'google_drive' : 'google_ads']?.allowed)
+        return json({ error: `Connecting ${what} isn’t enabled for your workspace. Ask BizDock to turn it on.` }, 400)
       const { data: m } = await admin.from('tenant_members').select('id').eq('tenant_id', tenantId).eq('user_id', me.user.id).maybeSingle()
       // the app's page the popup ends on (https, or http for localhost)
       const back = /^(https:\/\/[a-z0-9.-]+|http:\/\/localhost)(:\d+)?(\/[\w./-]*)?$/i.test(String(b.back ?? '')) ? String(b.back) : null
       const state = newState()
       // Drive: Reconnect / Change account renews this connection
       const target = kind === 'drive' && b.integration_id ? String(b.integration_id) : null
-      const { error } = await admin.from('google_oauth_states').insert({ id: state, kind, tenant_id: tenantId, member_id: m?.id ?? null, user_id: me.user.id, result: { kind, back, target } })
+      if (personal && !m?.id) return json({ error: 'You aren’t a member of this workspace.' }, 403)
+      const { error } = await admin.from('google_oauth_states').insert({ id: state, kind, tenant_id: tenantId, member_id: m?.id ?? null, user_id: me.user.id, result: { kind, back, target, personal } })
       if (error) return json({ error: error.message }, 500)
       const url = `https://accounts.google.com/o/oauth2/v2/auth?${new URLSearchParams({
         client_id: clientId,
@@ -270,8 +275,11 @@ Deno.serve(async (req) => {
     }
     if (isDrive) {
       // a workspace can connect several Drives: the one being reconnected, else the same Google login already here, else a new one
-      const target = ((st.result ?? {}) as { target?: string }).target
-      const { data: rows } = await admin.from('integrations').select('id, config').eq('tenant_id', st.tenant_id).eq('provider', 'google_drive')
+      const { target, personal } = (st.result ?? {}) as { target?: string; personal?: boolean }
+      // the business's Drives, or (personal) this member's own
+      let q = admin.from('integrations').select('id, config').eq('tenant_id', st.tenant_id).eq('provider', 'google_drive')
+      q = personal ? q.eq('owner_member_id', st.member_id) : q.is('owner_member_id', null)
+      const { data: rows } = await q
       const list = (rows ?? []) as { id: string; config: Record<string, string> | null }[]
       const row = list.find((x) => x.id === target) ?? list.find((x) => email && x.config?.google_email === email)
       const config = { ...(row?.config ?? {}), auth: 'oauth', google_email: String(email ?? '') }
@@ -283,7 +291,16 @@ Deno.serve(async (req) => {
       } else {
         const { data: ins, error } = await admin
           .from('integrations')
-          .insert({ tenant_id: st.tenant_id, provider: 'google_drive', label: email ?? 'Google Drive', config, status: 'connected', is_enabled: true, connected_by: st.member_id })
+          .insert({
+            tenant_id: st.tenant_id,
+            provider: 'google_drive',
+            label: email ?? 'Google Drive',
+            config,
+            status: 'connected',
+            is_enabled: true,
+            connected_by: st.member_id,
+            owner_member_id: personal ? st.member_id : null,
+          })
           .select('id')
           .single()
         if (error) return finish({ ok: false, message: error.message })
@@ -293,7 +310,7 @@ Deno.serve(async (req) => {
         .from('google_oauth_tokens')
         .upsert({ integration_id: integrationId, refresh_token: tok.refresh_token, google_email: email, updated_at: new Date().toISOString() })
       if (tErr) return finish({ ok: false, message: tErr.message })
-      return finish({ ok: true, message: `Google Drive connected${email ? ` (${email})` : ''}.`, integration_id: integrationId }, { used_at: new Date().toISOString() })
+      return finish({ ok: true, message: `${personal ? 'Your Google Drive' : 'Google Drive'} connected${email ? ` (${email})` : ''}.`, integration_id: integrationId }, { used_at: new Date().toISOString() })
     }
     const list = await findAccounts(String(tok.access_token), dev)
     if (!list.length) return finish({ ok: false, message: `${email ?? 'This Google login'} has no Google Ads accounts it can read. Log in with the Google account you use for Google Ads.` })

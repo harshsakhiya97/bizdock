@@ -24,7 +24,7 @@ const cors = {
   'Access-Control-Expose-Headers': 'content-type, content-disposition, content-length',
 }
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { ...cors, 'Content-Type': 'application/json' } })
-const FIELDS = 'id,name,mimeType,size,modifiedTime,viewedByMeTime,iconLink,thumbnailLink,webViewLink,starred,trashed,ownedByMe,owners(displayName,emailAddress),shared,parents'
+const FIELDS = 'id,name,mimeType,size,modifiedTime,viewedByMeTime,trashedTime,explicitlyTrashed,iconLink,thumbnailLink,webViewLink,starred,trashed,ownedByMe,owners(displayName,emailAddress),shared,parents'
 const NEED: Record<string, string> = { accounts: 'view', list: 'view', about: 'view', download: 'view', folder: 'add', upload: 'add', rename: 'edit', star: 'edit', restore: 'edit', trash: 'delete' }
 const q = (s: string) => s.replace(/\\/g, '\\\\').replace(/'/g, "\\'")
 const id = (s: unknown) => String(s ?? '').replace(/[^\w-]/g, '')
@@ -42,15 +42,31 @@ Deno.serve(async (req) => {
   const action = String(b.action ?? '')
   const tenantId = String(b.tenant_id ?? '')
   if (!NEED[action]) return json({ error: 'Unknown action' }, 400)
+  // the business's Drives: by Drive permission (and, when the Drive is limited to some members, only them);
+  // the caller's own (personal) Drives: always theirs, nobody else's
   const { data: may } = await asCaller.rpc('can_use_drive', { p_tenant: tenantId, p_action: NEED[action] })
-  if (!may) return json({ error: 'You don’t have access to do this in Drive.' }, 403)
+  const { data: mine } = await admin.from('tenant_members').select('id').eq('tenant_id', tenantId).eq('user_id', me.user.id).maybeSingle()
+  const myId = (mine as { id: string } | null)?.id ?? ''
+  if (!myId) return json({ error: 'You aren’t a member of this workspace.' }, 403)
 
-  const { data: conns } = await admin.from('integrations').select('id, label, status, is_enabled, config, connected_at').eq('tenant_id', tenantId).eq('provider', 'google_drive').order('connected_at')
-  const drives = ((conns ?? []) as { id: string; label: string | null; status: string; is_enabled: boolean; config: Record<string, string> | null }[]).filter((c) => c.is_enabled)
+  const { data: conns } = await admin
+    .from('integrations')
+    .select('id, label, status, is_enabled, config, connected_at, owner_member_id, access_members')
+    .eq('tenant_id', tenantId)
+    .eq('provider', 'google_drive')
+    .order('connected_at')
+  type Conn = { id: string; label: string | null; status: string; is_enabled: boolean; config: Record<string, string> | null; owner_member_id: string | null; access_members: string[] | null }
+  const all = (conns ?? []) as Conn[]
+  const drives = all.filter((c) => c.is_enabled && (c.owner_member_id ? c.owner_member_id === myId : !!may && (!c.access_members?.length || c.access_members.includes(myId))))
   if (action === 'accounts')
-    return json({ accounts: drives.map((c) => ({ id: c.id, label: c.label || c.config?.google_email || 'Google Drive', email: c.config?.google_email ?? '', status: c.status })) })
+    return json({
+      accounts: drives.map((c) => ({ id: c.id, label: c.label || c.config?.google_email || 'Google Drive', email: c.config?.google_email ?? '', status: c.status, personal: !!c.owner_member_id })),
+    })
   const conn = drives.find((c) => c.id === String(b.drive_id ?? '')) ?? drives[0]
-  if (!conn) return json({ error: 'Google Drive isn’t connected: System Connections → Google Drive → Connect Google Drive.', not_connected: true }, 400)
+  if (!conn) {
+    if (!may && !all.some((c) => c.owner_member_id === myId)) return json({ error: 'You don’t have access to do this in Drive.' }, 403)
+    return json({ error: 'Google Drive isn’t connected: System Connections → Google Drive, or My Profile → My connections.', not_connected: true }, 400)
+  }
   const email = String((conn.config as Record<string, string> | null)?.google_email ?? '')
 
   try {
@@ -98,7 +114,12 @@ Deno.serve(async (req) => {
         path.unshift({ id: f.id, name: f.name })
         at = f.parents[0]
       }
-      return json({ files: files.slice(0, max), path, email })
+      // Trash like Google Drive's: only what was put there itself (not each file inside a trashed folder), newest first
+      let out = files as { explicitlyTrashed?: boolean; trashedTime?: string }[]
+      if (view === 'trash' && !folder && !search) {
+        out = out.filter((f) => f.explicitlyTrashed !== false).sort((a, b) => String(b.trashedTime ?? '').localeCompare(String(a.trashedTime ?? '')))
+      }
+      return json({ files: out.slice(0, max), path, email })
     }
 
     if (action === 'about') {
