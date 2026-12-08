@@ -5,10 +5,12 @@
 //   POST { action: 'accounts', tenant_id }                       the connected Drives → { accounts: [{ id, label, email, status }] }
 //   POST { action: 'list', tenant_id, view: 'my' | 'shared' | 'recent' | 'starred' | 'trash', folder_id?, q?, folders_only? }
 //        → { files, path: [{ id, name }] (the folder's breadcrumbs), email }
+//   POST { action: 'sizes', tenant_id, ids: [..] }              each folder's size (all files inside, any depth) → { sizes: { id: { bytes, files, folders, partial } } }
 //   POST { action: 'about', tenant_id }                          → { email, used, limit }
 //   POST { action: 'folder', tenant_id, parent_id?, name }       new folder → { id }
 //   POST { action: 'upload', tenant_id, parent_id?, name, mime?, size, origin }  → { url }: the browser PUTs the file to url
 //   POST { action: 'rename', tenant_id, id, name }
+//   POST { action: 'move', tenant_id, ids: [..], to }           drag and drop: into folder `to` (no `to` = My Drive) → { moved, failed }
 //   POST { action: 'star', tenant_id, id, starred }
 //   POST { action: 'trash', tenant_id, id } / { action: 'restore', tenant_id, id }   (Drive's trash; nothing is deleted for good)
 //   POST { action: 'download', tenant_id, id }                   the file itself (Google Docs / Sheets / Slides: as PDF)
@@ -25,7 +27,7 @@ const cors = {
 }
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { ...cors, 'Content-Type': 'application/json' } })
 const FIELDS = 'id,name,mimeType,size,modifiedTime,viewedByMeTime,trashedTime,explicitlyTrashed,iconLink,thumbnailLink,webViewLink,starred,trashed,ownedByMe,owners(displayName,emailAddress),shared,parents'
-const NEED: Record<string, string> = { accounts: 'view', list: 'view', about: 'view', download: 'view', folder: 'add', upload: 'add', rename: 'edit', star: 'edit', restore: 'edit', trash: 'delete' }
+const NEED: Record<string, string> = { accounts: 'view', list: 'view', about: 'view', download: 'view', sizes: 'view', folder: 'add', upload: 'add', rename: 'edit', move: 'edit', star: 'edit', restore: 'edit', trash: 'delete' }
 const q = (s: string) => s.replace(/\\/g, '\\\\').replace(/'/g, "\\'")
 const id = (s: unknown) => String(s ?? '').replace(/[^\w-]/g, '')
 
@@ -127,6 +129,52 @@ Deno.serve(async (req) => {
       return json({ email: d.user?.emailAddress ?? email, used: Number(d.storageQuota?.usage ?? 0), limit: d.storageQuota?.limit ? Number(d.storageQuota.limit) : null })
     }
 
+    if (action === 'sizes') {
+      // a folder's size: every file inside it, any depth (Drive doesn't keep folder sizes); big ones stop at ~15 s → partial.
+      // files / folders: only what is straight inside it (not in its subfolders)
+      const ids = (Array.isArray(b.ids) ? b.ids : []).map(id).filter(Boolean).slice(0, 50)
+      const stop = Date.now() + 15_000
+      const one = async (root: string) => {
+        let bytes = 0
+        let files = 0
+        let folders = 0
+        let todo = [root]
+        let top = true
+        while (todo.length) {
+          if (Date.now() > stop) return { bytes, files, folders, partial: true }
+          const batch = todo.splice(0, 40)
+          let page = ''
+          do {
+            const qs = new URLSearchParams({
+              q: `(${batch.map((p) => `'${p}' in parents`).join(' or ')}) and trashed=false`,
+              fields: 'nextPageToken,files(id,mimeType,size,quotaBytesUsed)',
+              pageSize: '1000',
+              supportsAllDrives: 'true',
+              includeItemsFromAllDrives: 'true',
+              ...(page ? { pageToken: page } : {}),
+            })
+            const d = await drive(token, `/files?${qs}`)
+            for (const f of (d.files ?? []) as { id: string; mimeType: string; size?: string; quotaBytesUsed?: string }[]) {
+              if (f.mimeType === FOLDER) {
+                todo.push(f.id)
+                if (top) folders++
+              } else {
+                bytes += Number(f.size ?? f.quotaBytesUsed ?? 0) || 0
+                if (top) files++
+              }
+            }
+            page = d.nextPageToken ?? ''
+          } while (page && Date.now() < stop)
+          if (page) return { bytes, files, folders, partial: true }
+          top = false
+        }
+        return { bytes, files, folders, partial: false }
+      }
+      const out: Record<string, { bytes: number; files: number; folders: number; partial: boolean }> = {}
+      await Promise.all(ids.map(async (f) => (out[f] = await one(f).catch(() => ({ bytes: 0, files: 0, folders: 0, partial: true })))))
+      return json({ sizes: out })
+    }
+
     if (action === 'folder') {
       const name = String(b.name ?? '').trim().slice(0, 200)
       if (!name) return json({ error: 'Give the folder a name.' }, 400)
@@ -152,6 +200,29 @@ Deno.serve(async (req) => {
       if (!name) return json({ error: 'Give it a name.' }, 400)
       await drive(token, `/files/${id(b.id)}?supportsAllDrives=true&fields=id`, { method: 'PATCH', body: JSON.stringify({ name }) })
       return json({ ok: true })
+    }
+    if (action === 'move') {
+      // drag and drop: files / folders into another folder of the same Drive
+      const to = id(b.to) || 'root'
+      const ids = (Array.isArray(b.ids) ? b.ids : [b.id]).map(id).filter(Boolean).slice(0, 100)
+      if (!ids.length) return json({ error: 'Nothing to move.' }, 400)
+      if (ids.includes(to)) return json({ error: 'A folder can’t go inside itself.' }, 400)
+      let moved = 0
+      const failed: string[] = []
+      for (const fid of ids) {
+        try {
+          const f = await drive(token, `/files/${fid}?supportsAllDrives=true&fields=parents`)
+          const from = ((f.parents ?? []) as string[]).filter((p) => p !== to).join(',')
+          if (!from && (f.parents ?? []).includes(to)) continue
+          const qs = new URLSearchParams({ supportsAllDrives: 'true', fields: 'id', addParents: to, ...(from ? { removeParents: from } : {}) })
+          await drive(token, `/files/${fid}?${qs}`, { method: 'PATCH', body: '{}' })
+          moved++
+        } catch (e) {
+          failed.push((e as Error).message)
+        }
+      }
+      if (!moved && failed.length) return json({ error: failed[0] }, 400)
+      return json({ moved, failed: failed.length })
     }
     if (action === 'star') {
       await drive(token, `/files/${id(b.id)}?supportsAllDrives=true&fields=id`, { method: 'PATCH', body: JSON.stringify({ starred: !!b.starred }) })

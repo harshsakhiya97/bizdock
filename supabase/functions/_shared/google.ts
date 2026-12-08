@@ -64,8 +64,10 @@ export async function ensureFolder(admin: SupabaseClient, tenantId: string, toke
         continue
       }
     }
-    const found = await drive(token, `/files?${new URLSearchParams({ q: `name='${q(name)}' and '${parent}' in parents and mimeType='${FOLDER}' and trashed=false`, fields: 'files(id)', pageSize: '1' })}`)
-    const id = found.files?.[0]?.id ?? (await drive(token, '/files?fields=id', { method: 'POST', body: JSON.stringify({ name, mimeType: FOLDER, parents: [parent] }) })).id
+    // a folder with this name already there (any capitals: "Bizdock" made by hand counts as "BizDock")
+    const found = await drive(token, `/files?${new URLSearchParams({ q: `name contains '${q(name)}' and '${parent}' in parents and mimeType='${FOLDER}' and trashed=false`, fields: 'files(id,name)', pageSize: '100' })}`)
+    const same = ((found.files ?? []) as { id: string; name: string }[]).find((f) => f.name.trim().toLowerCase() === name.toLowerCase())
+    const id = same?.id ?? (await drive(token, '/files?fields=id', { method: 'POST', body: JSON.stringify({ name, mimeType: FOLDER, parents: [parent] }) })).id
     await admin.from('drive_folders').upsert({ tenant_id: tenantId, path, folder_id: id })
     parent = id
   }

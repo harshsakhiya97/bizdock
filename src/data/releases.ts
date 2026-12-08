@@ -13,6 +13,18 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.61',
+    date: '2026-12-09',
+    title: 'Zoom → Drive right after the AI; BizDock / Zoom inside the picked folder; Drive move and folder sizes',
+    improved: [
+      'Database: drive_candidates / drive_due — a recording goes to Drive 1 minute after its AI summary (was 20 minutes).',
+      'zoom (drive): recordings go to <picked folder, else My Drive> / BizDock / Zoom / <meeting>; an existing folder is found whatever its capitals (“Bizdock” made by hand counts).',
+    ],
+    new: [
+      'google-drive: move (drag and drop into another folder of the same Drive; needs Drive edit) and sizes (a folder’s size with everything inside, plus the folders and files straight inside it).',
+    ],
+  },
+  {
     version: '0.60',
     date: '2026-12-08',
     title: 'Business and personal connections (My Google Drive); Drive Trash like Google’s',

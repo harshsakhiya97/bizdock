@@ -1129,7 +1129,7 @@ async function driveCopy(admin: SupabaseClient, fileId: string, deadline: number
       .maybeSingle()
     if (!conn) throw new Error('Its Google Drive isn’t connected any more.')
     const token = await googleToken(admin, conn.id)
-    // its folder: <the Zoom account's folder, else BizDock / Zoom> / <the meeting's title in BizDock · date, time>
+    // its folder: <the Zoom account's folder, else My Drive> / BizDock / Zoom / <the meeting's title in BizDock · date, time>
     let folder = r.drive_folder_id as string | null
     if (!folder) {
       const parent = (
@@ -1147,8 +1147,9 @@ async function driveCopy(admin: SupabaseClient, fileId: string, deadline: number
       const h = at.getUTCHours()
       const hm = `${String(h % 12 || 12).padStart(2, '0')}.${String(at.getUTCMinutes()).padStart(2, '0')} ${h < 12 ? 'AM' : 'PM'}`
       const meetingFolder = `${title} · ${day}, ${hm}`
+      // <the picked folder (else My Drive)> / BizDock / Zoom / <meeting>
       folder = picked
-        ? await ensureFolder(admin, f.tenant_id, token, [meetingFolder], conn.id, picked)
+        ? await ensureFolder(admin, f.tenant_id, token, ['BizDock', 'Zoom', meetingFolder], conn.id, picked)
         : await ensureFolder(admin, f.tenant_id, token, ['BizDock', 'Zoom', meetingFolder], conn.id)
       await admin.from('meeting_recordings').update({ drive_folder_id: folder, drive_status: 'copying' }).eq('id', r.id)
     }
