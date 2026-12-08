@@ -11,6 +11,7 @@
 //   3. then: the last 7 days again once a day (Google keeps adjusting numbers), else yesterday and today
 // Spend is saved without GST, in the account's currency (cost_micros ÷ 1,000,000).
 import { createClient, type SupabaseClient } from 'npm:@supabase/supabase-js@2.49.4'
+import { platformSecret } from '../_shared/platform-secret.ts'
 
 // deno-lint-ignore no-explicit-any
 type Db = SupabaseClient<any, any, any>
@@ -55,11 +56,29 @@ type Account = {
   last_full_at: string | null
   lock_until: string | null
   structure_at: string | null
+  /** reached through this manager account (Connect Google Ads) */
+  login_customer_id: string | null
 }
 
 class GoogleError extends Error {
   constructor(message: string, public auth = false) {
     super(message)
+  }
+}
+
+/** the keys to log in with: the connection's own (keys), or BizDock's Google app + the connection's Google login
+ *  (Connect Google Ads: config.auth 'oauth', the login in google_oauth_tokens) */
+async function creds(admin: SupabaseClient, integrationId: string, cfg: Cfg): Promise<Cfg> {
+  if (cfg.auth !== 'oauth') return cfg
+  const { data: t } = await admin.from('google_oauth_tokens').select('refresh_token').eq('integration_id', integrationId).maybeSingle()
+  if (!t?.refresh_token) throw new GoogleError('Google Ads isn’t connected any more: press Connect Google Ads in System Connections.', true)
+  return {
+    ...cfg,
+    client_id: await platformSecret(admin, 'GOOGLE_OAUTH_CLIENT_ID'),
+    client_secret: await platformSecret(admin, 'GOOGLE_OAUTH_CLIENT_SECRET'),
+    // no developer token (Google ended them in September 2026): access follows BizDock's Cloud project
+    developer_token: '',
+    refresh_token: String(t.refresh_token),
   }
 }
 
@@ -71,7 +90,13 @@ async function accessToken(cfg: Cfg) {
     body: new URLSearchParams({ client_id: String(cfg.client_id ?? '').trim(), client_secret: String(cfg.client_secret ?? '').trim(), refresh_token: String(cfg.refresh_token ?? '').trim(), grant_type: 'refresh_token' }),
   })
   const d = await r.json().catch(() => ({}))
-  if (!r.ok || !d.access_token) throw new GoogleError(`Google refused the login (check the Client ID, Client Secret and Refresh token): ${d.error_description ?? d.error ?? r.status}`, true)
+  if (!r.ok || !d.access_token)
+    throw new GoogleError(
+      cfg.auth === 'oauth'
+        ? `Google Ads connection lost (${d.error_description ?? d.error ?? r.status}): press Connect Google Ads in System Connections.`
+        : `Google refused the login (check the Client ID, Client Secret and Refresh token): ${d.error_description ?? d.error ?? r.status}`,
+      true,
+    )
   return String(d.access_token)
 }
 
@@ -126,9 +151,12 @@ function api(cfg: Cfg, token: string) {
 
 /** log in, find the ad accounts (the listed customer IDs, else the manager's accounts, else every account the login sees) */
 async function discover(admin: SupabaseClient, row: { id: string; tenant_id: string; config: Cfg }) {
-  const cfg = row.config
+  const cfg = await creds(admin, row.id, row.config)
   const token = await accessToken(cfg)
   const g = api(cfg, token)
+  // accounts reached through a manager account (Connect Google Ads) are read through it
+  const { data: via } = await admin.from('google_ad_accounts').select('customer_id, login_customer_id').eq('tenant_id', row.tenant_id).not('login_customer_id', 'is', null)
+  const loginOf = new Map(((via ?? []) as { customer_id: string; login_customer_id: string }[]).map((x) => [x.customer_id, x.login_customer_id]))
   let ids = String(cfg.customer_ids ?? '').split(/[\s,;]+/).map(digits).filter(Boolean)
   if (!ids.length && digits(cfg.login_customer_id)) {
     const list = await g.query(digits(cfg.login_customer_id), 'SELECT customer_client.id, customer_client.manager, customer_client.status FROM customer_client WHERE customer_client.level <= 1')
@@ -141,7 +169,8 @@ async function discover(admin: SupabaseClient, row: { id: string; tenant_id: str
   const problems: string[] = []
   for (const id of [...new Set(ids)]) {
     try {
-      const [c] = await g.query(id, 'SELECT customer.id, customer.descriptive_name, customer.currency_code, customer.time_zone, customer.manager FROM customer LIMIT 1')
+      const gi = cfg.auth === 'oauth' && loginOf.get(id) ? api({ ...cfg, login_customer_id: loginOf.get(id)! }, token) : g
+      const [c] = await gi.query(id, 'SELECT customer.id, customer.descriptive_name, customer.currency_code, customer.time_zone, customer.manager FROM customer LIMIT 1')
       const { data: had } = await admin.from('google_ad_accounts').select('id').eq('tenant_id', row.tenant_id).eq('customer_id', id).maybeSingle()
       const base = { integration_id: row.id, name: c?.customer?.descriptiveName ?? null, currency: c?.customer?.currencyCode ?? null, timezone: c?.customer?.timeZone ?? null, is_manager: !!c?.customer?.manager }
       const { error } = had
@@ -293,7 +322,7 @@ async function runAll(admin: SupabaseClient, tenantId: string | null) {
   const deadline = Date.now() + BUDGET_MS
   let q = admin
     .from('google_ad_accounts')
-    .select('id, tenant_id, integration_id, customer_id, timezone, backfill_from, synced_until, last_full_at, lock_until, structure_at, integrations!inner(is_enabled, status, config)')
+    .select('id, tenant_id, integration_id, customer_id, timezone, backfill_from, synced_until, last_full_at, lock_until, structure_at, login_customer_id, integrations!inner(is_enabled, status, config)')
     .eq('is_enabled', true)
     .eq('is_manager', false)
     .eq('integrations.is_enabled', true)
@@ -302,6 +331,7 @@ async function runAll(admin: SupabaseClient, tenantId: string | null) {
   const { data, error } = await q
   if (error) return { error: error.message }
   const tokens = new Map<string, string | null>()
+  const keys = new Map<string, Cfg>()
   const out: Record<string, unknown> = {}
   let unfinished = false
   for (const row of (data ?? []) as unknown as (Account & { integrations: { config: Cfg } })[]) {
@@ -309,10 +339,11 @@ async function runAll(admin: SupabaseClient, tenantId: string | null) {
       unfinished = true
       break
     }
-    const cfg = row.integrations.config ?? {}
     if (!tokens.has(row.integration_id)) {
       try {
-        tokens.set(row.integration_id, await accessToken(cfg))
+        const k = await creds(admin, row.integration_id, row.integrations.config ?? {})
+        keys.set(row.integration_id, k)
+        tokens.set(row.integration_id, await accessToken(k))
       } catch (e) {
         tokens.set(row.integration_id, null)
         await admin.from('integrations').update({ status: 'error', last_error: (e as Error).message }).eq('id', row.integration_id)
@@ -320,6 +351,8 @@ async function runAll(admin: SupabaseClient, tenantId: string | null) {
     }
     const token = tokens.get(row.integration_id)
     if (!token) continue
+    const base = keys.get(row.integration_id) ?? {}
+    const cfg = row.login_customer_id ? { ...base, login_customer_id: row.login_customer_id } : base
     const r = await pullAccount(admin, row, cfg, token, deadline)
     out[row.customer_id] = r
     if (!r.done) unfinished = true

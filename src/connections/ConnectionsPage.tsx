@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
-import { CircleAlert, Mail, Pause, Play, PlugZap, RefreshCw, Settings, Trash2 } from 'lucide-react'
+import { CircleAlert, Mail, Megaphone, Pause, Play, PlugZap, RefreshCw, Settings, Trash2, Video } from 'lucide-react'
 import { Act, Acts } from '@/components/Acts'
 import { Modal } from '@/components/Modal'
 import { ConfirmModal, PageHead } from '@/components/ui'
@@ -7,6 +7,10 @@ import { cn } from '@/lib/cn'
 import { ago, listAccounts, removeAccount, setAccountEnabled, syncMail, type MailAccount } from '@/mail/api'
 import { EmailAccountDrawer } from './EmailAccountDrawer'
 import { providerOf } from './mailProviders'
+import { ZoomAppDrawer } from './ZoomAppDrawer'
+import { GoogleAppDrawer } from './GoogleAppDrawer'
+import { googleAppStatus, googleConnections, type GoogleConnection, type GoogleKeyStatus } from './googleApp'
+import { zoomAppStatus, zoomConnections, type SecretStatus, type ZoomConnection } from './zoomApp'
 
 /** BizDock admin → System Connections: the platform's own services. For now: Email (cPanel mailboxes). */
 export function ConnectionsPage() {
@@ -16,6 +20,26 @@ export function ConnectionsPage() {
   const [removing, setRemoving] = useState<MailAccount | null>(null)
   const [busy, setBusy] = useState<string | null>(null)
   const [listOpen, setListOpen] = useState(false)
+  // Zoom app: BizDock's own Zoom app (every client's Connect with Zoom)
+  const [zoomKeys, setZoomKeys] = useState<SecretStatus[]>([])
+  const [zoomConns, setZoomConns] = useState<ZoomConnection[]>([])
+  const [zoomOpen, setZoomOpen] = useState(false)
+  const [zoomList, setZoomList] = useState(false)
+  const loadZoom = useCallback(() => {
+    zoomAppStatus().then(setZoomKeys, (e: Error) => setNotice({ error: e.message }))
+    zoomConnections().then(setZoomConns, () => undefined)
+  }, [])
+  useEffect(loadZoom, [loadZoom])
+  // Google Ads app: BizDock's own Google app (every client's Connect Google Ads)
+  const [gKeys, setGKeys] = useState<GoogleKeyStatus[]>([])
+  const [gConns, setGConns] = useState<GoogleConnection[]>([])
+  const [gOpen, setGOpen] = useState(false)
+  const [gList, setGList] = useState(false)
+  const loadGoogle = useCallback(() => {
+    googleAppStatus().then(setGKeys, () => undefined)
+    googleConnections().then(setGConns, () => undefined)
+  }, [])
+  useEffect(loadGoogle, [loadGoogle])
 
   const load = useCallback(() => {
     listAccounts().then(setRows, (e: Error) => setNotice({ error: e.message }))
@@ -62,6 +86,8 @@ export function ConnectionsPage() {
   }
 
   const count = rows?.length ?? 0
+  const zoomReady = zoomKeys.length > 0 && zoomKeys.every((k) => k.is_set)
+  const gReady = gKeys.length > 0 && gKeys.every((k) => k.is_set)
   const active = (rows ?? []).filter((a) => a.is_enabled).length
   const broken = (rows ?? []).filter((a) => a.is_enabled && a.status === 'error').length
   const lastChecked = (rows ?? []).reduce<string | null>((t, a) => (a.last_synced_at && (!t || a.last_synced_at > t) ? a.last_synced_at : t), null)
@@ -135,6 +161,86 @@ export function ConnectionsPage() {
             </div>
           </div>
         </section>
+
+        <section className="card int-card">
+          <div className="int-top">
+            <div className="int-icon" style={{ ['--c' as string]: '#2d8cff' }}>
+              <Video size={20} />
+            </div>
+            <div className="int-title">
+              <b>Zoom app</b>
+              <span className={cn('badge', zoomReady ? 'badge-success' : zoomKeys.some((k) => k.is_set) ? 'badge-danger' : 'badge-muted')}>
+                {zoomReady ? 'Keys saved' : zoomKeys.some((k) => k.is_set) ? 'Keys missing' : 'Not set up'}
+              </span>
+            </div>
+          </div>
+          <p className="int-desc">BizDock’s own Zoom app (made with tech@bizdock.in). Every client’s “Connect with Zoom” uses these keys.</p>
+          <div className="int-used">
+            <span>Used for</span> Clients connect their Zoom in one click: meetings, registrations, recordings and reports
+          </div>
+
+          {zoomConns.length > 0 && (
+            <button type="button" className="int-summary" onClick={() => setZoomList(true)}>
+              <span>
+                <b>
+                  {new Set(zoomConns.map((c) => c.tenant_name)).size} client{new Set(zoomConns.map((c) => c.tenant_name)).size === 1 ? '' : 's'}
+                </b>{' '}
+                · {zoomConns.length} Zoom account{zoomConns.length === 1 ? '' : 's'} connected
+                {zoomConns.some((c) => c.status === 'error') && (
+                  <span className="int-summary-err"> · {zoomConns.filter((c) => c.status === 'error').length} need reconnecting</span>
+                )}
+              </span>
+              <span className="int-summary-link">View accounts</span>
+            </button>
+          )}
+
+          <div className="int-foot">
+            <span className="muted small">{zoomReady ? `Keys saved ${ago(zoomKeys.map((k) => k.updated_at ?? '').sort().pop() ?? null)}` : 'Paste the Zoom app’s keys once'}</span>
+            <button type="button" className="btn btn-sm btn-primary" onClick={() => setZoomOpen(true)}>
+              <PlugZap size={14} /> {zoomReady ? 'Settings' : 'Set up'}
+            </button>
+          </div>
+        </section>
+
+        <section className="card int-card">
+          <div className="int-top">
+            <div className="int-icon" style={{ ['--c' as string]: '#4285f4' }}>
+              <Megaphone size={20} />
+            </div>
+            <div className="int-title">
+              <b>Google Ads app</b>
+              <span className={cn('badge', gReady ? 'badge-success' : gKeys.some((k) => k.is_set) ? 'badge-danger' : 'badge-muted')}>
+                {gReady ? 'Keys saved' : gKeys.some((k) => k.is_set) ? 'Keys missing' : 'Not set up'}
+              </span>
+            </div>
+          </div>
+          <p className="int-desc">BizDock’s own Google app (Google Cloud project, made with tech@bizdock.in). Every client’s “Connect Google Ads” uses these keys.</p>
+          <div className="int-used">
+            <span>Used for</span> Clients connect their Google Ads in one click: spend, campaigns and results (read only)
+          </div>
+
+          {gConns.length > 0 && (
+            <button type="button" className="int-summary" onClick={() => setGList(true)}>
+              <span>
+                <b>
+                  {gConns.length} client{gConns.length === 1 ? '' : 's'}
+                </b>{' '}
+                · {gConns.reduce((n, c) => n + (c.accounts ?? 0), 0)} ad account{gConns.reduce((n, c) => n + (c.accounts ?? 0), 0) === 1 ? '' : 's'}
+                {gConns.some((c) => c.status === 'error') && (
+                  <span className="int-summary-err"> · {gConns.filter((c) => c.status === 'error').length} need reconnecting</span>
+                )}
+              </span>
+              <span className="int-summary-link">View clients</span>
+            </button>
+          )}
+
+          <div className="int-foot">
+            <span className="muted small">{gReady ? `Keys saved ${ago(gKeys.filter((k) => k.is_set).map((k) => k.updated_at ?? '').sort().pop() ?? null)}` : 'Paste the Google app’s keys once'}</span>
+            <button type="button" className="btn btn-sm btn-primary" onClick={() => setGOpen(true)}>
+              <PlugZap size={14} /> {gReady ? 'Settings' : 'Set up'}
+            </button>
+          </div>
+        </section>
       </div>
 
       {listOpen && rows && rows.length > 0 && (
@@ -175,6 +281,71 @@ export function ConnectionsPage() {
                 {a.is_enabled && a.status === 'error' && a.last_error && (
                   <div className="int-err" style={{ flexBasis: '100%' }}>
                     <CircleAlert size={14} /> {a.last_error}
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        </Modal>
+      )}
+
+      <ZoomAppDrawer
+        open={zoomOpen}
+        status={zoomKeys}
+        onClose={() => setZoomOpen(false)}
+        onSaved={(msg) => {
+          setNotice({ ok: msg })
+          loadZoom()
+        }}
+      />
+
+      <GoogleAppDrawer
+        open={gOpen}
+        status={gKeys}
+        onClose={() => setGOpen(false)}
+        onSaved={(msg) => {
+          setNotice({ ok: msg })
+          loadGoogle()
+        }}
+      />
+
+      {gList && (
+        <Modal open onClose={() => setGList(false)} width={680} title={`Google Ads · ${gConns.length} client${gConns.length === 1 ? '' : 's'} connected`}>
+          <div className="int-accounts">
+            {gConns.map((c, i) => (
+              <div key={i} className="int-account">
+                <div className="int-account-main">
+                  <b>{c.tenant_name}</b>
+                  <span className="muted small">
+                    {c.google_email || 'Google login'} · {c.accounts} ad account{c.accounts === 1 ? '' : 's'} ·{' '}
+                    {c.status === 'error' ? 'Needs reconnecting' : `Connected ${ago(c.connected_at)}`}
+                  </span>
+                </div>
+                {c.status === 'error' && c.last_error && (
+                  <div className="int-err" style={{ flexBasis: '100%' }}>
+                    <CircleAlert size={14} /> {c.last_error}
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        </Modal>
+      )}
+
+      {zoomList && (
+        <Modal open onClose={() => setZoomList(false)} width={680} title={`Zoom · ${zoomConns.length} account${zoomConns.length === 1 ? '' : 's'} connected`}>
+          <div className="int-accounts">
+            {zoomConns.map((c, i) => (
+              <div key={i} className="int-account">
+                <div className="int-account-main">
+                  <b>{c.tenant_name}</b>
+                  <span className="muted small">
+                    {c.zoom_email || 'Zoom user'} · {c.status === 'error' ? 'Needs reconnecting' : `Connected ${ago(c.connected_at)}`}
+                  </span>
+                </div>
+                {c.status === 'error' && c.last_error && (
+                  <div className="int-err" style={{ flexBasis: '100%' }}>
+                    <CircleAlert size={14} /> {c.last_error}
                   </div>
                 )}
               </div>

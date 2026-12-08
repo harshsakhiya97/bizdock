@@ -22,6 +22,7 @@
 //                                                             (links valid 6 hours) — <app>/zoom/<meeting-id>
 // Keys never reach the browser. Times are India time.
 import { createClient, type SupabaseClient } from 'npm:@supabase/supabase-js@2.49.4'
+import { platformSecret } from '../_shared/platform-secret.ts'
 
 // deno-lint-ignore no-explicit-any
 type Db = SupabaseClient<any, any, any>
@@ -99,8 +100,8 @@ async function oauthToken(a: Account): Promise<string> {
   const t = await read()
   if (!t) throw await reconnect('no login saved')
   if (Date.parse(t.expires_at) > Date.now() + 60_000) return keep(t)
-  const id = (Deno.env.get('ZOOM_OAUTH_CLIENT_ID') ?? '').trim()
-  const secret = (Deno.env.get('ZOOM_OAUTH_CLIENT_SECRET') ?? '').trim()
+  const id = await platformSecret(db, 'ZOOM_OAUTH_CLIENT_ID')
+  const secret = await platformSecret(db, 'ZOOM_OAUTH_CLIENT_SECRET')
   const res = await fetch(`https://zoom.us/oauth/token?grant_type=refresh_token&refresh_token=${encodeURIComponent(t.refresh_token)}`, {
     method: 'POST',
     headers: { Authorization: `Basic ${btoa(`${id}:${secret}`)}` },

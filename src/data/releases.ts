@@ -13,6 +13,45 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.57',
+    date: '2026-12-08',
+    title: 'Connect Google Ads in one click; removing a Zoom account',
+    summary: 'BizDock now has its own Google app: its two keys are pasted once in the admin, and every client connects Google Ads with Google’s login and picks the ad accounts. Removing a Zoom account in a client’s CRM now works and says what happens to its meetings.',
+    new: [
+      'Admin → System Connections → Google Ads app: paste the Google Cloud OAuth Client ID and Client Secret once (Keys and Prompt & steps tabs, with the redirect URI to copy); see which clients have connected Google Ads and which need reconnecting. No developer token (Google ended them in September 2026; access follows the Cloud project’s level).',
+      'google-oauth function and bizdock.in/api/google-oauth.php (forwarder, npm run deploy:api): Google’s login → the ad accounts the login sees, also under its manager accounts → the client ticks which to bring in.',
+      'Database (add-only): google_oauth_states, google_oauth_tokens, google_ad_accounts.login_customer_id, google_oauth_result, admin_google_connections; platform_secrets accepts the Google app keys.',
+    ],
+    improved: [
+      'google-ads reads connections made with Connect Google Ads (BizDock’s Google app + the client’s Google login), each ad account through its manager account when needed. Connections with keys work as before.',
+      'Admin Zoom app card counts only the Zoom keys.',
+    ],
+  },
+  {
+    version: '0.56',
+    date: '2026-12-07',
+    title: 'Zoom app URLs on bizdock.in',
+    summary: 'Zoom only accepts web addresses on a domain BizDock owns, so the Zoom app now calls bizdock.in/api, which passes each call on to BizDock unchanged.',
+    new: [
+      'bizdock.in/api/zoom-oauth.php (Connect with Zoom return) and bizdock.in/api/zoom-webhook.php (recordings, URL validation, app removed): forward to the zoom-oauth and zoom-webhook functions. Uploaded with npm run deploy:api (site-api/).',
+    ],
+    improved: [
+      'Admin → System Connections → Zoom app shows the bizdock.in URLs to paste into Zoom (Redirect URL and Allow List; Event endpoint and Deauthorization endpoint).',
+      'zoom-oauth uses https://bizdock.in/api/zoom-oauth.php as its redirect URL. Accounts already connected keep working.',
+    ],
+  },
+  {
+    version: '0.55',
+    date: '2026-12-07',
+    title: 'BizDock’s Zoom app: one-click Connect with Zoom for every client',
+    summary: 'BizDock now has its own Zoom app. Its keys are pasted once in the admin, and every client connects Zoom from System Connections with one click (Zoom’s login → Allow).',
+    new: [
+      'Admin → System Connections → Zoom app: paste the app’s Client ID, Client Secret and Secret Token once (Keys and Prompt & steps tabs, with the two URLs to copy into Zoom); see which clients have connected Zoom and which need reconnecting.',
+      'Removing BizDock from a Zoom account (Zoom → Manage → Added Apps → Remove) now disconnects it in BizDock straight away: its Zoom login is deleted and the account shows Reconnect.',
+    ],
+    improved: ['Zoom keys are read from the admin first, else from the server settings, so nothing changes for accounts already connected.'],
+  },
+  {
     version: '0.54',
     date: '2026-12-07',
     title: 'Instant meeting, copy invite on save, Zoom account clashes',

@@ -1,18 +1,23 @@
 // zoom-webhook: public — Zoom's event notifications (Event Subscriptions of a Zoom app).
 //
 //   POST https://<project>.supabase.co/functions/v1/zoom-webhook      (deploy with --no-verify-jwt)
+//   BizDock's own Zoom app calls https://bizdock.in/api/zoom-webhook.php, which forwards here unchanged (site-api/).
+//
+// "app_deauthorized" (the app removed from a Zoom account): that account's Zoom logins are deleted and it shows Reconnect.
 //
 // Zoom sends every recording of the whole Zoom account here; only the meeting IDs on a Zoom account's
 // "Auto-import recordings" list (public.zoom_watched_meetings) are used: "recording.completed" → one Done team
 // meeting in that member's account + its recording, which the zoom function's recording job then copies,
 // transcribes and summarises. Everything else is answered 200 and ignored.
 //
-// Secret ZOOM_WEBHOOK_SECRET = the app's Secret Token (Zoom app → Features → Secret Token). It checks Zoom's
+// Secret ZOOM_WEBHOOK_SECRET = the app's Secret Token (Zoom app → Features → Secret Token), pasted in the admin
+// (System Connections → Zoom app) or set as an edge function secret. It checks Zoom's
 // signature on every call and answers Zoom's endpoint validation.
 //
 // Also (from the database, x-cron-secret): { action: 'title', recording_id } — once an imported recording's AI summary
 // is written, its meeting is renamed "<who it was with> - <purpose>" (Gemini, from the summary and transcript).
 import { createClient } from 'npm:@supabase/supabase-js@2.49.4'
+import { platformSecret } from '../_shared/platform-secret.ts'
 
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } })
 
@@ -105,7 +110,7 @@ Deno.serve(async (req) => {
     }
   }
 
-  const secret = (Deno.env.get('ZOOM_WEBHOOK_SECRET') ?? '').trim()
+  const secret = await platformSecret(admin(), 'ZOOM_WEBHOOK_SECRET')
   if (!secret) return json({ error: 'The webhook secret is not set up yet' }, 503)
 
   const raw = await req.text()
@@ -128,6 +133,29 @@ Deno.serve(async (req) => {
   const sig = req.headers.get('x-zm-signature') ?? ''
   if (!ts || !sig || Math.abs(Date.now() / 1000 - Number(ts)) > 300) return json({ error: 'Not allowed' }, 401)
   if (!same(sig, `v0=${await hmacHex(secret, `v0:${ts}:${raw}`)}`)) return json({ error: 'Not allowed' }, 401)
+
+  // the app was removed from a Zoom account (Zoom → App Marketplace → Manage → Remove): its logins are deleted and
+  // the BizDock Zoom account shows "Reconnect". Meetings already imported stay with the client.
+  if (body.event === 'app_deauthorized') {
+    const p = (body.payload ?? {}) as Record<string, unknown>
+    const userId = String(p.user_id ?? '')
+    const accountId = String(p.account_id ?? '')
+    if (!userId && !accountId) return json({ ok: true, ignored: 'no user' })
+    const db = admin()
+    let q = db.from('integrations').select('id').eq('provider', 'zoom').eq('config->>auth', 'oauth')
+    q = userId ? q.eq('config->>zoom_user_id', userId) : q.eq('config->>zoom_account_id', accountId)
+    const { data: rows, error } = await q
+    if (error) return json({ error: error.message }, 500)
+    const ids = (rows ?? []).map((r) => r.id as string)
+    if (ids.length) {
+      await db.from('zoom_oauth_tokens').delete().in('integration_id', ids)
+      await db
+        .from('integrations')
+        .update({ status: 'error', last_error: 'BizDock was removed from this Zoom account. Press Reconnect in System Connections to connect it again.' })
+        .in('id', ids)
+    }
+    return json({ ok: true, deauthorized: ids.length })
+  }
 
   if (body.event !== 'recording.completed') return json({ ok: true, ignored: body.event ?? null })
   const p = body.payload ?? {}
