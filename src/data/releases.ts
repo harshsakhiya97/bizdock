@@ -13,6 +13,15 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.62',
+    date: '2026-12-09',
+    title: 'Zoom: delete a recording from Zoom once it is in Google Drive',
+    new: [
+      'Database: meeting_recordings.zoom_deleted_at / zoom_delete_error / zoom_delete_tries; zoom_delete_candidates (Zoom accounts with config.zoom_delete_after_drive, recordings saved to Drive after config.zoom_delete_since); drive_due counts them.',
+      'zoom (drive): after the Drive upload, such recordings go to Zoom’s trash (needs the cloud_recording:delete scope; up to 5 tries).',
+    ],
+  },
+  {
     version: '0.61',
     date: '2026-12-09',
     title: 'Zoom → Drive right after the AI; BizDock / Zoom inside the picked folder; Drive move and folder sizes',

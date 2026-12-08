@@ -6,7 +6,8 @@
 //   { action: 'cron' }                                        pull attendance / Q&A / chat for everything that has ended
 //   { action: 'rec_find' }                                    find the cloud recordings of what ended (→ meeting_recordings)
 //   { action: 'rec_work' }                                    copy recordings into storage, then transcript + summary (Gemini)
-//   { action: 'drive' }                                       recordings of Zoom accounts that save to Google Drive (config.drive_id) → that Drive
+//   { action: 'drive' }                                       recordings of Zoom accounts that save to Google Drive (config.drive_id) → that Drive;
+//                                                             with config.zoom_delete_after_drive, then to Zoom's trash
 //   { action: 'create_adhoc', tenant_id, account?, topic, start, duration }   workflow step (no lead) → { id, join_url, password, start_url }
 //   { action: 'book_meeting', meeting_id, account?, topic? }  workflow step: the Zoom meeting of a CRM meeting it just added
 //   { action: 'register', event_id, email?, first_name, last_name?, phone }   workflow step (Register for webinar): a registrant of the date's
@@ -1368,7 +1369,31 @@ Deno.serve(async (req) => {
         }
         n++
       }
-      return json({ found: (todo ?? []).length, worked: n })
+      // "Delete from Zoom after it is in Drive": every file of the recording is in Drive → the Zoom cloud recording to Zoom's trash
+      let deleted = 0
+      const { data: del } = await admin.rpc('zoom_delete_candidates', { p_limit: 10 })
+      for (const d of (del ?? []) as { recording_id: string; zoom_account_id: string; zoom_uuid: string }[]) {
+        if (Date.now() > deadline) break
+        const a = await loadAccount(admin, d.zoom_account_id)
+        if (!a) continue
+        try {
+          await zoom(a, 'DELETE', `/meetings/${uuidPath(d.zoom_uuid)}/recordings?action=trash`)
+          await admin.from('meeting_recordings').update({ zoom_deleted_at: new Date().toISOString(), zoom_delete_error: null }).eq('id', d.recording_id)
+          deleted++
+        } catch (e) {
+          // already gone from Zoom: nothing left to delete
+          if (e instanceof ZoomError && (e.status === 404 || e.code === 3301)) {
+            await admin.from('meeting_recordings').update({ zoom_deleted_at: new Date().toISOString(), zoom_delete_error: 'Already gone from Zoom' }).eq('id', d.recording_id)
+            continue
+          }
+          const { data: cur } = await admin.from('meeting_recordings').select('zoom_delete_tries').eq('id', d.recording_id).maybeSingle()
+          await admin
+            .from('meeting_recordings')
+            .update({ zoom_delete_tries: Number(cur?.zoom_delete_tries ?? 0) + 1, zoom_delete_error: (e as Error).message.slice(0, 300) })
+            .eq('id', d.recording_id)
+        }
+      }
+      return json({ found: (todo ?? []).length, worked: n, deleted })
     }
     if (action === 'book_meeting') {
       const { data: m } = await admin.from('meetings').select('*, lead:leads(first_name, last_name)').eq('id', String(b.meeting_id)).maybeSingle()
