@@ -13,6 +13,17 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.63',
+    date: '2026-12-09',
+    title: 'Drive: Zoom uploads in progress; small Zoom files upload reliably',
+    new: [
+      'google-drive (list): incoming — the folders BizDock is saving Zoom recordings into (and the folders above them), and the open folder’s files still on their way, with progress.',
+    ],
+    fixed: [
+      'zoom (drive): files under 8 MB (e.g. Zoom’s AI Summary JSON, whose file_size differs from what Zoom sends) are read whole and uploaded with their real size — no more “Google Drive answered 400”.',
+    ],
+  },
+  {
     version: '0.62',
     date: '2026-12-09',
     title: 'Zoom: delete a recording from Zoom once it is in Google Drive',

@@ -1217,8 +1217,9 @@ async function driveCopy(admin: SupabaseClient, fileId: string, deadline: number
           if (!res.ok || !res.body) throw new Error(`download answered ${res.status}`)
         }
         if (!size) size = Number(res.headers.get('content-length')) || 0
-        if (!size) {
-          // unknown size (small files): read it, then one upload
+        if (!size || (from === 0 && size < 8 * 1024 * 1024)) {
+          // small files (and unknown sizes): read them whole, then one upload with their real length
+          // (Zoom's file_size for some small files, e.g. the AI Summary JSON, isn't the size it sends → Drive answered 400)
           const buf = new Uint8Array(await res.arrayBuffer())
           size = buf.length
           const u = await uploadSession(token, { name: f.name, parents: [folder], ...(f.mime ? { mimeType: f.mime } : {}) }, size || null)

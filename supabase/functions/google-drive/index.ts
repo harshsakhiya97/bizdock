@@ -121,7 +121,43 @@ Deno.serve(async (req) => {
       if (view === 'trash' && !folder && !search) {
         out = out.filter((f) => f.explicitlyTrashed !== false).sort((a, b) => String(b.trashedTime ?? '').localeCompare(String(a.trashedTime ?? '')))
       }
-      return json({ files: out.slice(0, max), path, email })
+      // Zoom recordings BizDock is saving into this Drive right now: the folders being filled (the meeting's folder and the
+      // folders above it) and, inside the open folder, the files still on their way
+      const incoming: { folders: string[]; files: { name: string; size: number; done: number; status: string }[] } = { folders: [], files: [] }
+      if (view === 'my' || folder) {
+        const { data: busy } = await admin
+          .from('meeting_recordings')
+          .select('id, drive_folder_id')
+          .eq('tenant_id', tenantId)
+          .eq('drive_integration_id', conn.id)
+          .in('drive_status', ['waiting', 'copying'])
+          .not('drive_folder_id', 'is', null)
+          .limit(50)
+        const rows = (busy ?? []) as { id: string; drive_folder_id: string }[]
+        if (rows.length) {
+          const ids = new Set(rows.map((r) => r.drive_folder_id))
+          const { data: paths } = await admin.from('drive_folders').select('path, folder_id').eq('tenant_id', tenantId).like('path', `${conn.id}:%`)
+          const known = (paths ?? []) as { path: string; folder_id: string }[]
+          for (const p of known.filter((x) => ids.has(x.folder_id))) {
+            for (const up of known) if (p.path === up.path || p.path.startsWith(`${up.path}/`)) ids.add(up.folder_id)
+            // the picked folder the path starts from (<drive>:<root>/…)
+            const root = p.path.slice(conn.id.length + 1).split('/')[0]
+            if (root && root !== 'root') ids.add(root)
+          }
+          incoming.folders = [...ids]
+          const here = rows.filter((r) => r.drive_folder_id === folder).map((r) => r.id)
+          if (here.length) {
+            const { data: fl } = await admin.from('drive_copy_files').select('name, size, bytes_done, status').in('recording_id', here).neq('status', 'done').order('name')
+            incoming.files = ((fl ?? []) as { name: string; size: number | null; bytes_done: number | null; status: string }[]).map((f) => ({
+              name: f.name,
+              size: Number(f.size) || 0,
+              done: Number(f.bytes_done) || 0,
+              status: f.status,
+            }))
+          }
+        }
+      }
+      return json({ files: out.slice(0, max), path, email, incoming })
     }
 
     if (action === 'about') {
