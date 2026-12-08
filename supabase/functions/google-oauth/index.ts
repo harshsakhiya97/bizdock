@@ -1,7 +1,8 @@
 // google-oauth: "Connect Google Ads" and "Connect Google Drive" — BizDock's own Google app (OAuth), so a workspace connects
 // in a popup (Google's login → Allow; Google Ads: tick the ad accounts) instead of making a Cloud project and pasting keys.
 //
-//   POST { action: 'start', tenant_id, back, kind? }  (the app, logged in; kind 'drive' = Google Drive, else Google Ads)
+//   POST { action: 'start', tenant_id, back, kind?, integration_id? }  (the app, logged in; kind 'drive' = Google Drive, else
+//        Google Ads; integration_id = Change accounts / Reconnect of that connection — a workspace can connect several Google logins)
 //        → { url, state }: open url in the popup; the app polls
 //        google_oauth_result(state)
 //   GET  ?code=…&state=…  (Google sends the browser back here, through https://bizdock.in/api/google-oauth.php)
@@ -133,8 +134,8 @@ Deno.serve(async (req) => {
       // the app's page the popup ends on (https, or http for localhost)
       const back = /^(https:\/\/[a-z0-9.-]+|http:\/\/localhost)(:\d+)?(\/[\w./-]*)?$/i.test(String(b.back ?? '')) ? String(b.back) : null
       const state = newState()
-      // Drive: Reconnect / Change account renews this connection
-      const target = kind === 'drive' && b.integration_id ? String(b.integration_id) : null
+      // Drive: Reconnect / Change account renews this connection; Google Ads: Change accounts / Reconnect of one login
+      const target = b.integration_id ? String(b.integration_id) : null
       if (personal && !m?.id) return json({ error: 'You aren’t a member of this workspace.' }, 403)
       const { error } = await admin.from('google_oauth_states').insert({ id: state, kind, tenant_id: tenantId, member_id: m?.id ?? null, user_id: me.user.id, result: { kind, back, target, personal } })
       if (error) return json({ error: error.message }, 500)
@@ -163,8 +164,17 @@ Deno.serve(async (req) => {
       const { data: may } = await asCaller.rpc('can_manage_integrations', { p_tenant: tenantId })
       if (!may) return json({ error: 'You need “Settings & integrations” access to connect Google Ads.' }, 403)
 
-      // the workspace's Google Ads connection (one per workspace): renewed in place, so its numbers stay
-      const { data: row } = await admin.from('integrations').select('id, config').eq('tenant_id', tenantId).eq('provider', 'google_ads').maybeSingle()
+      // which Google Ads connection (a workspace can connect several Google logins): the one whose Change accounts /
+      // Reconnect was pressed, else the one already connected with this Google login, else the one made with keys
+      // (Connect Google Ads switches it over, its numbers stay) when it is the only one, else a new one
+      const { data: rows } = await admin.from('integrations').select('id, config').eq('tenant_id', tenantId).eq('provider', 'google_ads')
+      const all = (rows ?? []) as { id: string; config: Record<string, string> | null }[]
+      const email = String(st.google_email ?? '').toLowerCase()
+      const row =
+        (prev as { target?: string | null }).target && all.find((x) => x.id === (prev as { target?: string | null }).target)
+          ? all.find((x) => x.id === (prev as { target?: string | null }).target)!
+          : (email && all.find((x) => x.config?.auth === 'oauth' && String(x.config?.google_email ?? '').toLowerCase() === email)) ||
+            (all.length === 1 && all[0].config?.auth !== 'oauth' ? all[0] : null)
       const config: Record<string, string> = {
         auth: 'oauth',
         google_email: String(st.google_email ?? ''),
@@ -190,7 +200,7 @@ Deno.serve(async (req) => {
         .upsert({ integration_id: integrationId, refresh_token: st.refresh_token, google_email: st.google_email, updated_at: new Date().toISOString() })
       if (tErr) return json({ error: tErr.message }, 500)
 
-      // the ticked accounts (with the manager they're read through); the others stop being brought in (their numbers stay)
+      // the ticked accounts (with the manager they're read through); this login's others stop being brought in (their numbers stay)
       const today = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' })
       const back90 = new Date(Date.parse(today) - 90 * 86_400_000).toISOString().slice(0, 10)
       for (const id of picked) {
@@ -202,7 +212,7 @@ Deno.serve(async (req) => {
           : await admin.from('google_ad_accounts').insert({ ...base, tenant_id: tenantId, customer_id: id, backfill_from: back90 })
         if (error) return json({ error: error.message }, 500)
       }
-      await admin.from('google_ad_accounts').update({ is_enabled: false }).eq('tenant_id', tenantId).not('customer_id', 'in', `(${picked.join(',')})`)
+      await admin.from('google_ad_accounts').update({ is_enabled: false }).eq('tenant_id', tenantId).eq('integration_id', integrationId).not('customer_id', 'in', `(${picked.join(',')})`)
 
       // the login stays only with the connection
       const message = `${picked.length} Google Ads account${picked.length === 1 ? '' : 's'} connected${st.google_email ? ` (${st.google_email})` : ''}.`
@@ -238,7 +248,8 @@ Deno.serve(async (req) => {
     })
   }
   const finish = async (r: Result, extra: Record<string, unknown> = {}) => {
-    if (st) await admin.from('google_oauth_states').update({ result: { ...r, kind: st.kind, back }, ...extra }).eq('id', st.id)
+    // the connection being renewed (Change accounts / Reconnect) stays with the try, for finish
+    if (st) await admin.from('google_oauth_states').update({ result: { ...r, kind: st.kind, back, target: ((st.result ?? {}) as { target?: string | null }).target ?? null }, ...extra }).eq('id', st.id)
     return go(r)
   }
   if (!st) return go({ ok: false, message: 'This link has expired. Start again from BizDock → System Connections.' })

@@ -13,6 +13,15 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.64',
+    date: '2026-12-09',
+    title: 'Google Ads: several Google logins per workspace',
+    new: [
+      'Database: integrations_one_per_provider no longer limits google_ads (a workspace can connect several Google logins, like Google Drive).',
+      'google-oauth: start takes integration_id for Google Ads too (Change accounts / Reconnect of that login); finish updates that login, else the one with the same Google email, else the keys connection when it is the only one, else adds a new login; unticked accounts stop only for that login.',
+    ],
+  },
+  {
     version: '0.63',
     date: '2026-12-09',
     title: 'Drive: Zoom uploads in progress; small Zoom files upload reliably',
