@@ -6,6 +6,7 @@
 //   { action: 'cron' }                                        pull attendance / Q&A / chat for everything that has ended
 //   { action: 'rec_find' }                                    find the cloud recordings of what ended (→ meeting_recordings)
 //   { action: 'rec_work' }                                    copy recordings into storage, then transcript + summary (Gemini)
+//   { action: 'drive' }                                       recordings of Zoom accounts that save to Google Drive (config.drive_id) → that Drive
 //   { action: 'create_adhoc', tenant_id, account?, topic, start, duration }   workflow step (no lead) → { id, join_url, password, start_url }
 //   { action: 'book_meeting', meeting_id, account?, topic? }  workflow step: the Zoom meeting of a CRM meeting it just added
 //   { action: 'register', event_id, email?, first_name, last_name?, phone }   workflow step (Register for webinar): a registrant of the date's
@@ -23,6 +24,7 @@
 // Keys never reach the browser. Times are India time.
 import { createClient, type SupabaseClient } from 'npm:@supabase/supabase-js@2.49.4'
 import { platformSecret } from '../_shared/platform-secret.ts'
+import { ensureFolder, googleToken, uploadSession, uploadStatus } from '../_shared/google.ts'
 
 // deno-lint-ignore no-explicit-any
 type Db = SupabaseClient<any, any, any>
@@ -1016,6 +1018,215 @@ async function workRecording(admin: SupabaseClient, id: string, deadline: number
 }
 
 // ---------------- handler ----------------
+// ---------------- recordings → the client's Google Drive (Zoom accounts with "Save recordings in Google Drive") ----------------
+const NICE: Record<string, string> = {
+  shared_screen_with_speaker_view: 'Screen with speaker',
+  'shared_screen_with_speaker_view(CC)': 'Screen with speaker (captions)',
+  shared_screen_with_gallery_view: 'Screen with gallery',
+  speaker_view: 'Speaker view',
+  active_speaker: 'Active speaker',
+  gallery_view: 'Gallery view',
+  shared_screen: 'Screen share',
+  audio_only: 'Audio',
+  audio_transcript: 'Transcript',
+  chat_file: 'Chat',
+  closed_caption: 'Captions',
+  timeline: 'Timeline',
+  summary: 'Summary',
+  poll: 'Poll results',
+}
+const MIME: Record<string, string> = { mp4: 'video/mp4', m4a: 'audio/mp4', vtt: 'text/vtt', txt: 'text/plain', json: 'application/json', csv: 'text/csv' }
+const monthName = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
+
+/** a recording to copy: its files (every file Zoom has; else what BizDock kept) → drive_copy_files */
+async function driveFind(admin: SupabaseClient, c: { recording_id: string; tenant_id: string; zoom_account_id: string; drive_integration_id: string }) {
+  const { data: r } = await admin.from('meeting_recordings').select('*').eq('id', c.recording_id).maybeSingle()
+  if (!r) return
+  const files: { source_key: string; name: string; mime: string | null; size: number | null; source_url: string }[] = []
+  const a = await loadAccount(admin, c.zoom_account_id)
+  let gone = false
+  if (a && r.zoom_uuid) {
+    try {
+      const rec = await zoom(a, 'GET', `/meetings/${uuidPath(String(r.zoom_uuid))}/recordings`)
+      const list = ((rec.recording_files as Row[]) ?? []).filter((f) => f.download_url && (!f.status || f.status === 'completed'))
+      const seen = new Map<string, number>()
+      for (const f of list) {
+        const ext = String(f.file_extension ?? f.file_type ?? 'bin').toLowerCase()
+        let name = NICE[String(f.recording_type ?? '')] ?? String(f.recording_type ?? f.file_type ?? 'File').replace(/_/g, ' ')
+        const n = (seen.get(name) ?? 0) + 1
+        seen.set(name, n)
+        if (n > 1) name = `${name} ${n}`
+        files.push({ source_key: String(f.id ?? `${f.file_type}-${files.length}`), name: `${name}.${ext}`, mime: MIME[ext] ?? null, size: Number(f.file_size) || null, source_url: String(f.download_url) })
+      }
+      if (!list.length) gone = true
+    } catch (e) {
+      if (e instanceof ZoomError && (e.status === 404 || e.code === 3301)) gone = true
+      else {
+        await admin.from('meeting_recordings').update({ drive_error: (e as Error).message.slice(0, 300) }).eq('id', r.id)
+        return
+      }
+    }
+  } else gone = true
+  // not on Zoom any more: the copies BizDock kept (video / audio, transcript, summary)
+  if (gone) {
+    if (r.video_path) files.push({ source_key: 'bizdock-video', name: 'Video.mp4', mime: 'video/mp4', size: Number(r.video_size) || null, source_url: `storage:${r.video_path}` })
+    if (r.audio_path) files.push({ source_key: 'bizdock-audio', name: 'Audio.m4a', mime: 'audio/mp4', size: Number(r.audio_size) || null, source_url: `storage:${r.audio_path}` })
+    if (r.transcript) files.push({ source_key: 'bizdock-transcript', name: 'Transcript.txt', mime: 'text/plain', size: null, source_url: 'text:transcript' })
+    if (r.summary) files.push({ source_key: 'bizdock-summary', name: 'Summary.txt', mime: 'text/plain', size: null, source_url: 'text:summary' })
+  }
+  if (!files.length) {
+    await admin.from('meeting_recordings').update({ drive_status: 'gone', drive_error: 'No recording files on Zoom or in BizDock any more.' }).eq('id', r.id)
+    return
+  }
+  const { error } = await admin
+    .from('drive_copy_files')
+    .upsert(files.map((f) => ({ ...f, tenant_id: r.tenant_id, recording_id: r.id })), { onConflict: 'recording_id,source_key', ignoreDuplicates: true })
+  if (error) {
+    await admin.from('meeting_recordings').update({ drive_error: error.message.slice(0, 300) }).eq('id', r.id)
+    return
+  }
+  await admin.from('meeting_recordings').update({ drive_status: 'waiting', drive_error: null, drive_integration_id: c.drive_integration_id }).eq('id', r.id)
+}
+
+/** one file → Drive: a resumable upload streamed from Zoom (or BizDock's copy); a cut-off one carries on next time */
+async function driveCopy(admin: SupabaseClient, fileId: string, deadline: number) {
+  const { data: f } = await admin.from('drive_copy_files').select('*').eq('id', fileId).maybeSingle()
+  if (!f || !['waiting', 'copying'].includes(f.status)) return
+  const { data: r } = await admin.from('meeting_recordings').select('*').eq('id', f.recording_id).maybeSingle()
+  const failed = async (msg: string) => {
+    const tries = Number(f.tries) + 1
+    await admin.from('drive_copy_files').update({ tries, error: msg.slice(0, 300), status: tries >= 5 ? 'error' : 'copying', updated_at: new Date().toISOString() }).eq('id', f.id)
+    if (tries >= 5 && r) await admin.from('meeting_recordings').update({ drive_status: 'error', drive_error: `${f.name}: ${msg}`.slice(0, 300) }).eq('id', r.id)
+  }
+  if (!r) return failed('The recording was removed.')
+  try {
+    // the Drive the Zoom account picked (when the recording was found)
+    const { data: conn } = await admin
+      .from('integrations')
+      .select('id')
+      .eq('id', String(r.drive_integration_id ?? ''))
+      .eq('tenant_id', f.tenant_id)
+      .eq('provider', 'google_drive')
+      .eq('status', 'connected')
+      .maybeSingle()
+    if (!conn) throw new Error('Its Google Drive isn’t connected any more.')
+    const token = await googleToken(admin, conn.id)
+    // its folder: <the Zoom account's folder> (else BizDock / Zoom Recordings / <Zoom account>) / <YYYY-MM> / <DD Mon YYYY · title>
+    let folder = r.drive_folder_id as string | null
+    if (!folder) {
+      const parent = r.meeting_id
+        ? (await admin.from('meetings').select('zoom_account_id').eq('id', r.meeting_id).maybeSingle()).data
+        : (await admin.from('events').select('zoom_account_id').eq('id', r.event_id).maybeSingle()).data
+      const { data: acc } = await admin.from('integrations').select('label, config').eq('id', parent?.zoom_account_id ?? '').maybeSingle()
+      const picked = String((acc?.config as Record<string, string> | null)?.drive_folder_id ?? '').replace(/[^\w-]/g, '')
+      const at = new Date(Date.parse(String(r.recorded_at ?? r.created_at)) + 330 * 60_000)
+      const day = `${String(at.getUTCDate()).padStart(2, '0')} ${monthName[at.getUTCMonth()]} ${at.getUTCFullYear()}`
+      const hm = `${String(at.getUTCHours()).padStart(2, '0')}.${String(at.getUTCMinutes()).padStart(2, '0')}`
+      const tail = [`${at.getUTCFullYear()}-${String(at.getUTCMonth() + 1).padStart(2, '0')}`, `${day} ${hm} · ${String(r.title ?? 'Recording').slice(0, 120)}`]
+      folder = picked
+        ? await ensureFolder(admin, f.tenant_id, token, tail, conn.id, picked)
+        : await ensureFolder(admin, f.tenant_id, token, ['BizDock', 'Zoom Recordings', String(acc?.label ?? 'Zoom'), ...tail], conn.id)
+      await admin.from('meeting_recordings').update({ drive_folder_id: folder, drive_status: 'copying' }).eq('id', r.id)
+    }
+    const src = String(f.source_url)
+
+    // small text: straight in one go
+    if (src.startsWith('text:')) {
+      const text = String(src === 'text:summary' ? (r.summary ?? '') : (r.transcript ?? ''))
+      const url = await uploadSession(token, { name: f.name, parents: [folder], mimeType: 'text/plain' }, new TextEncoder().encode(text).length || null)
+      const up = await fetch(url, { method: 'PUT', headers: { 'Content-Type': 'text/plain' }, body: text })
+      const d = await up.json().catch(() => ({}))
+      if (!up.ok || !d.id) throw new Error(d?.error?.message ?? `Google Drive error ${up.status}`)
+      await admin.from('drive_copy_files').update({ status: 'done', drive_file_id: d.id, error: null, updated_at: new Date().toISOString() }).eq('id', f.id)
+    } else {
+      // the source: Zoom (with the account's token) or BizDock's storage copy
+      const fetchSource = async (from: number) => {
+        const headers: Record<string, string> = from > 0 ? { Range: `bytes=${from}-` } : {}
+        if (src.startsWith('storage:')) {
+          return await fetch(`${SUPA_URL}/storage/v1/object/${REC_BUCKET}/${src.slice(8)}`, { headers: { ...headers, Authorization: `Bearer ${SERVICE_KEY}`, apikey: SERVICE_KEY } })
+        }
+        const parent = r.meeting_id
+          ? (await admin.from('meetings').select('zoom_account_id').eq('id', r.meeting_id).maybeSingle()).data
+          : (await admin.from('events').select('zoom_account_id').eq('id', r.event_id).maybeSingle()).data
+        const a = await loadAccount(admin, parent?.zoom_account_id)
+        if (!a) throw new Error('its Zoom account was removed or switched off')
+        return await fetch(`${src}${src.includes('?') ? '&' : '?'}access_token=${await tokenFor(a)}`, { headers })
+      }
+      let size = Number(f.size) || 0
+      let url = f.upload_url as string | null
+      let from = 0
+      if (url && size) {
+        const st = await uploadStatus(url, size)
+        if (st.id) {
+          await admin.from('drive_copy_files').update({ status: 'done', drive_file_id: st.id, bytes_done: size, error: null, updated_at: new Date().toISOString() }).eq('id', f.id)
+          url = null
+        } else if (st.gone) url = null
+        else from = st.offset
+      }
+      const { data: now } = await admin.from('drive_copy_files').select('status').eq('id', f.id).maybeSingle()
+      if (now?.status !== 'done') {
+        let res = await fetchSource(from)
+        if (!res.ok || !res.body) throw new Error(`download answered ${res.status}`)
+        // the server ignored the range: start over
+        if (from > 0 && res.status !== 206) {
+          await res.body.cancel()
+          from = 0
+          url = null
+          res = await fetchSource(0)
+          if (!res.ok || !res.body) throw new Error(`download answered ${res.status}`)
+        }
+        if (!size) size = Number(res.headers.get('content-length')) || 0
+        if (!size) {
+          // unknown size (small files): read it, then one upload
+          const buf = new Uint8Array(await res.arrayBuffer())
+          size = buf.length
+          const u = await uploadSession(token, { name: f.name, parents: [folder], ...(f.mime ? { mimeType: f.mime } : {}) }, size || null)
+          const up = await fetch(u, { method: 'PUT', body: buf })
+          const d = await up.json().catch(() => ({}))
+          if (!up.ok || !d.id) throw new Error(d?.error?.message ?? `Google Drive error ${up.status}`)
+          await admin.from('drive_copy_files').update({ status: 'done', drive_file_id: d.id, size, bytes_done: size, error: null, updated_at: new Date().toISOString() }).eq('id', f.id)
+        } else {
+          if (!url) {
+            url = await uploadSession(token, { name: f.name, parents: [folder], ...(f.mime ? { mimeType: f.mime } : {}) }, size)
+            from = 0
+          }
+          await admin.from('drive_copy_files').update({ status: 'copying', upload_url: url, size, bytes_done: from, updated_at: new Date().toISOString() }).eq('id', f.id)
+          // stream the rest; stopped before the time runs out (the next run carries on from what Google has)
+          const stop = new AbortController()
+          const timer = setTimeout(() => stop.abort(), Math.max(10_000, deadline - Date.now() - 20_000))
+          try {
+            const up = await fetch(url, {
+              method: 'PUT',
+              headers: { 'Content-Length': String(size - from), 'Content-Range': `bytes ${from}-${size - 1}/${size}`, ...(f.mime ? { 'Content-Type': f.mime } : {}) },
+              body: res.body,
+              signal: stop.signal,
+              duplex: 'half',
+            } as RequestInit)
+            const d = await up.json().catch(() => ({}))
+            if (!up.ok || !d.id) throw new Error(d?.error?.message ?? `Google Drive answered ${up.status}`)
+            await admin.from('drive_copy_files').update({ status: 'done', drive_file_id: d.id, bytes_done: size, error: null, updated_at: new Date().toISOString() }).eq('id', f.id)
+          } catch (e) {
+            if (stop.signal.aborted) {
+              // not a failure: carries on next run
+              const st = await uploadStatus(url, size)
+              await admin.from('drive_copy_files').update({ bytes_done: st.offset, updated_at: new Date().toISOString() }).eq('id', f.id)
+              return
+            }
+            throw e
+          } finally {
+            clearTimeout(timer)
+          }
+        }
+      }
+    }
+    // every file of the recording in Drive → done
+    const { data: left } = await admin.from('drive_copy_files').select('id').eq('recording_id', r.id).neq('status', 'done').limit(1)
+    if (!left?.length) await admin.from('meeting_recordings').update({ drive_status: 'done', drive_error: null, drive_at: new Date().toISOString() }).eq('id', r.id)
+  } catch (e) {
+    await failed((e as Error).message)
+  }
+}
+
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: cors })
   if (req.method !== 'POST') return fail('Use POST', 405)
@@ -1100,6 +1311,24 @@ Deno.serve(async (req) => {
         n++
       }
       return json({ worked: n })
+    }
+    if (action === 'drive') {
+      // recordings → the client's Google Drive: look at new ones, then upload files for up to ~4.5 minutes
+      const deadline = Date.now() + 270_000
+      const { data: todo } = await admin.rpc('drive_candidates', { p_limit: 5 })
+      for (const c of (todo ?? []) as { recording_id: string; tenant_id: string; zoom_account_id: string; drive_integration_id: string }[]) await driveFind(admin, c)
+      let n = 0
+      while (Date.now() < deadline - 60_000) {
+        const { data: id } = await admin.rpc('drive_claim')
+        if (!id) break
+        try {
+          await driveCopy(admin, String(id), deadline)
+        } finally {
+          await admin.from('drive_copy_files').update({ lease_until: null }).eq('id', String(id))
+        }
+        n++
+      }
+      return json({ found: (todo ?? []).length, worked: n })
     }
     if (action === 'book_meeting') {
       const { data: m } = await admin.from('meetings').select('*, lead:leads(first_name, last_name)').eq('id', String(b.meeting_id)).maybeSingle()

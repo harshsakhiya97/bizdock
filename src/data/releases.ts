@@ -13,6 +13,18 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.58',
+    date: '2026-12-08',
+    title: 'Google Drive: connect several Drives, Drive page, Zoom recordings into Drive',
+    summary: 'Clients connect their Google Drives with BizDock’s Google app (same keys as Google Ads), use them from the Drive page, and each Zoom account can save every recording into a picked Drive and folder.',
+    new: [
+      'Admin → Clients → Connections: Google Drive (switch it on per client).',
+      'google-oauth: Connect Google Drive (scope …/auth/drive; several Drives per workspace, the same Google login renews its own); google-drive function: list / search / folders / upload (straight from the browser) / rename / star / trash and restore / download, per Drive (drive_id).',
+      'zoom (action drive, every 2 minutes): recordings of Zoom accounts with a Drive picked (config.drive_id, drive_folder_id) → every file Zoom gives into <folder or BizDock / Zoom Recordings / account> / month / date · meeting; resumable uploads, BizDock’s own copy when Zoom no longer has it.',
+      'Database (add-only): drive_copy_files, drive_folders, meeting_recordings drive_* columns, can_use_drive, drive_due / drive_candidates / drive_claim, cron drive-recordings; integrations accepts google_drive (several per workspace).',
+    ],
+  },
+  {
     version: '0.57',
     date: '2026-12-08',
     title: 'Connect Google Ads in one click; removing a Zoom account',

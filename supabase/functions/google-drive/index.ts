@@ -1,0 +1,168 @@
+// google-drive: the client's Google Drive inside BizDock (Drive page), through the workspace's google_drive connection
+// (Connect Google Drive). The browser never gets the Google login: every call comes here.
+//
+// Every call can name the Drive (drive_id: a google_drive connection); without it, the first one connected.
+//   POST { action: 'accounts', tenant_id }                       the connected Drives → { accounts: [{ id, label, email, status }] }
+//   POST { action: 'list', tenant_id, view: 'my' | 'shared' | 'recent' | 'starred' | 'trash', folder_id?, q?, folders_only? }
+//        → { files, path: [{ id, name }] (the folder's breadcrumbs), email }
+//   POST { action: 'about', tenant_id }                          → { email, used, limit }
+//   POST { action: 'folder', tenant_id, parent_id?, name }       new folder → { id }
+//   POST { action: 'upload', tenant_id, parent_id?, name, mime?, size, origin }  → { url }: the browser PUTs the file to url
+//   POST { action: 'rename', tenant_id, id, name }
+//   POST { action: 'star', tenant_id, id, starred }
+//   POST { action: 'trash', tenant_id, id } / { action: 'restore', tenant_id, id }   (Drive's trash; nothing is deleted for good)
+//   POST { action: 'download', tenant_id, id }                   the file itself (Google Docs / Sheets / Slides: as PDF)
+//
+// Who: Drive page permissions (drive: view / add / edit / delete) or System Connections.
+import { createClient, type SupabaseClient } from 'npm:@supabase/supabase-js@2.49.4'
+import { FOLDER, drive, googleToken, uploadSession } from '../_shared/google.ts'
+
+const cors = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
+  'Access-Control-Allow-Methods': 'POST, OPTIONS',
+  'Access-Control-Expose-Headers': 'content-type, content-disposition, content-length',
+}
+const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { ...cors, 'Content-Type': 'application/json' } })
+const FIELDS = 'id,name,mimeType,size,modifiedTime,viewedByMeTime,iconLink,thumbnailLink,webViewLink,starred,trashed,ownedByMe,owners(displayName,emailAddress),shared,parents'
+const NEED: Record<string, string> = { accounts: 'view', list: 'view', about: 'view', download: 'view', folder: 'add', upload: 'add', rename: 'edit', star: 'edit', restore: 'edit', trash: 'delete' }
+const q = (s: string) => s.replace(/\\/g, '\\\\').replace(/'/g, "\\'")
+const id = (s: unknown) => String(s ?? '').replace(/[^\w-]/g, '')
+
+Deno.serve(async (req) => {
+  if (req.method === 'OPTIONS') return new Response('ok', { headers: cors })
+  if (req.method !== 'POST') return json({ error: 'Use POST' }, 405)
+  const admin = createClient(Deno.env.get('SUPABASE_URL')!, Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!, { auth: { persistSession: false } }) as SupabaseClient
+  const asCaller = createClient(Deno.env.get('SUPABASE_URL')!, Deno.env.get('SUPABASE_ANON_KEY')!, {
+    global: { headers: { Authorization: req.headers.get('Authorization') ?? '' } },
+  })
+  const { data: me } = await asCaller.auth.getUser()
+  if (!me.user) return json({ error: 'Please log in again.' }, 401)
+  const b = (await req.json().catch(() => ({}))) as Record<string, unknown>
+  const action = String(b.action ?? '')
+  const tenantId = String(b.tenant_id ?? '')
+  if (!NEED[action]) return json({ error: 'Unknown action' }, 400)
+  const { data: may } = await asCaller.rpc('can_use_drive', { p_tenant: tenantId, p_action: NEED[action] })
+  if (!may) return json({ error: 'You don’t have access to do this in Drive.' }, 403)
+
+  const { data: conns } = await admin.from('integrations').select('id, label, status, is_enabled, config, connected_at').eq('tenant_id', tenantId).eq('provider', 'google_drive').order('connected_at')
+  const drives = ((conns ?? []) as { id: string; label: string | null; status: string; is_enabled: boolean; config: Record<string, string> | null }[]).filter((c) => c.is_enabled)
+  if (action === 'accounts')
+    return json({ accounts: drives.map((c) => ({ id: c.id, label: c.label || c.config?.google_email || 'Google Drive', email: c.config?.google_email ?? '', status: c.status })) })
+  const conn = drives.find((c) => c.id === String(b.drive_id ?? '')) ?? drives[0]
+  if (!conn) return json({ error: 'Google Drive isn’t connected: System Connections → Google Drive → Connect Google Drive.', not_connected: true }, 400)
+  const email = String((conn.config as Record<string, string> | null)?.google_email ?? '')
+
+  try {
+    const token = await googleToken(admin, conn.id)
+    const all = 'supportsAllDrives=true&includeItemsFromAllDrives=true'
+
+    if (action === 'list') {
+      const view = String(b.view ?? 'my')
+      const folder = id(b.folder_id)
+      const search = String(b.q ?? '').trim()
+      let query = 'trashed=false'
+      let orderBy = 'folder,name'
+      if (search) query = `(name contains '${q(search)}' or fullText contains '${q(search)}') and trashed=${view === 'trash'}`
+      else if (folder) query = `'${folder}' in parents and trashed=${view === 'trash'}`
+      else if (view === 'my') query = `'root' in parents and trashed=false`
+      else if (view === 'shared') query = 'sharedWithMe=true and trashed=false'
+      else if (view === 'starred') query = 'starred=true and trashed=false'
+      else if (view === 'trash') query = 'trashed=true'
+      else if (view === 'recent') {
+        query = `trashed=false and mimeType!='${FOLDER}'`
+        orderBy = 'viewedByMeTime desc'
+      }
+      if (search) orderBy = 'modifiedTime desc'
+      // the folder picker (Zoom → Save recordings in Google Drive): folders only
+      if (b.folders_only) query += ` and mimeType='${FOLDER}'`
+      // everything in the folder (up to 1,000; recent: 100), the page pages it
+      const files: unknown[] = []
+      let pageToken = ''
+      const max = view === 'recent' && !folder && !search ? 100 : 1000
+      do {
+        const d = await drive(
+          token,
+          `/files?${all}&${new URLSearchParams({ q: query, orderBy, pageSize: String(Math.min(max, 1000)), fields: `nextPageToken,files(${FIELDS})`, ...(pageToken ? { pageToken } : {}) })}`,
+        )
+        files.push(...(d.files ?? []))
+        pageToken = d.nextPageToken ?? ''
+      } while (pageToken && files.length < max)
+      // the folder's breadcrumbs (up to My Drive)
+      const path: { id: string; name: string }[] = []
+      let at = folder
+      for (let i = 0; at && i < 12; i++) {
+        const f = await drive(token, `/files/${at}?supportsAllDrives=true&fields=id,name,parents`).catch(() => null)
+        if (!f?.id) break
+        if (!f.parents?.length) break
+        path.unshift({ id: f.id, name: f.name })
+        at = f.parents[0]
+      }
+      return json({ files: files.slice(0, max), path, email })
+    }
+
+    if (action === 'about') {
+      const d = await drive(token, '/about?fields=user(emailAddress),storageQuota(limit,usage)')
+      return json({ email: d.user?.emailAddress ?? email, used: Number(d.storageQuota?.usage ?? 0), limit: d.storageQuota?.limit ? Number(d.storageQuota.limit) : null })
+    }
+
+    if (action === 'folder') {
+      const name = String(b.name ?? '').trim().slice(0, 200)
+      if (!name) return json({ error: 'Give the folder a name.' }, 400)
+      const d = await drive(token, `/files?supportsAllDrives=true&fields=id`, { method: 'POST', body: JSON.stringify({ name, mimeType: FOLDER, parents: [id(b.parent_id) || 'root'] }) })
+      return json({ id: d.id })
+    }
+
+    if (action === 'upload') {
+      const name = String(b.name ?? '').trim().slice(0, 250)
+      if (!name) return json({ error: 'The file has no name.' }, 400)
+      const origin = String(b.origin ?? '')
+      const url = await uploadSession(
+        token,
+        { name, parents: [id(b.parent_id) || 'root'], ...(b.mime ? { mimeType: String(b.mime) } : {}) },
+        Number(b.size) || null,
+        /^https?:\/\/[\w.-]+(:\d+)?$/.test(origin) ? origin : undefined,
+      )
+      return json({ url })
+    }
+
+    if (action === 'rename') {
+      const name = String(b.name ?? '').trim().slice(0, 250)
+      if (!name) return json({ error: 'Give it a name.' }, 400)
+      await drive(token, `/files/${id(b.id)}?supportsAllDrives=true&fields=id`, { method: 'PATCH', body: JSON.stringify({ name }) })
+      return json({ ok: true })
+    }
+    if (action === 'star') {
+      await drive(token, `/files/${id(b.id)}?supportsAllDrives=true&fields=id`, { method: 'PATCH', body: JSON.stringify({ starred: !!b.starred }) })
+      return json({ ok: true })
+    }
+    if (action === 'trash' || action === 'restore') {
+      await drive(token, `/files/${id(b.id)}?supportsAllDrives=true&fields=id`, { method: 'PATCH', body: JSON.stringify({ trashed: action === 'trash' }) })
+      return json({ ok: true })
+    }
+
+    if (action === 'download') {
+      const f = await drive(token, `/files/${id(b.id)}?supportsAllDrives=true&fields=id,name,mimeType,size`)
+      const google = String(f.mimeType ?? '').startsWith('application/vnd.google-apps.')
+      if (f.mimeType === FOLDER) return json({ error: 'A folder can’t be downloaded.' }, 400)
+      const url = google ? `https://www.googleapis.com/drive/v3/files/${f.id}/export?mimeType=application/pdf` : `https://www.googleapis.com/drive/v3/files/${f.id}?alt=media&supportsAllDrives=true`
+      const r = await fetch(url, { headers: { Authorization: `Bearer ${token}` } })
+      if (!r.ok || !r.body) {
+        const d = await r.json().catch(() => ({}))
+        return json({ error: d?.error?.message ?? `Google Drive error ${r.status}` }, 400)
+      }
+      const name = google ? `${f.name}.pdf` : String(f.name)
+      return new Response(r.body, {
+        headers: {
+          ...cors,
+          'Content-Type': google ? 'application/pdf' : (r.headers.get('content-type') ?? 'application/octet-stream'),
+          'Content-Disposition': `inline; filename*=UTF-8''${encodeURIComponent(name)}`,
+          ...(r.headers.get('content-length') ? { 'Content-Length': r.headers.get('content-length')! } : {}),
+        },
+      })
+    }
+    return json({ error: 'Unknown action' }, 400)
+  } catch (e) {
+    return json({ error: (e as Error).message }, 400)
+  }
+})
