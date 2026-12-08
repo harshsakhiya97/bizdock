@@ -1049,15 +1049,33 @@ async function driveFind(admin: SupabaseClient, c: { recording_id: string; tenan
     try {
       const rec = await zoom(a, 'GET', `/meetings/${uuidPath(String(r.zoom_uuid))}/recordings`)
       const list = ((rec.recording_files as Row[]) ?? []).filter((f) => f.download_url && (!f.status || f.status === 'completed'))
+      // each person's own audio (Zoom: "Record a separate audio file for each participant")
+      const people = ((rec.participant_audio_files as Row[]) ?? []).filter((f) => f.download_url && (!f.status || f.status === 'completed'))
+      // Zoom's own file names: GMT<start, UTC>_Recording<view>.<ext>
+      const st = new Date(String(rec.start_time ?? r.recorded_at ?? r.created_at))
+      const p2 = (n: number) => String(n).padStart(2, '0')
+      const base = `GMT${st.getUTCFullYear()}${p2(st.getUTCMonth() + 1)}${p2(st.getUTCDate())}-${p2(st.getUTCHours())}${p2(st.getUTCMinutes())}${p2(st.getUTCSeconds())}_Recording`
       const seen = new Map<string, number>()
-      for (const f of list) {
-        const ext = String(f.file_extension ?? f.file_type ?? 'bin').toLowerCase()
-        let name = NICE[String(f.recording_type ?? '')] ?? String(f.recording_type ?? f.file_type ?? 'File').replace(/_/g, ' ')
+      const add = (f: Row, name: string) => {
         const n = (seen.get(name) ?? 0) + 1
         seen.set(name, n)
-        if (n > 1) name = `${name} ${n}`
-        files.push({ source_key: String(f.id ?? `${f.file_type}-${files.length}`), name: `${name}.${ext}`, mime: MIME[ext] ?? null, size: Number(f.file_size) || null, source_url: String(f.download_url) })
+        const ext = name.slice(name.lastIndexOf('.') + 1)
+        const unique = n > 1 ? name.replace(/(\.[^.]+)$/, `_${n}$1`) : name
+        files.push({ source_key: String(f.id ?? `${f.file_type}-${files.length}`), name: unique, mime: MIME[ext] ?? null, size: Number(f.file_size) || null, source_url: String(f.download_url) })
       }
+      for (const f of list) {
+        const ext = String(f.file_extension ?? f.file_type ?? 'bin').toLowerCase()
+        const type = String(f.recording_type ?? '')
+        const name =
+          type === 'audio_only' ? `${base}.m4a`
+          : type === 'audio_transcript' ? `${base}.transcript.vtt`
+          : type === 'chat_file' ? `${base}.chat.txt`
+          : type === 'closed_caption' ? `${base}.cc.vtt`
+          : type === 'timeline' ? `${base}.timeline.json`
+          : `${base}_${(NICE[type] ?? type ?? String(f.file_type ?? 'file')).toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '')}.${ext}`
+        add(f, name)
+      }
+      people.forEach((f, i) => add(f, `${base}_separate${i + 1}${f.file_name ? `_${String(f.file_name).replace(/[\\/:*?"<>|]+/g, '').slice(0, 60)}` : ''}.m4a`))
       if (!list.length) gone = true
     } catch (e) {
       if (e instanceof ZoomError && (e.status === 404 || e.code === 3301)) gone = true
@@ -1111,24 +1129,45 @@ async function driveCopy(admin: SupabaseClient, fileId: string, deadline: number
       .maybeSingle()
     if (!conn) throw new Error('Its Google Drive isn’t connected any more.')
     const token = await googleToken(admin, conn.id)
-    // its folder: <the Zoom account's folder> (else BizDock / Zoom Recordings / <Zoom account>) / <YYYY-MM> / <DD Mon YYYY · title>
+    // its folder: <the Zoom account's folder, else BizDock / Zoom> / <the meeting's title in BizDock · date, time>
     let folder = r.drive_folder_id as string | null
     if (!folder) {
-      const parent = r.meeting_id
-        ? (await admin.from('meetings').select('zoom_account_id').eq('id', r.meeting_id).maybeSingle()).data
-        : (await admin.from('events').select('zoom_account_id').eq('id', r.event_id).maybeSingle()).data
+      const parent = (
+        r.meeting_id
+          ? (await admin.from('meetings').select('zoom_account_id, title, lead:leads(first_name, last_name)').eq('id', r.meeting_id).maybeSingle()).data
+          : (await admin.from('events').select('zoom_account_id, title').eq('id', r.event_id).maybeSingle()).data
+      ) as { zoom_account_id?: string; title?: string | null; lead?: { first_name?: string; last_name?: string } | null } | null
       const { data: acc } = await admin.from('integrations').select('label, config').eq('id', parent?.zoom_account_id ?? '').maybeSingle()
+      // the meeting's title in BizDock (after the recording, AI names it by the lead / attendees), else the lead, else Zoom's topic
+      const who = [parent?.lead?.first_name, parent?.lead?.last_name].filter(Boolean).join(' ')
+      const title = String(parent?.title || (who ? `Meeting with ${who}` : '') || r.title || 'Zoom meeting').replace(/[\\/]+/g, '-').slice(0, 140)
       const picked = String((acc?.config as Record<string, string> | null)?.drive_folder_id ?? '').replace(/[^\w-]/g, '')
       const at = new Date(Date.parse(String(r.recorded_at ?? r.created_at)) + 330 * 60_000)
       const day = `${String(at.getUTCDate()).padStart(2, '0')} ${monthName[at.getUTCMonth()]} ${at.getUTCFullYear()}`
-      const hm = `${String(at.getUTCHours()).padStart(2, '0')}.${String(at.getUTCMinutes()).padStart(2, '0')}`
-      const tail = [`${at.getUTCFullYear()}-${String(at.getUTCMonth() + 1).padStart(2, '0')}`, `${day} ${hm} · ${String(r.title ?? 'Recording').slice(0, 120)}`]
+      const h = at.getUTCHours()
+      const hm = `${String(h % 12 || 12).padStart(2, '0')}.${String(at.getUTCMinutes()).padStart(2, '0')} ${h < 12 ? 'AM' : 'PM'}`
+      const meetingFolder = `${title} · ${day}, ${hm}`
       folder = picked
-        ? await ensureFolder(admin, f.tenant_id, token, tail, conn.id, picked)
-        : await ensureFolder(admin, f.tenant_id, token, ['BizDock', 'Zoom Recordings', String(acc?.label ?? 'Zoom'), ...tail], conn.id)
+        ? await ensureFolder(admin, f.tenant_id, token, [meetingFolder], conn.id, picked)
+        : await ensureFolder(admin, f.tenant_id, token, ['BizDock', 'Zoom', meetingFolder], conn.id)
       await admin.from('meeting_recordings').update({ drive_folder_id: folder, drive_status: 'copying' }).eq('id', r.id)
     }
     const src = String(f.source_url)
+
+    // already in that folder (a copy made before, or the client's own): not again
+    const esc = String(f.name).replace(/\\/g, '\\\\').replace(/'/g, "\\'")
+    const have = await fetch(
+      `https://www.googleapis.com/drive/v3/files?${new URLSearchParams({ q: `name='${esc}' and '${folder}' in parents and trashed=false`, fields: 'files(id)', pageSize: '1', supportsAllDrives: 'true', includeItemsFromAllDrives: 'true' })}`,
+      { headers: { Authorization: `Bearer ${token}` } },
+    )
+      .then((x) => x.json())
+      .catch(() => ({}))
+    if (have?.files?.[0]?.id && !f.upload_url) {
+      await admin.from('drive_copy_files').update({ status: 'done', drive_file_id: have.files[0].id, error: null, updated_at: new Date().toISOString() }).eq('id', f.id)
+      const { data: left } = await admin.from('drive_copy_files').select('id').eq('recording_id', r.id).neq('status', 'done').limit(1)
+      if (!left?.length) await admin.from('meeting_recordings').update({ drive_status: 'done', drive_error: null, drive_at: new Date().toISOString() }).eq('id', r.id)
+      return
+    }
 
     // small text: straight in one go
     if (src.startsWith('text:')) {

@@ -12,6 +12,12 @@ import { GoogleAppDrawer } from './GoogleAppDrawer'
 import { googleAppStatus, googleConnections, type GoogleConnection, type GoogleKeyStatus } from './googleApp'
 import { zoomAppStatus, zoomConnections, type SecretStatus, type ZoomConnection } from './zoomApp'
 
+/** what BizDock's Google app is used for (one line each; add a line when another Google service is connected) */
+const GOOGLE_USES: [string, string][] = [
+  ['Google Ads', 'spend, campaigns and results (read only)'],
+  ['Google Drive', 'the Drive page, Zoom recordings saved into it'],
+]
+
 /** BizDock admin → System Connections: the platform's own services. For now: Email (cPanel mailboxes). */
 export function ConnectionsPage() {
   const [rows, setRows] = useState<MailAccount[] | null>(null)
@@ -208,15 +214,22 @@ export function ConnectionsPage() {
               <Megaphone size={20} />
             </div>
             <div className="int-title">
-              <b>Google Ads app</b>
+              <b>Google app</b>
               <span className={cn('badge', gReady ? 'badge-success' : gKeys.some((k) => k.is_set) ? 'badge-danger' : 'badge-muted')}>
                 {gReady ? 'Keys saved' : gKeys.some((k) => k.is_set) ? 'Keys missing' : 'Not set up'}
               </span>
             </div>
           </div>
-          <p className="int-desc">BizDock’s own Google app (Google Cloud project, made with tech@bizdock.in). Every client’s “Connect Google Ads” uses these keys.</p>
+          <p className="int-desc">BizDock’s own Google app (Google Cloud project, made with tech@bizdock.in). Every client’s Google connections (Connect Google Ads, Connect Google Drive…) use these keys.</p>
           <div className="int-used">
-            <span>Used for</span> Clients connect their Google Ads in one click: spend, campaigns and results (read only)
+            <span>Used for</span> clients connect in one click:
+            <ul className="int-used-list">
+              {GOOGLE_USES.map(([what, how]) => (
+                <li key={what}>
+                  <b>{what}</b> · {how}
+                </li>
+              ))}
+            </ul>
           </div>
 
           {gConns.length > 0 && (

@@ -13,6 +13,17 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.59',
+    date: '2026-12-08',
+    title: 'Zoom recordings in Drive by meeting; one Google app card for Google Ads and Drive',
+    summary: 'Recordings go into BizDock / Zoom / <meeting title · date, time> with Zoom’s file names; the admin card is now “Google app”.',
+    improved: [
+      'zoom (action drive): a folder per meeting named after the meeting in BizDock (waits ~20 minutes after the AI summary, so imported meetings carry their AI name), inside the Zoom account’s picked folder or BizDock / Zoom; Zoom’s file names (GMT…_Recording…), each participant’s audio, files already in the folder skipped.',
+      'Database (functions only): drive_due / drive_candidates wait for the AI summary.',
+      'Admin → System Connections → Google app (was Google Ads app): its keys serve Connect Google Ads and Connect Google Drive; Used for listed per Google service; setup steps include the Drive API and scope.',
+    ],
+  },
+  {
     version: '0.58',
     date: '2026-12-08',
     title: 'Google Drive: connect several Drives, Drive page, Zoom recordings into Drive',

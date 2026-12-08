@@ -11,7 +11,7 @@ const TABS = [
   ['steps', 'Prompt & steps'],
 ] as const
 
-/** Admin → System Connections → Google Ads app: paste BizDock's Google app keys (used by every client's Connect Google Ads) */
+/** Admin → System Connections → Google app: paste BizDock's Google app keys (every client's Connect Google Ads and Connect Google Drive) */
 export function GoogleAppDrawer({
   open,
   status,
@@ -46,7 +46,7 @@ export function GoogleAppDrawer({
     try {
       const id = f.GOOGLE_OAUTH_CLIENT_ID.trim()
       await saveGoogleApp({ ...f, GOOGLE_OAUTH_CLIENT_ID: id && id !== st('GOOGLE_OAUTH_CLIENT_ID')?.preview ? id : '' })
-      onSaved('Google Ads app keys saved. Clients’ Connect Google Ads uses them now.')
+      onSaved('Google app keys saved. Clients’ Connect Google Ads and Connect Google Drive use them now.')
       onClose()
     } catch (err) {
       setError((err as Error).message)
@@ -62,7 +62,7 @@ export function GoogleAppDrawer({
     <Drawer
       open={open}
       onClose={onClose}
-      title="Google Ads app"
+      title="Google app (Google Ads & Google Drive)"
       footer={
         <>
           <Button variant="outline" onClick={onClose}>
@@ -104,12 +104,12 @@ export function GoogleAppDrawer({
       ) : (
         <div className="stack">
           <div className="int-guide">
-            <b>Set up BizDock’s Google Ads app (one time)</b>
+            <b>Set up BizDock’s Google app (one time)</b>
             <ol>
               <li>Sign in to Google with tech@bizdock.in.</li>
-              <li>Google Cloud: project “BizDock” → enable the Google Ads API (it starts at Test access).</li>
+              <li>Google Cloud: project “BizDock” → enable the Google Ads API (it starts at Test access) and the Google Drive API.</li>
               <li>Google Cloud → Google Ads API → Overview → apply for Explorer access (live accounts, 2,880 operations a day), later Basic (needs brand verification).</li>
-              <li>OAuth consent screen: External, BizDock, bizdock.in with the privacy policy and terms links, scope …/auth/adwords.</li>
+              <li>OAuth consent screen: External, BizDock, bizdock.in with the privacy policy and terms links, scopes …/auth/adwords and …/auth/drive. Audience: In production (Testing logins expire after 7 days).</li>
               <li>Clients → OAuth client (Web application) with the redirect URI on the Keys tab. Copy the Client ID and Secret into the Keys tab and Save (no developer token).</li>
               <li>Verify bizdock.in in Google Search Console, then submit the consent screen for Google’s verification.</li>
               <li>Until Google verifies the app, clients see an “unverified app” warning (Advanced → Go to BizDock) and only 100 Google logins can connect.</li>
