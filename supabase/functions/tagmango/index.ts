@@ -15,6 +15,9 @@
 //   POST { action: 'push', purchase_id }          from the app: a course attached in the CRM (paid offline / Razorpay)
 //                                                 is ordered on TagMango too (find / create the user, then an external
 //                                                 subscription with transactionId crm-<purchase id>), so the student sees it
+//   fx: dollar / euro orders take TagMango's own rupee amount and rate (fxRun)
+//   coupons: ₹0 orders (100% coupon) every 6 hours from each student's subscriptions (couponRun), and free services
+//            everyone gets with a purchase (Community) and revoked access (Revoked on the purchase) from the same subscriber list
 //   courses: with the services on every sync pass (/external/courses → tm_courses + tm_course_services)
 //   POST /tagmango/h/<hook key>/<event>           TagMango webhooks (only with a Platform Integrations key; not used for pulling)
 import { createClient, type SupabaseClient } from 'npm:@supabase/supabase-js@2.49.4'
@@ -294,6 +297,151 @@ async function manualRun(admin: SupabaseClient, row: Row, force = false) {
   return err ? { error: err } : { done: !(m.queue ?? []).length, left: (m.queue ?? []).length }
 }
 
+/** dollar / euro orders: TagMango's own rupee amount and exchange rate (from the student's subscriptions → orders),
+ *  in place of our day-rate conversion. A few students per run until none are left; new ones as they come. */
+async function fxRun(admin: SupabaseClient, row: Row) {
+  const { data: todo, error } = await admin.rpc('tagmango_fx_todo', { p_tenant: row.tenant_id, p_limit: 15 })
+  if (error) return { error: error.message }
+  const list = (todo ?? []) as { uid: string; order_ids: string[] }[]
+  if (!list.length) return { idle: true }
+  const started = Date.now()
+  let set = 0
+  for (let i = 0; i < list.length && Date.now() - started < 20_000; i += 5) {
+    const batch = list.slice(i, i + 5)
+    const got = await Promise.all(
+      batch.map((t) =>
+        tm(row, 'GET', `/api/v1/external/subscriptions/${t.uid}?statuses=active,expired,manualactive,manualexpired,cancelled&limit=100&page=1`).then(
+          (x) => (Array.isArray(x) ? (x as P[]) : []),
+          () => [] as P[],
+        ),
+      ),
+    )
+    const want = new Set(batch.flatMap((t) => t.order_ids))
+    const rows = got
+      .flat()
+      .flatMap((sub) => ((sub.orders ?? []) as P[]))
+      .filter((o) => want.has(String(o._id)))
+      .map((o) => {
+        const inr = (o.inr ?? {}) as P
+        return {
+          order_id: String(o._id),
+          rate: o.exchangeRate ?? null,
+          inr_total: inr.afterConvenienceAmount ?? inr.afterGstAmount ?? null,
+          inr_gst: inr.gstAmount ?? null,
+        }
+      })
+    const { data: n, error: e } = await admin.rpc('tagmango_fx_set', { p_tenant: row.tenant_id, p_rows: rows, p_checked: [...want] })
+    if (e) return { error: e.message }
+    set += Number(n ?? 0)
+  }
+  return { set }
+}
+
+type Coupon = { at?: string; queue?: string[]; locked_until?: string; stats?: { people: number; purchases: number } }
+const COUPON_EVERY_H = 6
+
+/** ₹0 orders (100% coupon): TagMango's transactions list leaves them out. Every 6 hours: everyone subscribed (one call),
+ *  the people still missing a paid service in the CRM, then each one's own subscriptions (a few at a time per run);
+ *  a completed ₹0 order is saved as a ₹0 purchase "Coupon (100% off)". */
+async function couponRun(admin: SupabaseClient, row: Row, force = false) {
+  let c: Coupon = { ...((row.config.coupon as Coupon | undefined) ?? {}) }
+  if (c.locked_until && Date.parse(c.locked_until) > Date.now()) return { busy: true }
+  const creator = String(row.config.creator_id ?? '')
+  if (!creator) return { idle: true }
+  if (!c.queue?.length) {
+    if (!force && c.at && Date.now() - Date.parse(c.at) < COUPON_EVERY_H * 3_600_000) return { idle: true }
+    const people = (await tm(row, 'GET', `/api/v1/external/subscriptions/subscribers-by-creator/${creator}?statuses=active,expired,manualactive,manualexpired`)) as P[]
+    const list = Array.isArray(people) ? people : []
+    const pairs = list.flatMap((p) => ((p.subscribedMangoes ?? []) as string[]).map((mango) => ({ uid: String(p._id), mango })))
+    // services taken away on TagMango: marked Revoked on the CRM purchase (cleared if access comes back)
+    if (list.length) {
+      const has = list.flatMap((p) => ((p.subscribedMangoes ?? []) as string[]).map((mango) => ({ uid: String(p._id), ph: p.phone ?? null, em: p.email ?? null, mango })))
+      const { error: re } = await admin.rpc('tagmango_mark_revoked', { p_tenant: row.tenant_id, p_pairs: has, p_at: new Date().toISOString() })
+      if (re) return { error: re.message }
+    }
+    // free services everyone gets with a purchase (Community, ₹0, no order): straight from this list
+    const { data: freeRows } = await admin.from('products').select('external_ref, name').eq('tenant_id', row.tenant_id).eq('source', 'tagmango').eq('price', 0)
+    const free = new Map(((freeRows ?? []) as { external_ref: string; name: string }[]).map((p) => [p.external_ref, p.name.trim()]))
+    const freePairs = pairs.filter((x) => free.has(x.mango))
+    if (freePairs.length) {
+      const { data: need } = await admin.rpc('tagmango_manual_missing', { p_tenant: row.tenant_id, p_pairs: freePairs })
+      const who = new Set(((need ?? []) as string[]).map(String))
+      const byId = new Map(list.map((p) => [String(p._id), p]))
+      const rows = freePairs
+        .filter((x) => who.has(x.uid))
+        .map((x) => {
+          const { subscribedMangoes: _s, ...customer } = byId.get(x.uid) ?? {}
+          return { customer, mango_id: x.mango, mango_title: free.get(x.mango) }
+        })
+      for (let i = 0; i < rows.length; i += 1000) {
+        const { error: fe } = await admin.rpc('tagmango_import_free_services', { p_tenant: row.tenant_id, p_rows: rows.slice(i, i + 1000) })
+        if (fe) return { error: fe.message }
+      }
+    }
+    const { data: missing, error } = await admin.rpc('tagmango_coupon_missing', { p_tenant: row.tenant_id, p_pairs: pairs })
+    if (error) return { error: error.message }
+    c = { ...c, queue: ((missing ?? []) as string[]).map(String), stats: { people: 0, purchases: 0 } }
+    if (!c.queue?.length) {
+      c.at = new Date().toISOString()
+      await save(admin, row, { coupon: c })
+      return { idle: true }
+    }
+  }
+  const started = Date.now()
+  c.locked_until = new Date(Date.now() + 60_000).toISOString()
+  await save(admin, row, { coupon: c })
+  let err: string | null = null
+  try {
+    while ((c.queue ?? []).length && Date.now() - started < 30_000) {
+      const batch = c.queue!.slice(0, 5)
+      const got = await Promise.all(
+        batch.map((uid) => tm(row, 'GET', `/api/v1/external/subscriptions/${uid}?statuses=active,expired&limit=100&page=1`).then((x) => (Array.isArray(x) ? (x as P[]) : []))),
+      )
+      const rows = got.flat().flatMap((x) => {
+        const mango = x.mango as P | undefined
+        if (!mango?._id) return []
+        return ((x.orders ?? []) as P[])
+          .filter((o) => o.status === 'completed' && Number(o.amount ?? 0) === 0 && o._id)
+          .map((o) => ({
+            customer: x.fan,
+            mango_id: mango._id,
+            mango_title: mango.title,
+            order_id: o._id,
+            coupon: o.coupon ?? null,
+            discount: o.discount ?? null,
+            at: o.orderCompletedAt ?? o.createdAt ?? null,
+          }))
+      })
+      if (rows.length) {
+        const { data, error } = await admin.rpc('tagmango_import_coupon', { p_tenant: row.tenant_id, p_rows: rows })
+        if (error) throw new Error(`Saving: ${error.message}`)
+        const r = (data ?? {}) as P
+        c.stats = { people: (c.stats?.people ?? 0) + Number(r.new_people ?? 0), purchases: (c.stats?.purchases ?? 0) + Number(r.new_purchases ?? 0) }
+      }
+      c.queue!.splice(0, batch.length)
+    }
+    if (!(c.queue ?? []).length) {
+      c.at = new Date().toISOString()
+      const st = c.stats ?? { people: 0, purchases: 0 }
+      if (st.purchases || st.people)
+        await admin.from('tagmango_events').insert({
+          tenant_id: row.tenant_id,
+          integration_id: row.id,
+          event: 'coupon',
+          status: 'ok',
+          result: `₹0 coupon orders: ${st.purchases} courses added (Coupon 100% off) · ${st.people} new people`,
+          payload: { stats: st },
+        })
+    }
+  } catch (e) {
+    err = (e as Error).message.slice(0, 400)
+    await admin.from('tagmango_events').insert({ tenant_id: row.tenant_id, integration_id: row.id, event: 'coupon', status: 'error', result: err, payload: { left: (c.queue ?? []).length } })
+  }
+  c.locked_until = undefined
+  await save(admin, row, { coupon: c })
+  return err ? { error: err } : { done: !(c.queue ?? []).length, left: (c.queue ?? []).length }
+}
+
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: cors })
   if (req.method !== 'POST') return fail('Use POST', 405)
@@ -325,6 +473,10 @@ Deno.serve(async (req) => {
       const res = await run(admin, r, b.force === true)
       // nothing else to do this minute: the hand-given accesses (every 6 hours, a few people per run)
       const manual = 'idle' in res ? await manualRun(admin, r, b.manual === true) : undefined
+      // dollar / euro orders: TagMango's rupee amount and rate
+      const fx = 'idle' in res ? await fxRun(admin, r) : undefined
+      // then the ₹0 coupon orders (every 6 hours, a few people per run)
+      const coupon = 'idle' in res && (!manual || 'idle' in manual || ('done' in manual && manual.done)) ? await couponRun(admin, r, b.coupon === true) : undefined
       // courses given by a subscription (₹0 purchases): order them on TagMango, a few a minute
       let given = 0
       if ('idle' in res) {
@@ -336,7 +488,7 @@ Deno.serve(async (req) => {
           .limit(10)
         for (const g of (todo ?? []) as { purchase_id: string | null }[]) if (g.purchase_id && !(await pushPurchase(admin, g.purchase_id)).error) given++
       }
-      out.push({ id: r.id, ...res, ...(manual ? { manual } : {}), ...(given ? { given } : {}) })
+      out.push({ id: r.id, ...res, ...(manual ? { manual } : {}), ...(coupon ? { coupon } : {}), ...(fx && !('idle' in fx) ? { fx } : {}), ...(given ? { given } : {}) })
     }
     return json({ ok: true, runs: out })
   }

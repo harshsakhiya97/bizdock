@@ -13,6 +13,28 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.61',
+    date: '2026-12-09',
+    title: 'TagMango in full: coupons, Community, revoked access, TagMango’s own rupee amounts',
+    summary: 'Every course a student holds on TagMango now shows here, revoked access is marked, and dollar / euro orders carry TagMango’s own rupee amount.',
+    new: [
+      'Courses bought with a 100% coupon (₹0 orders) and Dr Amiett Kumar- Community are added for every student, and kept up to date.',
+      'Access revoked on TagMango shows as Revoked on the course and its subscription; it is left out of revenue and student counts (the payment stays).',
+      'Dollar / euro orders: the rupee amount and rate are TagMango’s own, as in its exports.',
+      'A student’s Courses: Active / Revoked tags and a course type filter (Group, Single, Community).',
+      'A student’s Payments: a Failed payments tab.',
+      'Services list: customers, sales, earnings and failed payments for any dates, with sorting and totals.',
+      'Courses → Services: “Subscription based” with a plan and number of days; purchases become subscriptions of that plan.',
+      'Course reports: click Students, Failed payments or Revenue for the list behind the number.',
+    ],
+    improved: [
+      'Course and service pages: “Leads” is now Failed payments, amounts in rupees, dates with the time.',
+      'Service page: cleaner layout, compact statistics and tabs.',
+      'Course reports: students counted once each.',
+      'How long ago: months and years (e.g. 1y 6m ago).',
+    ],
+  },
+  {
     version: '0.60',
     date: '2026-12-09',
     title: 'Courses menu: Services and Courses, synced with TagMango',
