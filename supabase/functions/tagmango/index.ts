@@ -15,6 +15,7 @@
 //   POST { action: 'push', purchase_id }          from the app: a course attached in the CRM (paid offline / Razorpay)
 //                                                 is ordered on TagMango too (find / create the user, then an external
 //                                                 subscription with transactionId crm-<purchase id>), so the student sees it
+//   courses: with the services on every sync pass (/external/courses → tm_courses + tm_course_services)
 //   POST /tagmango/h/<hook key>/<event>           TagMango webhooks (only with a Platform Integrations key; not used for pulling)
 import { createClient, type SupabaseClient } from 'npm:@supabase/supabase-js@2.49.4'
 
@@ -51,7 +52,7 @@ type Row = { id: string; tenant_id: string; config: Record<string, unknown> & { 
 const hostOf = (row: Row) =>
   String(row.config.whitelabel_host ?? '').trim().replace(/^https?:\/\//i, '').replace(/\/.*$/, '').toLowerCase()
 
-async function tm(row: Row, method: 'GET' | 'POST', path: string, body?: unknown) {
+async function tm(row: Row, method: 'GET' | 'POST' | 'PATCH', path: string, body?: unknown) {
   const key = String(row.config.api_key ?? '').trim().replace(/^Bearer\s+/i, '')
   const host = hostOf(row)
   if (!key) throw new Error('The TagMango API key is missing (System Connections → TagMango).')
@@ -133,6 +134,21 @@ async function run(admin: SupabaseClient, row: Row, force = false) {
         // every course (mango), on one page
         const list = (await tm(row, 'GET', '/api/v1/external/mangos?limit=1000&page=1')) as P[]
         await importRows('mango', Array.isArray(list) ? list : [])
+        // each service's details for Courses → Services (type, hidden, links); cover / prices come when one is opened
+        if (Array.isArray(list) && list.length) {
+          const { error: me1 } = await admin.rpc('tagmango_services_meta', { p_tenant: row.tenant_id, p_rows: list })
+          if (me1) throw new Error(`Saving services: ${me1.message}`)
+        }
+        // the courses (content) and the services that open each one: after the services, so the links find them
+        for (let pg = 1; pg <= 20; pg++) {
+          const r = (await tm(row, 'GET', `/api/v1/external/courses?limit=100&page=${pg}`)) as { data?: P[]; total?: number } | P[]
+          const data = Array.isArray(r) ? r : (r?.data ?? [])
+          if (data.length) {
+            const { error } = await admin.rpc('tagmango_courses_import', { p_tenant: row.tenant_id, p_rows: data })
+            if (error) throw new Error(`Saving courses: ${error.message}`)
+          }
+          if (data.length < 100) break
+        }
         s.phase = 'tx'
         s.page = 1
       } else if (s.phase === 'tx') {
@@ -375,6 +391,241 @@ Deno.serve(async (req) => {
     if (!seen) return fail('Purchase not found.', 404)
     const r = await pushPurchase(admin, pid)
     return r.error ? fail(String(r.error)) : json(r)
+  }
+  // ---- Courses → Services / Courses: read and change them on TagMango ----
+  /** the caller's membership in that workspace; staff = support, the Owner / level 1 or Admin / HR */
+  const who = async (tenantId: string) => {
+    const { data: mem } = await admin
+      .from('tenant_members')
+      .select('is_support, status, roles(level, is_admin, is_system)')
+      .eq('tenant_id', tenantId)
+      .eq('user_id', me.user.id)
+      .maybeSingle()
+    if (!mem || mem.status !== 'active') return null
+    const role = (mem.roles ?? null) as { level?: number; is_admin?: boolean; is_system?: boolean } | null
+    return { staff: !!(mem.is_support || role?.is_system || (role?.level ?? 99) <= 1 || role?.is_admin) }
+  }
+  const tmRow = async (tenantId: string) => {
+    const { data } = await admin.from('integrations').select('id, tenant_id, config, is_enabled').eq('tenant_id', tenantId).eq('provider', 'tagmango').maybeSingle()
+    return (data as Row | null) ?? null
+  }
+  /** a TagMango service as TagMango has it now → the CRM (name / price / active, then its details) */
+  const keepService = async (tenantId: string, m: P) => {
+    const { error: e1 } = await admin.rpc('tagmango_import', { p_tenant: tenantId, p_kind: 'mango', p_rows: [m] })
+    if (e1) throw new Error(`Saving: ${e1.message}`)
+    const { data: id, error: e2 } = await admin.rpc('tagmango_service_meta', { p_tenant: tenantId, p_mango: m })
+    if (e2) throw new Error(`Saving: ${e2.message}`)
+    return id as string | null
+  }
+  /** only the fields we send to TagMango (it drops unknown ones anyway) */
+  const serviceBody = (d: P, creating: boolean) => {
+    const out: P = {}
+    const pick = (k: string) => d[k] !== undefined && (out[k] = d[k])
+    ;['title', 'description', 'isHidden', 'pricing', 'differentialPricing', 'settings', 'access', 'coverContents'].forEach(pick)
+    // type, currency and recurring period can only be set when the service is made
+    if (creating) ['type', 'currency', 'recurringType'].forEach(pick)
+    if (d.price !== undefined && d.type !== 'free') out.price = d.price
+    return out
+  }
+  const log = (tenantId: string, rowId: string, event: string, result: string, payload: P) =>
+    admin.from('tagmango_events').insert({ tenant_id: tenantId, integration_id: rowId, event, status: 'ok', result, payload: { ...payload, by: me.user.email } })
+
+  if (b.action === 'service_get') {
+    const tenantId = String(b.tenant_id ?? '')
+    if (!(await who(tenantId))) return fail('Not allowed.', 403)
+    const row = await tmRow(tenantId)
+    if (!row) return fail('TagMango isn’t connected.', 404)
+    const { data: prod } = await admin.from('products').select('id, external_ref, source').eq('id', String(b.product_id ?? '')).eq('tenant_id', tenantId).maybeSingle()
+    if (!prod || prod.source !== 'tagmango' || !prod.external_ref) return fail('This isn’t a TagMango service.', 404)
+    try {
+      const m = (await tm(row, 'GET', `/api/v1/external/mangos/${prod.external_ref}`)) as P
+      await keepService(tenantId, m)
+      return json({ ok: true, mango: m })
+    } catch (e) {
+      return fail((e as Error).message)
+    }
+  }
+  if (b.action === 'service_save' || b.action === 'service_hide') {
+    const tenantId = String(b.tenant_id ?? '')
+    const w = await who(tenantId)
+    if (!w?.staff) return fail('Only support, the Owner and Admin can change services.', 403)
+    const row = await tmRow(tenantId)
+    if (!row) return fail('TagMango isn’t connected.', 404)
+    let ref: string | null = null
+    if (b.product_id) {
+      const { data: prod } = await admin.from('products').select('external_ref, source').eq('id', String(b.product_id)).eq('tenant_id', tenantId).maybeSingle()
+      if (!prod || prod.source !== 'tagmango' || !prod.external_ref) return fail('This isn’t a TagMango service.', 404)
+      ref = String(prod.external_ref)
+    }
+    try {
+      let m: P
+      if (b.action === 'service_hide') {
+        if (!ref) return fail('Pick a service.')
+        m = (await tm(row, 'PATCH', `/api/v1/external/mangos/${ref}`, { isHidden: b.hidden === true })) as P
+      } else if (ref) m = (await tm(row, 'PATCH', `/api/v1/external/mangos/${ref}`, serviceBody((b.data ?? {}) as P, false))) as P
+      else {
+        const d = (b.data ?? {}) as P
+        if (!String(d.title ?? '').trim()) return fail('Enter the service title.')
+        m = (await tm(row, 'POST', '/api/v1/external/mangos', serviceBody(d, true))) as P
+      }
+      // TagMango's answer can be partial: read it back whole
+      const id = String(m?._id ?? ref ?? '')
+      const full = id ? ((await tm(row, 'GET', `/api/v1/external/mangos/${id}`)) as P) : m
+      const pid = await keepService(tenantId, full)
+      await log(tenantId, row.id, b.action, `${String(full.title ?? '')}: ${b.action === 'service_hide' ? (b.hidden ? 'hidden' : 'visible') : ref ? 'edited' : 'created'}`, { mango: id })
+      return json({ ok: true, product_id: pid, mango: full })
+    } catch (e) {
+      return fail((e as Error).message)
+    }
+  }
+  if (b.action === 'course_get') {
+    // a course as TagMango has it now: information, settings, sections with chapters, drip (the course editor)
+    const tenantId = String(b.tenant_id ?? '')
+    if (!(await who(tenantId))) return fail('Not allowed.', 403)
+    const row = await tmRow(tenantId)
+    if (!row) return fail('TagMango isn’t connected.', 404)
+    const { data: course } = await admin.from('tm_courses').select('id, external_ref').eq('id', String(b.course_id ?? '')).eq('tenant_id', tenantId).maybeSingle()
+    if (!course) return fail('Course not found.', 404)
+    try {
+      const c = (await tm(row, 'GET', `/api/v1/external/courses/${course.external_ref}`)) as P
+      // the CRM follows (title, description, cover, published, services)
+      await admin.rpc('tagmango_courses_import', {
+        p_tenant: tenantId,
+        p_rows: [{ _id: c._id, title: c.title, description: c.description, coverImage: c.coverImage, isPublished: c.isPublished, mangoes: ((c.mangoes ?? []) as P[]).map((m) => ({ _id: String(m._id ?? m) })) }],
+      })
+      // TagMango service ids → CRM ids, for the pickers
+      const refs = [...new Set([...((c.mangoes ?? []) as P[]).map((m) => String(m._id ?? m)), String(((c.settings as P | undefined)?.showAsLocked as P | undefined)?.mangoToSell ? (((c.settings as P).showAsLocked as P).mangoToSell as P)._id ?? ((c.settings as P).showAsLocked as P).mangoToSell : ''), ...((((c.settings as P | undefined)?.showAsLocked as P | undefined)?.mangoesToShowAsPaid ?? []) as P[]).map((m) => String((m as P)._id ?? m))])].filter(Boolean)
+      const { data: ps } = await admin.from('products').select('id, external_ref').eq('tenant_id', tenantId).in('external_ref', refs.length ? refs : ['-'])
+      const map = Object.fromEntries(((ps ?? []) as { id: string; external_ref: string }[]).map((p) => [p.external_ref, p.id]))
+      return json({ ok: true, course: c, product_of: map })
+    } catch (e) {
+      return fail((e as Error).message)
+    }
+  }
+  if (b.action === 'course_save') {
+    const tenantId = String(b.tenant_id ?? '')
+    const w = await who(tenantId)
+    if (!w?.staff) return fail('Only support, the Owner and Admin can change courses.', 403)
+    const row = await tmRow(tenantId)
+    if (!row) return fail('TagMango isn’t connected.', 404)
+    const d = (b.data ?? {}) as P
+    const body: P = {}
+    if (d.title !== undefined) body.title = String(d.title).trim()
+    if (d.description !== undefined) body.description = String(d.description)
+    if (d.isPublished !== undefined) body.isPublished = d.isPublished === true
+    // the Information and Drip pages (TagMango's own field names)
+    for (const k of ['instructor', 'coverImage', 'defaultVideoChapterThumbnail', 'drip']) if (d[k] !== undefined) body[k] = d[k]
+    if (d.settings !== undefined && d.settings && typeof d.settings === 'object') {
+      const st = d.settings as P
+      const out: P = {}
+      for (const k of ['enableDRM', 'disableQna', 'disableComments', 'validityInDays']) if (st[k] !== undefined) out[k] = st[k]
+      if (st.showAsLocked !== undefined) {
+        if (st.showAsLocked === null) out.showAsLocked = null
+        else {
+          // services as CRM ids → TagMango ids
+          const sl = st.showAsLocked as { mangoToSell?: string | null; mangoesToShowAsPaid?: string[] }
+          const ids = [...new Set([...(sl.mangoesToShowAsPaid ?? []), ...(sl.mangoToSell ? [sl.mangoToSell] : [])])]
+          const { data: ps } = await admin.from('products').select('id, external_ref').eq('tenant_id', tenantId).in('id', ids.length ? ids : ['00000000-0000-0000-0000-000000000000'])
+          const ref = new Map(((ps ?? []) as { id: string; external_ref: string }[]).map((p) => [p.id, p.external_ref]))
+          out.showAsLocked = { mangoToSell: sl.mangoToSell ? (ref.get(sl.mangoToSell) ?? null) : null, mangoesToShowAsPaid: (sl.mangoesToShowAsPaid ?? []).map((x) => ref.get(x)).filter(Boolean) }
+        }
+      }
+      body.settings = out
+    }
+    if (Array.isArray(d.product_ids)) {
+      const ids = [...new Set((d.product_ids as unknown[]).map(String))]
+      const { data: prods } = await admin.from('products').select('external_ref, source').eq('tenant_id', tenantId).in('id', ids)
+      const mangoes = ((prods ?? []) as { external_ref: string | null; source: string | null }[]).filter((p) => p.source === 'tagmango' && p.external_ref).map((p) => String(p.external_ref))
+      if (!mangoes.length) return fail('Pick at least one service that opens this course.')
+      body.mangoes = mangoes
+    }
+    try {
+      let course: { id: string; external_ref: string; title: string; description: string | null; cover_image: string | null; is_published: boolean | null } | null = null
+      if (b.course_id) {
+        const { data } = await admin.from('tm_courses').select('id, external_ref, title, description, cover_image, is_published').eq('id', String(b.course_id)).eq('tenant_id', tenantId).maybeSingle()
+        course = data
+        if (!course) return fail('Course not found.', 404)
+      } else if (!body.title) return fail('Enter the course title.')
+      else if (!body.mangoes) return fail('Pick at least one service that opens this course.')
+      const r = (course
+        ? await tm(row, 'PATCH', `/api/v1/external/courses/${course.external_ref}`, body)
+        : await tm(row, 'POST', '/api/v1/external/courses', body)) as P | null
+      const ref = String(r?._id ?? course?.external_ref ?? '')
+      if (!ref) throw new Error('TagMango didn’t return the course.')
+      const mangoes = Array.isArray(r?.mangoes) ? (r!.mangoes as P[]).map((m) => ({ _id: String((m as P)._id ?? m) })) : ((body.mangoes as string[] | undefined) ?? null)?.map((x) => ({ _id: x }))
+      // keep the links as they are when TagMango doesn't send them back and none were changed
+      let links = mangoes
+      if (!links && course) {
+        const { data: cur } = await admin.from('tm_course_services').select('products(external_ref)').eq('course_id', course.id).eq('active', true)
+        links = ((cur ?? []) as unknown as { products: { external_ref: string } | null }[]).map((x) => ({ _id: String(x.products?.external_ref ?? '') })).filter((x) => x._id)
+      }
+      const { error } = await admin.rpc('tagmango_courses_import', {
+        p_tenant: tenantId,
+        p_rows: [
+          {
+            _id: ref,
+            title: String(r?.title ?? body.title ?? course?.title ?? 'Course'),
+            description: r?.description ?? body.description ?? course?.description ?? null,
+            coverImage: r?.coverImage ?? course?.cover_image ?? null,
+            isPublished: r?.isPublished ?? body.isPublished ?? course?.is_published ?? false,
+            mangoes: links ?? [],
+          },
+        ],
+      })
+      if (error) throw new Error(`Saving: ${error.message}`)
+      const { data: saved } = await admin.from('tm_courses').select('id').eq('tenant_id', tenantId).eq('external_ref', ref).maybeSingle()
+      await log(tenantId, row.id, 'course_save', `${String(r?.title ?? body.title ?? course?.title ?? '')}: ${course ? 'edited' : 'created'}${body.isPublished !== undefined ? (body.isPublished ? ' · published' : ' · unpublished') : ''}`, { course: ref })
+      return json({ ok: true, course_id: saved?.id ?? null })
+    } catch (e) {
+      return fail((e as Error).message)
+    }
+  }
+
+  if (b.action === 'course_services') {
+    // Courses → a course: set the services that open it, on TagMango (then the CRM's links follow).
+    // Only support, the Owner / level 1 and Admin / HR of that workspace.
+    const tenantId = String(b.tenant_id ?? '')
+    const { data: mem } = await admin
+      .from('tenant_members')
+      .select('is_support, status, roles(level, is_admin, is_system)')
+      .eq('tenant_id', tenantId)
+      .eq('user_id', me.user.id)
+      .maybeSingle()
+    const role = (mem?.roles ?? null) as { level?: number; is_admin?: boolean; is_system?: boolean } | null
+    if (!mem || mem.status !== 'active' || !(mem.is_support || role?.is_system || (role?.level ?? 99) <= 1 || role?.is_admin))
+      return fail('Only support, the Owner and Admin can change a course’s services.', 403)
+    const { data: row } = await admin.from('integrations').select('id, tenant_id, config, is_enabled').eq('tenant_id', tenantId).eq('provider', 'tagmango').maybeSingle()
+    if (!row) return fail('TagMango isn’t connected.', 404)
+    const { data: course } = await admin.from('tm_courses').select('id, external_ref, title, description, cover_image, is_published').eq('id', String(b.course_id ?? '')).eq('tenant_id', tenantId).maybeSingle()
+    if (!course) return fail('Course not found.', 404)
+    const ids = [...new Set(((b.product_ids ?? []) as unknown[]).map(String))]
+    if (!ids.length) return fail('A course needs at least one service.')
+    const { data: prods } = await admin.from('products').select('id, external_ref, source').eq('tenant_id', tenantId).in('id', ids)
+    const mangoes = ((prods ?? []) as { external_ref: string | null; source: string | null }[]).filter((p) => p.source === 'tagmango' && p.external_ref).map((p) => String(p.external_ref))
+    if (mangoes.length !== ids.length) return fail('Only TagMango services can open a TagMango course.')
+    try {
+      // the whole list every time (TagMango keeps exactly what's sent)
+      const r = (await tm(row as Row, 'PATCH', `/api/v1/external/courses/${course.external_ref}`, { mangoes })) as P | null
+      const back = (r && Array.isArray(r.mangoes) ? (r.mangoes as P[]).map((m) => ({ _id: String(m._id ?? m) })) : mangoes.map((m) => ({ _id: m })))
+      const { error } = await admin.rpc('tagmango_courses_import', {
+        p_tenant: tenantId,
+        p_rows: [
+          {
+            _id: course.external_ref,
+            title: String(r?.title ?? course.title),
+            description: r?.description ?? course.description,
+            coverImage: r?.coverImage ?? course.cover_image,
+            isPublished: r?.isPublished ?? course.is_published,
+            mangoes: back,
+          },
+        ],
+      })
+      if (error) throw new Error(`Saving: ${error.message}`)
+      await admin.from('tagmango_events').insert({ tenant_id: tenantId, integration_id: row.id, event: 'course_services', status: 'ok', result: `${course.title}: ${back.length} services`, payload: { course: course.external_ref, mangoes, by: me.user.email } })
+      return json({ ok: true, services: back.length })
+    } catch (e) {
+      return fail((e as Error).message)
+    }
   }
   return fail('Unknown action')
 })

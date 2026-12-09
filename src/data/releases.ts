@@ -13,6 +13,20 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.60',
+    date: '2026-12-09',
+    title: 'Courses menu: Services and Courses, synced with TagMango',
+    summary: 'A Courses menu with Services and Courses, managed right here and saved on TagMango; support can switch to any user’s login.',
+    new: [
+      'Courses → Services: every TagMango service with type, price, courses and Visible / Hidden; create, edit, clone and hide a service (saved on TagMango).',
+      'A service’s own page: customers, sales, earnings, leads, conversion, refunds and referrals for any dates, with its courses, students and leads.',
+      'Courses → Courses: create a course, and open one to edit it like on TagMango: Curriculum (sections and chapters), Information (title, instructor, services, description, images, validity, show as locked, DRM, QnA and comments), Drip schedule, and Report.',
+      'Publish or unpublish a course from the CRM.',
+      'Support login: switch to any team member’s login from the header, and come back to Support in one click.',
+    ],
+    improved: ['Masters: goods moved out to Courses → Services.'],
+  },
+  {
     version: '0.59',
     date: '2026-12-07',
     title: 'Courses: drag to reorder',
