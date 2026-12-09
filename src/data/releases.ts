@@ -13,6 +13,25 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.65',
+    date: '2026-12-09',
+    title: 'CEO Report, lead touchpoints, studio visits, auto category, lead research',
+    summary: 'A CEO Report with money, cost per sale and speed to lead; touchpoint boxes on the dashboard; studio visits booked from a follow-up; lead categories per funnel with an automatic downgrade you can switch on; and a Research tab on every lead.',
+    new: [
+      'Reports → CEO Report: Marketing ROI, cost per sale, speed to lead, money stuck now, and funnel-step boxes for Studio Rental, Podcast SMI and VSL - FSD (hover shows where each step comes from).',
+      'Dashboard: Lead touchpoints (message, AI call, human call within 3 hours, connected calls, meeting) with breakdowns.',
+      'Studio Rental: tick “Will visit the studio” when logging a call or follow-up to book a 15-minute Studio visit; shown on the calendar, as funnel steps (planned / done / no-show) and as a Studio Visit column on the Leads board.',
+      'Masters → Follow-up outcomes → Lead categories: add, edit, hide or delete categories per funnel; they show in every category list, filter, count, chart and badge.',
+      'Masters → Follow-up outcomes → Auto category: Hot → Warm → Cold → Not interested after the times you set, with Preview and an On / Off switch (confirm shows how many leads move).',
+      'Lead page: Activity tab (every category change: who, why, when) and Research tab (business, professional and personal details with links), researched once in the background.',
+      'Studio Schedule: delete a booking (confirm popup; “Delete bookings” permission).',
+    ],
+    improved: [
+      'Leads list and Funnel → Leads: a City column.',
+      'Funnel report: a lead counts as from ads by its page URL UTM / fbclid / gclid, ad campaign or UTM medium (Google Maps stays organic).',
+    ],
+  },
+  {
     version: '0.64',
     date: '2026-12-09',
     title: 'Google Ads: several Google logins per workspace',
