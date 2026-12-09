@@ -17,7 +17,6 @@
 // Also (from the database, x-cron-secret): { action: 'title', recording_id } — once an imported recording's AI summary
 // is written, its meeting is renamed "<who it was with> - <purpose>" (Gemini, from the summary and transcript).
 import { createClient } from 'npm:@supabase/supabase-js@2.49.4'
-import { platformSecret } from '../_shared/platform-secret.ts'
 
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } })
 
@@ -110,7 +109,28 @@ Deno.serve(async (req) => {
     }
   }
 
-  const secret = await platformSecret(admin(), 'ZOOM_WEBHOOK_SECRET')
+  // Which app's Secret Token signs this call: BizDock's own Zoom app comes through bizdock.in/api/zoom-webhook.php
+  // (?via=bizdock, its token pasted in the admin); a client's own Server-to-Server app calls here directly and is signed
+  // with that app's token (the ZOOM_WEBHOOK_SECRET edge function secret, or ?account=<connection> with its webhook_secret).
+  const url = new URL(req.url)
+  const db0 = admin()
+  const { data: saved } = await db0.from('platform_secrets').select('value').eq('key', 'ZOOM_WEBHOOK_SECRET').maybeSingle()
+  const appSecret = String((saved as { value?: string } | null)?.value ?? '').trim()
+  const envSecret = (Deno.env.get('ZOOM_WEBHOOK_SECRET') ?? '').trim()
+  const account = url.searchParams.get('account')
+  let secrets: string[]
+  if (account) {
+    const { data: acc } = await db0.from('integrations').select('config').eq('id', account).eq('provider', 'zoom').maybeSingle()
+    secrets = [String((acc?.config as Record<string, string> | null)?.webhook_secret ?? '').trim()]
+  } else if (url.searchParams.get('via') === 'bizdock') {
+    secrets = [appSecret || envSecret]
+  } else {
+    // direct: a client's own app (the edge function secret first, for the URL check), else any token we know
+    const { data: accs } = await db0.from('integrations').select('config').eq('provider', 'zoom').not('config->>webhook_secret', 'is', null)
+    secrets = [envSecret, appSecret, ...((accs ?? []) as { config: Record<string, string> | null }[]).map((a) => String(a.config?.webhook_secret ?? '').trim())]
+  }
+  secrets = [...new Set(secrets.filter(Boolean))]
+  const secret = secrets[0] ?? ''
   if (!secret) return json({ error: 'The webhook secret is not set up yet' }, 503)
 
   const raw = await req.text()
@@ -132,7 +152,9 @@ Deno.serve(async (req) => {
   const ts = req.headers.get('x-zm-request-timestamp') ?? ''
   const sig = req.headers.get('x-zm-signature') ?? ''
   if (!ts || !sig || Math.abs(Date.now() / 1000 - Number(ts)) > 300) return json({ error: 'Not allowed' }, 401)
-  if (!same(sig, `v0=${await hmacHex(secret, `v0:${ts}:${raw}`)}`)) return json({ error: 'Not allowed' }, 401)
+  let signed = false
+  for (const sct of secrets) if (same(sig, `v0=${await hmacHex(sct, `v0:${ts}:${raw}`)}`)) signed = true
+  if (!signed) return json({ error: 'Not allowed' }, 401)
 
   // the app was removed from a Zoom account (Zoom → App Marketplace → Manage → Remove): its logins are deleted and
   // the BizDock Zoom account shows "Reconnect". Meetings already imported stay with the client.

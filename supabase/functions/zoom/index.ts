@@ -17,6 +17,8 @@
 //   { action: 'pull', kind, id }                              fetch attendance / comments now
 //   { action: 'start', kind, id }                             Join as the host: a fresh start link (+ the account's host key)
 //   { action: 'sync', kind, id }                              retry creating the Zoom meeting
+//   { action: 'past_list', integration_id, zoom_meeting_id }  Auto-import: that meeting ID's cloud recordings of the last 60 days
+//   { action: 'past_import', integration_id, zoom_meeting_id, uuids }  import the picked ones (like the webhook)
 //   { action: 'rec_ai', id, copy? }                           make a recording's transcript / summary again (and copy again)
 //
 // Anyone with the link (no login):
@@ -1534,6 +1536,70 @@ Deno.serve(async (req) => {
       await admin.from('integrations').update({ status: 'error', last_error: (e as Error).message }).eq('id', acc.id)
       return fail((e as Error).message)
     }
+  }
+
+  if (action === 'past_list' || action === 'past_import') {
+    // Auto-import recordings → Import past recordings: a watched meeting ID's cloud recordings from the last 60 days on Zoom
+    // (they came before the ID was on the list, so Zoom's webhook skipped them); the picked ones are imported like the webhook does
+    const { data: row } = await ownRow(asCaller, admin, String(b.integration_id), 'zoom', '*')
+    if (!row) return fail('Account not found.', 404)
+    const acc = toAccount(row)
+    const zoomId = String(b.zoom_meeting_id ?? '').replace(/\D/g, '')
+    if (!zoomId) return fail('No meeting ID.')
+    const { data: watched } = await admin.from('zoom_watched_meetings').select('id').eq('integration_id', acc.id).eq('zoom_meeting_id', zoomId).limit(1)
+    if (!watched?.length) return fail('Add this meeting ID to Auto-import recordings first.')
+    // the account's recordings, 30 days at a time (Zoom's limit), only this meeting ID
+    const found: Row[] = []
+    try {
+      const day = (d: Date) => d.toISOString().slice(0, 10)
+      for (let w = 0; w < 2; w++) {
+        const to = new Date(Date.now() - w * 30 * 86_400_000 + 86_400_000)
+        const from = new Date(to.getTime() - 30 * 86_400_000)
+        let next = ''
+        do {
+          const page = await zoom(acc, 'GET', `/users/${hostOf(acc)}/recordings?${new URLSearchParams({ from: day(from), to: day(to), page_size: '300', ...(next ? { next_page_token: next } : {}) })}`)
+          for (const m of ((page.meetings as Row[]) ?? [])) if (String(m.id) === zoomId) found.push(m)
+          next = String(page.next_page_token ?? '')
+        } while (next)
+      }
+    } catch (e) {
+      return fail((e as Error).message)
+    }
+    const uniq = [...new Map(found.map((m) => [String(m.uuid), m])).values()]
+    const { data: have } = uniq.length
+      ? await admin.from('meeting_recordings').select('zoom_uuid').eq('tenant_id', acc.tenant_id).in('zoom_uuid', uniq.map((m) => String(m.uuid)))
+      : { data: [] }
+    const done = new Set(((have ?? []) as { zoom_uuid: string }[]).map((x) => x.zoom_uuid))
+    if (action === 'past_list') {
+      return json({
+        recordings: uniq
+          .map((m) => {
+            const files = ((m.recording_files as Row[]) ?? []) as Row[]
+            return {
+              uuid: String(m.uuid),
+              topic: String(m.topic ?? ''),
+              start_time: String(m.start_time ?? ''),
+              duration: Number(m.duration ?? 0),
+              size: Number(m.total_size ?? 0) || files.reduce((t, f) => t + (Number(f.file_size) || 0), 0),
+              ready: files.some((f) => ['MP4', 'M4A'].includes(String(f.file_type)) && (!f.status || f.status === 'completed')),
+              imported: done.has(String(m.uuid)),
+            }
+          })
+          .sort((a, b2) => b2.start_time.localeCompare(a.start_time)),
+      })
+    }
+    const want = new Set(((b.uuids ?? []) as unknown[]).map(String))
+    const account = String((row.config as Record<string, string> | null)?.account_id || (row.config as Record<string, string> | null)?.zoom_account_id || '')
+    if (!account) return fail('This Zoom account has no Zoom account ID saved: open its settings and press Save, or reconnect it.')
+    let imported = 0
+    const problems: string[] = []
+    for (const m of uniq.filter((x) => want.has(String(x.uuid)) && !done.has(String(x.uuid)))) {
+      const { data, error } = await admin.rpc('zoom_import_recording', { p_account: account, p_rec: { ...m, id: String(m.id) } })
+      if (error) problems.push(error.message)
+      else imported += Number((data as { imported?: number } | null)?.imported ?? 0)
+    }
+    if (!imported && problems.length) return fail(problems[0])
+    return json({ ok: true, imported })
   }
 
   if (action === 'rec_ai') {

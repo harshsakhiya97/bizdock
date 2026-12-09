@@ -13,6 +13,18 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.66',
+    date: '2026-12-09',
+    title: 'Zoom: Import past recordings; webhook accepts each Zoom app’s signature',
+    new: [
+      'zoom: past_list / past_import — a watched meeting ID’s cloud recordings of the last 60 days on Zoom, imported like the webhook (zoom_import_recording).',
+    ],
+    fixed: [
+      'zoom-webhook: calls through bizdock.in (?via=bizdock) are checked with BizDock’s Zoom app token; direct calls from a client’s own Zoom app with the ZOOM_WEBHOOK_SECRET edge function secret (or ?account=<connection> and its webhook_secret). Auto-import from accounts with their own app had been refused (401) since the BizDock app token was saved.',
+      'site-api/zoom-webhook.php forwards with ?via=bizdock.',
+    ],
+  },
+  {
     version: '0.65',
     date: '2026-12-09',
     title: 'CEO Report, lead touchpoints, studio visits, auto category, lead research',

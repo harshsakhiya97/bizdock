@@ -3,7 +3,8 @@
 // deauthorization call. Zoom only accepts URLs on a verified domain (bizdock.in), so this passes each call on to
 // BizDock's zoom-webhook function unchanged (same body and Zoom signature headers) and returns its answer to Zoom.
 // Deployed with `npm run deploy:api` from the bizdock admin folder.
-$target = 'https://tnnjudehqalkgglzkfik.supabase.co/functions/v1/zoom-webhook';
+// ?via=bizdock: signed with BizDock's own Zoom app's Secret Token (a client's own app calls the function directly)
+$target = 'https://tnnjudehqalkgglzkfik.supabase.co/functions/v1/zoom-webhook?via=bizdock';
 $method = isset($_SERVER['REQUEST_METHOD']) ? $_SERVER['REQUEST_METHOD'] : 'GET';
 $body = file_get_contents('php://input');
 
