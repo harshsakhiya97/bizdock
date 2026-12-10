@@ -13,6 +13,12 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.68',
+    date: '2026-12-10',
+    title: 'Zoom account settings: Webhook URL under the Secret Token',
+    improved: ['Client apps: the Webhook URL box sits right under the Webhook Secret Token in a Zoom account’s settings (no admin or function change).'],
+  },
+  {
     version: '0.67',
     date: '2026-12-10',
     title: 'Zoom webhook: fixed start-up error; per-account Secret Token and address',
