@@ -11,8 +11,9 @@
 //
 // Always answers 200 (WATI retries otherwise); unknown events are ignored.
 //
-// In batches: a customer's message goes in at once; every other update is only noted in wati_events (one quick
-// insert) and worked through every minute, in order, by the same function:
+// In batches: a customer's message goes in at once; every other update is only noted in wati_events (one database
+// call, public.wati_event_in, which drops it when the CRM sent that number nothing in 3 days) and worked
+// through every minute, in order, by the same function:
 //   POST { action: 'process' } + header x-cron-secret (public.workflow_cron_secret()), from the cron wati-events
 // which also saves each workspace's "last event received" once. A failed update is tried again (5 tries).
 import { createClient, type SupabaseClient } from 'npm:@supabase/supabase-js@2.49.4'
@@ -240,8 +241,6 @@ Deno.serve(async (req) => {
 
   const key = new URL(req.url).searchParams.get('key') ?? ''
   if (!/^[a-f0-9]{20,64}$/.test(key)) return ok({ ok: false, error: 'Bad key' })
-  const tenant = await tenantOf(admin, key)
-  if (!tenant) return ok({ ok: false, error: 'Unknown key' })
 
   let b: Row
   try {
@@ -249,14 +248,27 @@ Deno.serve(async (req) => {
   } catch {
     return ok({ ok: false, error: 'Send JSON' })
   }
+
   if (isInterakt(b)) {
     const w = fromInterakt(b)
     if (!w) {
-      await admin.from('whatsapp_hooks').update({ last_event_at: new Date().toISOString() }).eq('tenant_id', tenant)
+      const t = await tenantOf(admin, key)
+      if (t) await admin.from('whatsapp_hooks').update({ last_event_at: new Date().toISOString() }).eq('tenant_id', t)
       return ok({ ok: true, ignored: String(b.type) })
     }
     b = w
   }
+
+  // a status event (sent / delivered / read / failed): one database call — key → workspace and the insert together,
+  // and dropped when the CRM didn't send that number a WhatsApp in the last 3 days (a broadcast from WATI itself: nothing to update)
+  if (!isIncoming(b)) {
+    const phone = waNumber(b.waId ?? b.whatsappNumber ?? b.phone ?? b.from) || wamidNumber(b.whatsappMessageId)
+    const { data, error } = await admin.rpc('wati_event_in', { p_key: key, p_payload: b, p_phone: phone || null })
+    return ok(error ? { ok: false, error: error.message } : { ok: data !== 'unknown', [String(data)]: true })
+  }
+
+  const tenant = await tenantOf(admin, key)
+  if (!tenant) return ok({ ok: false, error: 'Unknown key' })
 
   if (isIncoming(b)) {
     // a customer's message: in at once; "last event received" at most once a minute
@@ -275,7 +287,5 @@ Deno.serve(async (req) => {
       .or(`last_event_at.is.null,last_event_at.lt.${new Date(now.getTime() - 60_000).toISOString()}`)
     return ok()
   }
-  // everything else: noted for the batch
-  const { error } = await admin.from('wati_events').insert({ tenant_id: tenant, payload: b })
-  return ok(error ? { ok: false, error: error.message } : { ok: true, queued: true })
+  return ok()
 })

@@ -13,6 +13,24 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.62',
+    date: '2026-12-10',
+    title: 'Bank / UPI payments, the Inner Circle sheet synced, revenue by where it was paid',
+    summary: 'Payments taken by bank or UPI are on the student’s course, the Inner Circle sheet comes in by itself, and the dashboard shows how revenue was paid.',
+    new: [
+      'Payments by bank / UPI (Manual Access sheet) are on the student’s course, marked Manual.',
+      'A student’s Payments: TagMango, Manual and Razorpay tabs.',
+      'Subscriptions: every payment for the course in one list — Inner Circle sheet, Manual Access sheet and TagMango — each shown once.',
+      'The Inner Circle sheet syncs by itself every 30 minutes: new people, new payments.',
+      'Dashboard: revenue split into TagMango, sheets and Razorpay.',
+      'Tasks and My Day: Assigned on, and Edit for whoever gave the task (or Owner / Admin).',
+    ],
+    improved: [
+      'WhatsApp: a big WATI broadcast no longer slows the CRM down.',
+      'Menu: Courses moved to Growth; Inner Circle, Course reports, Rectify Data, Webinars and 1-1 Consultations hidden.',
+    ],
+  },
+  {
     version: '0.61',
     date: '2026-12-09',
     title: 'TagMango in full: coupons, Community, revoked access, TagMango’s own rupee amounts',
