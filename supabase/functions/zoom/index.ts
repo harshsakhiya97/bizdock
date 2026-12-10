@@ -875,6 +875,66 @@ async function geminiJson(g: { key: string; model: string }, parts: unknown[], p
 const extOf = (p: string) => p.split('.').pop()?.toLowerCase() ?? ''
 const mimeOf = (p: string) => ({ mp4: 'video/mp4', m4a: 'audio/mp4', mp3: 'audio/mpeg', wav: 'audio/wav', webm: 'video/webm', mov: 'video/quicktime', ogg: 'audio/ogg', aac: 'audio/aac' })[extOf(p)] ?? 'application/octet-stream'
 
+const CHECK_PROMPT = `Below is the transcript of a business meeting in India (Hindi, English or Hinglish in Roman script), written by another AI from the audio. Lines are "[mm:ss] Speaker: words".
+Check it and return JSON with:
+- "speakers": speaker labels to rename, [{"from": "<label exactly as in the transcript>", "to": "<the person's name>"}] — only when the transcript makes it clear who that speaker is (how they are addressed, introductions, what they say about themselves), using the attendees' names below when they match. Leave out labels you can't be sure of.
+- "fixes": spelling mistakes in names of people, companies, brands, places and products, [{"from": "<exact text as in the transcript>", "to": "<corrected>"}] — the same mistake once (it is fixed everywhere). Only clear mistakes; never change, add or remove what anyone said, and never translate. At most 60.
+- "summary": in simple English, Markdown bullets under these bold headings: **Purpose**, **Key points**, **What the client asked / objections**, **Prices and offers mentioned**, **Decisions**, **Next steps** (who does what, by when). Use the people's names. Use only what was said; write "—" where nothing was said.`
+
+/**
+ * Claude checks Gemini's transcript (speaker names, spellings) and writes the summary. Claude only answers with the
+ * changes, which are applied here, so the words said stay exactly as Gemini wrote them. null = no Claude connected,
+ * not enough time left, or no usable answer (Gemini's transcript and summary are kept).
+ */
+async function claudeCheck(admin: SupabaseClient, tenantId: string, transcript: string, names: string[], deadline: number) {
+  const left = deadline - Date.now() - 20_000
+  if (left < 45_000) return null
+  const { data: conn } = await admin.from('integrations').select('id, config').eq('tenant_id', tenantId).eq('provider', 'claude').eq('is_enabled', true).order('updated_at', { ascending: false }).limit(1).maybeSingle()
+  const cfg = (conn?.config ?? {}) as Record<string, string>
+  const key = String(cfg.api_key ?? '').trim()
+  if (!conn || !key) return null
+  const model = String(cfg.model || 'claude-haiku-4-5')
+  const r = await fetch('https://api.anthropic.com/v1/messages', {
+    method: 'POST',
+    headers: { 'x-api-key': key, 'anthropic-version': '2023-06-01', 'content-type': 'application/json' },
+    signal: AbortSignal.timeout(Math.min(180_000, left)),
+    body: JSON.stringify({
+      model,
+      max_tokens: 8000,
+      system: `${CHECK_PROMPT}\n\nReply with one JSON object only (no text before or after it, no code fences), with the keys "speakers", "fixes" and "summary".`,
+      messages: [{ role: 'user', content: `${names.length ? `Attendees (from Zoom): ${names.join(', ')}\n\n` : ''}TRANSCRIPT:\n${transcript.slice(0, 500_000)}` }],
+    }),
+  })
+  const d = await r.json().catch(() => ({}))
+  if (!r.ok) throw new Error(`Claude: ${d?.error?.message ?? r.status}`)
+  await admin.from('ai_usage').insert({ tenant_id: tenantId, integration_id: String(conn.id), model, feature: 'meeting_transcript_fix', input_tokens: Number(d?.usage?.input_tokens ?? 0), output_tokens: Number(d?.usage?.output_tokens ?? 0), member_id: null })
+  const text = ((d?.content ?? []) as { type: string; text?: string }[]).filter((x) => x.type === 'text').map((x) => x.text ?? '').join('')
+  const a = text.indexOf('{')
+  const b = text.lastIndexOf('}')
+  let out: { speakers?: { from?: string; to?: string }[]; fixes?: { from?: string; to?: string }[]; summary?: string }
+  try {
+    out = JSON.parse(text.slice(a, b + 1))
+  } catch {
+    throw new Error('Claude gave no usable answer')
+  }
+  const esc = (x: string) => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  let t = transcript
+  for (const sp of out.speakers ?? []) {
+    const from = String(sp.from ?? '').trim()
+    const to = String(sp.to ?? '').trim()
+    if (!from || !to || from === to || to.length > 60) continue
+    // only the speaker label at the start of a line: "[12:30] Speaker 1:" → "[12:30] Atul:"
+    t = t.replace(new RegExp(`^(\\[[^\\]]*\\]\\s*)${esc(from)}:`, 'gm'), `$1${to}:`)
+  }
+  for (const f of (out.fixes ?? []).slice(0, 60)) {
+    const from = String(f.from ?? '')
+    const to = String(f.to ?? '')
+    if (from.trim().length < 3 || !to.trim() || from === to || to.length > from.length * 3 + 20) continue
+    t = t.split(from).join(to)
+  }
+  return { transcript: t, summary: String(out.summary ?? '').trim() }
+}
+
 /** one claimed recording: copy its files, then the transcript and summary (and the note on the lead) */
 /**
  * A meeting made from an imported Zoom recording (Auto-import recordings): its title becomes "<client> - <purpose>"
@@ -943,11 +1003,7 @@ async function workRecording(admin: SupabaseClient, id: string, deadline: number
           notes.push(`Video not copied: ${(e as Error).message}`)
         }
       }
-      const vtt = files.find((f) => f.file_type === 'TRANSCRIPT')
-      if (vtt) {
-        const t = await fetch(await withToken(vtt.download_url))
-        if (t.ok) patch.transcript = vttText(await t.text()) || null
-      }
+      // Zoom's own transcript isn't used: the transcript is always made from the audio (Gemini, then checked by Claude)
       await admin.from('meeting_recordings').update({ ...patch, copy_status: 'done', copy_error: notes.join(' · ') || null }).eq('id', id)
       Object.assign(r, patch, { copy_status: 'done' })
     } catch (e) {
@@ -969,6 +1025,7 @@ async function workRecording(admin: SupabaseClient, id: string, deadline: number
     let summary = ''
     let inTok = 0
     let outTok = 0
+    let names: string[] = []
     if (transcript) {
       const res = await geminiJson(g, [{ text: SUMMARY_PROMPT + transcript.slice(0, 600_000) }], { summary: { type: 'STRING' } })
       summary = String(res.out.summary ?? '')
@@ -989,7 +1046,7 @@ async function workRecording(admin: SupabaseClient, id: string, deadline: number
         .select('name')
         .eq(r.meeting_id ? 'meeting_id' : 'event_id', r.meeting_id ?? r.event_id)
         .limit(200)
-      const names = [...new Set(((att ?? []) as { name: string | null }[]).map((x) => String(x.name ?? '').trim()).filter((n) => n && !n.includes('@')))]
+      names = [...new Set(((att ?? []) as { name: string | null }[]).map((x) => String(x.name ?? '').trim()).filter((n) => n && !n.includes('@')))]
       const who = names.length
         ? `\n\nPeople in this meeting (from Zoom's attendance): ${names.join(', ')}. Name each speaker with one of these names whenever you can tell who is speaking — from how they are addressed ("Atul sir"), introductions, their role in the talk, or their voice staying the same through the call. Keep the same name for the same voice all through. Use "Speaker 1" / "Speaker 2" only for a voice you cannot match to anyone.`
         : ''
@@ -998,8 +1055,22 @@ async function workRecording(admin: SupabaseClient, id: string, deadline: number
       summary = String(res.out.summary ?? '')
       inTok = res.inTok
       outTok = res.outTok
+      await admin.from('ai_usage').insert({ tenant_id: r.tenant_id, integration_id: g.id, model: g.model, feature: 'meeting_transcript', input_tokens: inTok, output_tokens: outTok, member_id: null })
+      inTok = 0
+      outTok = 0
+      // Claude reads Gemini's transcript: fixes speaker names and spellings (not what was said) and writes the summary
+      if (transcript) {
+        const fixed = await claudeCheck(admin, r.tenant_id, transcript, names, deadline).catch((e) => {
+          console.log('claude check', (e as Error).message)
+          return null
+        })
+        if (fixed) {
+          transcript = fixed.transcript
+          if (fixed.summary) summary = fixed.summary
+        }
+      }
     }
-    await admin.from('ai_usage').insert({ tenant_id: r.tenant_id, integration_id: g.id, model: g.model, feature: 'meeting_summary', input_tokens: inTok, output_tokens: outTok, member_id: null })
+    if (inTok || outTok) await admin.from('ai_usage').insert({ tenant_id: r.tenant_id, integration_id: g.id, model: g.model, feature: 'meeting_summary', input_tokens: inTok, output_tokens: outTok, member_id: null })
     await admin.from('meeting_recordings').update({ transcript: transcript || null, summary: summary || null, ai_status: 'done', ai_error: null, ai_at: new Date().toISOString() }).eq('id', id)
     // an imported recording's meeting: "<client> - <purpose>" as its title
     if (summary) await titleImported(admin, g, id).catch((e) => console.log('title', (e as Error).message))
@@ -1606,12 +1677,13 @@ Deno.serve(async (req) => {
     // the caller must be able to see the recording; it's queued (the worker runs every minute)
     const { data: seen } = await asCaller.from('meeting_recordings').select('id').eq('id', String(b.id)).maybeSingle()
     if (!seen) return fail('Not found.', 404)
-    // Write again: a transcript the AI wrote is written again too (with the attendees' names); Zoom's own transcript is kept
-    const { data: cur } = await admin.from('meeting_recordings').select('zoom_files').eq('id', String(b.id)).maybeSingle()
-    const zoomVtt = ((cur?.zoom_files ?? []) as Row[]).some((f) => f.file_type === 'TRANSCRIPT')
+    // Write again: the transcript is made again from the audio (Gemini, then checked by Claude), Zoom's own included —
+    // when BizDock keeps the audio or video (or copies it again); a link-only recording keeps its transcript
+    const { data: cur } = await admin.from('meeting_recordings').select('audio_path, video_path').eq('id', String(b.id)).maybeSingle()
+    const hasFile = !!(cur?.audio_path || cur?.video_path || b.copy)
     await admin
       .from('meeting_recordings')
-      .update({ ai_status: 'waiting', ai_tries: 0, ai_error: null, ...(zoomVtt ? {} : { transcript: null }), ...(b.copy ? { copy_status: 'waiting', copy_tries: 0, copy_error: null } : {}) })
+      .update({ ai_status: 'waiting', ai_tries: 0, ai_error: null, ...(hasFile ? { transcript: null } : {}), ...(b.copy ? { copy_status: 'waiting', copy_tries: 0, copy_error: null } : {}) })
       .eq('id', String(b.id))
     return json({ ok: true })
   }
