@@ -13,6 +13,15 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.70',
+    date: '2026-12-10',
+    title: 'Zoom meetings show their real time',
+    summary: 'A Zoom meeting now takes its start and end time from its recording, so the calendar shows when it really happened.',
+    improved: [
+      'When a meeting’s Zoom recording comes in, the meeting’s start and end become the recording’s (several parts: the first start to the last end), on the same day. Zoom itself isn’t changed.',
+    ],
+  },
+  {
     version: '0.69',
     date: '2026-12-10',
     title: 'Zoom recordings: transcript from the audio, checked by Claude',
