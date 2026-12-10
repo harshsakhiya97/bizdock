@@ -13,6 +13,17 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.69',
+    date: '2026-12-10',
+    title: 'Zoom recordings: transcript from the audio, checked by Claude',
+    summary: 'Every new Zoom recording’s transcript is now written from its audio by Gemini, then checked by Claude, which also writes the summary.',
+    improved: [
+      'Zoom recordings: Gemini writes the transcript from the audio (Zoom’s own transcript is no longer used), with speaker names from Zoom’s attendance.',
+      'Claude then checks it: who each speaker is and the spelling of names, companies and products (what was said is never changed), and writes the summary. Without Claude, Gemini’s transcript and summary are kept.',
+      'Write again redoes the transcript from the audio too, also for recordings that came with Zoom’s transcript.',
+    ],
+  },
+  {
     version: '0.68',
     date: '2026-12-10',
     title: 'Zoom account settings: Webhook URL under the Secret Token',
