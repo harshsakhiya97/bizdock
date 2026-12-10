@@ -13,6 +13,17 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.67',
+    date: '2026-12-10',
+    title: 'Zoom webhook: fixed start-up error; per-account Secret Token and address',
+    fixed: [
+      'zoom-webhook: a name used twice (account) stopped the function from starting (503 since 9 Dec, 5:41 pm), so no recording auto-imported; renamed (viaAccount). Already deployed on 10 Dec.',
+    ],
+    new: [
+      'site-api/zoom-webhook.php: ?account=<connection> is passed on (that account’s own Zoom app, checked with its webhook_secret); else ?via=bizdock.',
+    ],
+  },
+  {
     version: '0.66',
     date: '2026-12-09',
     title: 'Zoom: Import past recordings; webhook accepts each Zoom app’s signature',

@@ -117,10 +117,10 @@ Deno.serve(async (req) => {
   const { data: saved } = await db0.from('platform_secrets').select('value').eq('key', 'ZOOM_WEBHOOK_SECRET').maybeSingle()
   const appSecret = String((saved as { value?: string } | null)?.value ?? '').trim()
   const envSecret = (Deno.env.get('ZOOM_WEBHOOK_SECRET') ?? '').trim()
-  const account = url.searchParams.get('account')
+  const viaAccount = url.searchParams.get('account')
   let secrets: string[]
-  if (account) {
-    const { data: acc } = await db0.from('integrations').select('config').eq('id', account).eq('provider', 'zoom').maybeSingle()
+  if (viaAccount) {
+    const { data: acc } = await db0.from('integrations').select('config').eq('id', viaAccount).eq('provider', 'zoom').maybeSingle()
     secrets = [String((acc?.config as Record<string, string> | null)?.webhook_secret ?? '').trim()]
   } else if (url.searchParams.get('via') === 'bizdock') {
     secrets = [appSecret || envSecret]
