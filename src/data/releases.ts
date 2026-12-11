@@ -13,6 +13,16 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.72',
+    date: '2026-12-11',
+    title: 'New in follow-ups, PAN on invoices',
+    summary: 'Pick New as the lead category when logging a call, and the seller’s PAN now prints under the GSTIN.',
+    improved: [
+      'Log a call / complete a follow-up: New is in the Lead category list, and the lead stays New after the call.',
+      'Invoice print: the seller’s PAN under the GSTIN, on GST invoices too.',
+    ],
+  },
+  {
     version: '0.71',
     date: '2026-12-11',
     title: 'Zoom: Manual import',
