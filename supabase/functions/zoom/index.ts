@@ -1579,6 +1579,36 @@ Deno.serve(async (req) => {
 
   // ---- anyone with the link: <app>/zoom/<meeting-id> ----
   if (action === 'watch') {
+    // a share link made from Copy link (recording_share_links): its own expiry and what it shows
+    const token = String(b.zoom_id ?? '')
+    if (/^r[0-9a-f]{15}$/.test(token)) {
+      const tid = String(b.tenant_id ?? '')
+      const { data: link } = await admin.from('recording_share_links').select('*').eq('token', token).eq('tenant_id', tid).maybeSingle()
+      if (!link) return fail('Recording not found.', 404)
+      if (link.expires_at && new Date(link.expires_at).getTime() <= Date.now()) return fail('This link has expired.', 410)
+      const { data: rec } = await admin
+        .from('meeting_recordings')
+        .select('title, recorded_at, duration_sec, video_path, audio_path, summary, transcript, notes')
+        .eq('id', link.recording_id)
+        .maybeSingle()
+      if (!rec) return fail('Recording not found.', 404)
+      const left = link.expires_at ? Math.floor((new Date(link.expires_at).getTime() - Date.now()) / 1000) : 6 * 3600
+      const ttl = Math.max(60, Math.min(6 * 3600, left))
+      const sign = async (path: string | null) => (path ? (await admin.storage.from(REC_BUCKET).createSignedUrl(path, ttl)).data?.signedUrl ?? null : null)
+      if (link.show_video && !rec.video_path && !rec.audio_path) return fail('The recording isn’t ready yet — please check again a little later.', 404)
+      return json({
+        title: rec.title,
+        recorded_at: rec.recorded_at,
+        duration_sec: rec.duration_sec,
+        expires_at: link.expires_at,
+        show: { video: link.show_video, summary: link.show_summary, notes: link.show_notes, transcript: link.show_transcript },
+        video_url: link.show_video ? await sign(rec.video_path) : null,
+        audio_url: link.show_video && !rec.video_path ? await sign(rec.audio_path) : null,
+        summary: link.show_summary ? rec.summary ?? null : null,
+        notes: link.show_notes ? rec.notes ?? null : null,
+        transcript: link.show_transcript ? rec.transcript ?? null : null,
+      })
+    }
     // <meeting-id>, or <meeting-id>-<yyyymmdd> for one session of a recurring meeting, or
     // <meeting-id>-<yyyymmdd>-<hhmm> for a meeting imported from a Zoom recording (auto-import / manual import)
     const [rawId, rawDay, rawTime] = String(b.zoom_id ?? '').split('-')
