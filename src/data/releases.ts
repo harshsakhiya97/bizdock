@@ -13,6 +13,15 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.64',
+    date: '2026-12-11',
+    title: 'Magic of Gratitude: who stopped Sampann Sadhana',
+    summary: 'The Magic of Gratitude report shows the people who were in Sampann Sadhana and then stopped.',
+    new: [
+      'Magic of Gratitude report: “Were in Sampann Sadhana, then stopped”, month by month (classic and beta views) — click it for the people, or start a workflow for them.',
+    ],
+  },
+  {
     version: '0.63',
     date: '2026-12-11',
     title: 'Reports: the new CEO view (beta), workflows from a report list',
