@@ -39,7 +39,7 @@ Deno.serve(async (req) => {
   const tenantId = String(body.tenant_id ?? '')
   if (!tenantId) return fail('Missing workspace')
 
-  const what = body.action === 'list' ? 'list' : body.action === 'send' ? 'send' : 'manage'
+  const what = body.action === 'list' || body.action === 'credits' ? 'list' : body.action === 'send' ? 'send' : 'manage'
   const { data: allowed } = await asCaller.rpc('wa_can', { p_tenant: tenantId, p_what: what })
   if (!allowed) return fail(what === 'send' ? 'Your role can’t send WhatsApp messages.' : 'Your role can’t change WhatsApp templates.', 403)
 
@@ -104,6 +104,27 @@ Deno.serve(async (req) => {
 
   try {
     switch (body.action) {
+      case 'credits': {
+        // System Connections → WhatsApp · WATI: the wallet balance and the free conversations left this month
+        // (v3 API: no tenantId in the path, so the host only)
+        const res = await fetch(`${new URL(base).origin}/api/ext/v3/account/credits`, { headers: { Authorization: `Bearer ${token}`, accept: 'application/json' } })
+        const text = await res.text()
+        let d: Record<string, unknown> = {}
+        try {
+          d = text ? JSON.parse(text) : {}
+        } catch {
+          /* not JSON */
+        }
+        if (res.status === 401 || res.status === 403) return fail('WATI didn’t allow reading the balance with this token (it needs the api or account read permission).')
+        if (!res.ok) return fail(reason(d) ?? `WATI error ${res.status}`)
+        return json({
+          credit: Number(d.credit ?? 0),
+          welcome_credit: Number(d.welcome_credit ?? 0),
+          free_left: d.remaining_free_conversations_count == null ? null : Number(d.remaining_free_conversations_count),
+          currency: String(d.currency ?? 'INR'),
+          auto_charge: !!d.auto_charge_enabled,
+        })
+      }
       case 'list': {
         // all pages (100 per page, at most 10 pages)
         const all: unknown[] = []
