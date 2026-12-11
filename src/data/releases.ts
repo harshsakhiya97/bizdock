@@ -13,6 +13,16 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.74',
+    date: '2026-12-11',
+    title: 'WATI balance in System Connections, low-balance alert',
+    summary: 'See your WhatsApp (WATI) credit balance with an Add balance button, and get an alert on the dashboard when it drops below ₹500.',
+    new: [
+      'System Connections → WhatsApp · WATI: the credit balance and free conversations left this month, with Refresh and Add balance (opens WATI, then Wallet → Buy Credits).',
+      'Owner dashboard → Alerts: “WhatsApp (WATI) balance is low” when the balance is under ₹500. The balance is checked every 30 minutes.',
+    ],
+  },
+  {
     version: '0.73',
     date: '2026-12-11',
     title: 'Recording share links with expiry, Zoom tabs for imported meetings',
