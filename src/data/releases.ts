@@ -13,6 +13,16 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.71',
+    date: '2026-12-11',
+    title: 'Zoom: Manual import',
+    summary: 'Import recordings of any Zoom meeting ID into a team member’s account, once, without adding it to Auto-import.',
+    new: [
+      'System Connections → Zoom → Settings → Manual import: enter the meeting ID and the team member, Find recordings (last 60 days on that Zoom account), tick and Import.',
+      'Each imported recording becomes a Done meeting in that member’s calendar at the recording’s time, with video, transcript from the audio (checked by Claude), summary, title and Google Drive, like Auto-import.',
+    ],
+  },
+  {
     version: '0.70',
     date: '2026-12-10',
     title: 'Zoom meetings show their real time',
