@@ -990,7 +990,18 @@ async function workRecording(admin: SupabaseClient, id: string, deadline: number
         : (await admin.from('events').select('zoom_account_id').eq('id', r.event_id).maybeSingle()).data
       const a = await loadAccount(admin, parent?.zoom_account_id)
       if (!a) throw new Error('its Zoom account was removed or switched off')
-      const files = (r.zoom_files ?? []) as Row[]
+      let files = (r.zoom_files ?? []) as Row[]
+      // links saved from the webhook (rec/webhook_download/…) need the webhook's one-time download token, not our
+      // account token (→ 401), so take fresh links from the Zoom API first
+      if (r.zoom_uuid && files.some((f) => String(f.download_url ?? '').includes('webhook_download'))) {
+        const rec = await zoom(a, 'GET', `/meetings/${uuidPath(String(r.zoom_uuid))}/recordings`)
+        const fresh = ((rec.recording_files as Row[]) ?? []).filter((f) => f.download_url)
+          .map((f) => ({ id: f.id, file_type: f.file_type, recording_type: f.recording_type, file_size: f.file_size, file_extension: f.file_extension, download_url: f.download_url }))
+        if (fresh.length) {
+          files = fresh
+          await admin.from('meeting_recordings').update({ zoom_files: fresh }).eq('id', r.id)
+        }
+      }
       const withToken = async (u: unknown) => `${u}${String(u).includes('?') ? '&' : '?'}access_token=${await tokenFor(a)}`
       const d = new Date(r.recorded_at ?? r.created_at)
       const base = `${r.tenant_id}/${d.getUTCFullYear()}/${String(d.getUTCMonth() + 1).padStart(2, '0')}/${r.id}`
