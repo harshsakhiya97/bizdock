@@ -17,7 +17,7 @@ export const releases: Release[] = [
     date: '2026-12-11',
     title: 'Recording share links with expiry, Zoom tabs for imported meetings',
     summary: 'Copy link now opens a share popup (how long the link works, what it shows, allow download), and imported Zoom recordings get Attendance, Q&A, Chat and Recording tabs.',
-    items: [
+    new: [
       'Recording → Copy link opens “Share recording”: Link works for (All time, 1 hour, 1 day, 7 days, 30 days or a date and time you pick); after that the link shows “This link has expired”.',
       'Choose what the page shows: Video (ticked by default), AI Summary, Notes, Transcript. Allow download is off by default, so the player has no Download option.',
       'Each Create & copy link makes its own link, so different people can get different links. Links shared before this keep working as they did.',
