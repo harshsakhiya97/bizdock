@@ -462,14 +462,24 @@ function parseChat(text: string, startedAt: number) {
 async function pull(admin: SupabaseClient, kind: 'meeting' | 'event', id: string, manual = false) {
   const table = kind === 'meeting' ? 'meetings' : 'events'
   const { data: row } = await admin.from(table).select('*').eq('id', id).maybeSingle()
-  const zoomId = kind === 'meeting' ? row?.zoom_meeting_id : row?.zoom_webinar_id
+  let zoomId = kind === 'meeting' ? row?.zoom_meeting_id : row?.zoom_webinar_id
+  // a meeting imported from a Zoom recording (auto-import / manual import): its held meeting is the recording's
+  // instance (its UUID), so attendance, Q&A and chat come from that one session
+  let importKey: string | null = null
+  if (row && !zoomId && kind === 'meeting' && row.zoom_import) {
+    const { data: rec } = await admin.from('meeting_recordings').select('zoom_uuid').eq('meeting_id', id).eq('source', 'zoom').not('zoom_uuid', 'is', null).order('recorded_at').limit(1).maybeSingle()
+    if (rec?.zoom_uuid) {
+      importKey = uuidPath(String(rec.zoom_uuid))
+      zoomId = importKey
+    }
+  }
   if (!row || !zoomId) return { error: 'No Zoom meeting on this one yet.' }
   const a = await loadAccount(admin, row.zoom_account_id)
   if (!a) return { error: 'Its Zoom account was removed or switched off.' }
   const isWebinar = kind === 'event' && row.zoom_kind === 'webinar'
   const notes: string[] = []
   // a session of a series: its own held meeting (the recurring meeting's instance on that date)
-  const sKey = await sessionKey(a, kind, row, String(zoomId))
+  const sKey = importKey ?? (await sessionKey(a, kind, row, String(zoomId)))
 
   // 1. who joined (several joins of one person are added up)
   let participants: Row[] = []
@@ -1558,18 +1568,24 @@ Deno.serve(async (req) => {
 
   // ---- anyone with the link: <app>/zoom/<meeting-id> ----
   if (action === 'watch') {
-    // <meeting-id>, or <meeting-id>-<yyyymmdd> for one session of a recurring meeting
-    const [rawId, rawDay] = String(b.zoom_id ?? '').split('-')
+    // <meeting-id>, or <meeting-id>-<yyyymmdd> for one session of a recurring meeting, or
+    // <meeting-id>-<yyyymmdd>-<hhmm> for a meeting imported from a Zoom recording (auto-import / manual import)
+    const [rawId, rawDay, rawTime] = String(b.zoom_id ?? '').split('-')
     const zid = rawId.replace(/\D/g, '')
     const day = /^\d{8}$/.test(rawDay ?? '') ? `${rawDay.slice(0, 4)}-${rawDay.slice(4, 6)}-${rawDay.slice(6)}` : null
+    const hm = /^\d{4}$/.test(rawTime ?? '') ? `${rawTime.slice(0, 2)}:${rawTime.slice(2)}` : null
     const tid = String(b.tenant_id ?? '')
     if (zid.length < 9 || !/^[0-9a-f-]{36}$/i.test(tid)) return fail('Recording not found.', 404)
     const [{ data: m }, { data: ev }] = await Promise.all([
-      (day ? admin.from('meetings').select('id').eq('tenant_id', tid).eq('zoom_meeting_id', zid).eq('meeting_date', day) : admin.from('meetings').select('id').eq('tenant_id', tid).eq('zoom_meeting_id', zid))
+      (day && hm
+        ? admin.from('meetings').select('id').eq('tenant_id', tid).eq('zoom_import', true).eq('agenda', `Zoom meeting ${zid}`).eq('meeting_date', day).gte('start_time', `${hm}:00`).lte('start_time', `${hm}:59`)
+        : day
+          ? admin.from('meetings').select('id').eq('tenant_id', tid).eq('zoom_meeting_id', zid).eq('meeting_date', day)
+          : admin.from('meetings').select('id').eq('tenant_id', tid).eq('zoom_meeting_id', zid))
         .order('meeting_date', { ascending: false })
         .limit(1)
         .maybeSingle(),
-      admin.from('events').select('id').eq('tenant_id', tid).eq('zoom_webinar_id', zid).limit(1).maybeSingle(),
+      day && hm ? Promise.resolve({ data: null }) : admin.from('events').select('id').eq('tenant_id', tid).eq('zoom_webinar_id', zid).limit(1).maybeSingle(),
     ])
     if (!m && !ev) return fail('Recording not found.', 404)
     const { data: rec } = await admin
