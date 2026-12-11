@@ -1602,6 +1602,7 @@ Deno.serve(async (req) => {
         duration_sec: rec.duration_sec,
         expires_at: link.expires_at,
         show: { video: link.show_video, summary: link.show_summary, notes: link.show_notes, transcript: link.show_transcript },
+        allow_download: !!link.allow_download,
         video_url: link.show_video ? await sign(rec.video_path) : null,
         audio_url: link.show_video && !rec.video_path ? await sign(rec.audio_path) : null,
         summary: link.show_summary ? rec.summary ?? null : null,
