@@ -1617,8 +1617,15 @@ Deno.serve(async (req) => {
     const acc = toAccount(row)
     const zoomId = String(b.zoom_meeting_id ?? '').replace(/\D/g, '')
     if (!zoomId) return fail('No meeting ID.')
-    const { data: watched } = await admin.from('zoom_watched_meetings').select('id').eq('integration_id', acc.id).eq('zoom_meeting_id', zoomId).limit(1)
-    if (!watched?.length) return fail('Add this meeting ID to Auto-import recordings first.')
+    // Manual import: any meeting ID, into the member picked (not added to the auto-import list)
+    const manualMember = b.member_id ? String(b.member_id) : ''
+    if (manualMember) {
+      const { data: mem } = await admin.from('tenant_members').select('id').eq('id', manualMember).eq('tenant_id', acc.tenant_id).maybeSingle()
+      if (!mem) return fail('Team member not found.')
+    } else {
+      const { data: watched } = await admin.from('zoom_watched_meetings').select('id').eq('integration_id', acc.id).eq('zoom_meeting_id', zoomId).limit(1)
+      if (!watched?.length) return fail('Add this meeting ID to Auto-import recordings first.')
+    }
     // the account's recordings, 30 days at a time (Zoom's limit), only this meeting ID
     const found: Row[] = []
     try {
@@ -1661,11 +1668,13 @@ Deno.serve(async (req) => {
     }
     const want = new Set(((b.uuids ?? []) as unknown[]).map(String))
     const account = String((row.config as Record<string, string> | null)?.account_id || (row.config as Record<string, string> | null)?.zoom_account_id || '')
-    if (!account) return fail('This Zoom account has no Zoom account ID saved: open its settings and press Save, or reconnect it.')
+    if (!account && !manualMember) return fail('This Zoom account has no Zoom account ID saved: open its settings and press Save, or reconnect it.')
     let imported = 0
     const problems: string[] = []
     for (const m of uniq.filter((x) => want.has(String(x.uuid)) && !done.has(String(x.uuid)))) {
-      const { data, error } = await admin.rpc('zoom_import_recording', { p_account: account, p_rec: { ...m, id: String(m.id) } })
+      const { data, error } = manualMember
+        ? await admin.rpc('zoom_import_recording_for', { p_integration: acc.id, p_member: manualMember, p_rec: { ...m, id: String(m.id) } })
+        : await admin.rpc('zoom_import_recording', { p_account: account, p_rec: { ...m, id: String(m.id) } })
       if (error) problems.push(error.message)
       else imported += Number((data as { imported?: number } | null)?.imported ?? 0)
     }
