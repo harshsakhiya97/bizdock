@@ -46,7 +46,7 @@ Deno.serve(async (req) => {
   const admin = createClient(Deno.env.get('SUPABASE_URL')!, Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!, { auth: { persistSession: false } })
   const { data: row } = await admin
     .from('integrations')
-    .select('config, is_enabled')
+    .select('id, config, is_enabled')
     .eq('tenant_id', tenantId)
     .eq('provider', 'whatsapp')
     .maybeSingle()
@@ -117,6 +117,16 @@ Deno.serve(async (req) => {
         }
         if (res.status === 401 || res.status === 403) return fail('WATI didn’t allow reading the balance with this token (it needs the api or account read permission).')
         if (!res.ok) return fail(reason(d) ?? `WATI error ${res.status}`)
+        // saved for the Owner dashboard's low-balance alert (also refreshed every 30 min by the database)
+        await admin.from('wa_credit_balance').upsert({
+          tenant_id: tenantId,
+          integration_id: row.id,
+          credit: Number(d.credit ?? 0),
+          currency: String(d.currency ?? 'INR'),
+          free_left: d.remaining_free_conversations_count == null ? null : Number(d.remaining_free_conversations_count),
+          checked_at: new Date().toISOString(),
+          error: null,
+        })
         return json({
           credit: Number(d.credit ?? 0),
           welcome_credit: Number(d.welcome_credit ?? 0),
