@@ -13,6 +13,22 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.63',
+    date: '2026-12-11',
+    title: 'Reports: the new CEO view (beta), workflows from a report list',
+    summary: 'Every report has a new CEO view with number boxes and to-dos, and a report list can start a workflow.',
+    new: [
+      'Reports: New (beta) CEO view on every report — switch it on next to Export CSV.',
+      'CEO view: 5 number boxes, 6 to-dos each with what it can earn, and All numbers as cards.',
+      'Workflows: “People from a report list” — everyone in the list starts, new people join every 5 minutes, people who leave the list are stopped.',
+      'Report cards: a Workflow button; report lists: Create workflow.',
+    ],
+    improved: [
+      'Sampann Sadhana and 21 Days of Manifestation Mastery are one program (Batches 10 to 30); the separate 21 Days page is gone from the menu.',
+      'Inner Circle report: Starts later shown in both charts.',
+    ],
+  },
+  {
     version: '0.62',
     date: '2026-12-10',
     title: 'Bank / UPI payments, the Inner Circle sheet synced, revenue by where it was paid',
