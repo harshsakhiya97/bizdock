@@ -13,6 +13,18 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.65',
+    date: '2026-12-12',
+    title: 'Rigi: the old platform’s students and payments',
+    summary: 'Everything sold on the old platform (Rigi, Feb 2024 – May 2025) is now in the CRM, tagged Rigi.',
+    new: [
+      'Rigi import: 24,802 purchases (₹2.25 Cr) from Feb 2024 – May 2025, each linked to its student (matched by phone, then email; about 7,700 new students, dated by their first Rigi purchase).',
+      'Courses: the old platform’s courses are normal courses with a “Rigi” tag (next to “TagMango”); a course sold on both shows both tags.',
+      'Rigi tag on purchased courses (student’s Purchases, Billing → Purchases with a Rigi filter) and on payments (student’s Payments → Rigi tab, Invoices & Payments, Payments).',
+      'Sampann Sadhana report: Batches 1 to 9 (Rigi) are in it too.',
+    ],
+  },
+  {
     version: '0.64',
     date: '2026-12-11',
     title: 'Magic of Gratitude: who stopped Sampann Sadhana',
