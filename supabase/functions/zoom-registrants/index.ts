@@ -136,23 +136,24 @@ async function registrants(db: SupabaseClient, a: Account, base: string, zoomId:
 
 // Zoom's own registration fields; last name and phone are always asked (required) on a webinar date's form
 const ZOOM_FIELDS = ['address', 'city', 'country', 'zip', 'state', 'phone', 'industry', 'org', 'job_title', 'purchasing_time_frame', 'role_in_purchase_process', 'no_of_employees', 'comments']
-function questionsBody(qs: Row[]) {
+/** optional = the CRM also registers people on this date's form without answers (students of courses): nothing but last name / phone is required */
+function questionsBody(qs: Row[], optional = false) {
   const all = (qs ?? []).filter((q) => String(q.title ?? '').trim() || ZOOM_FIELDS.includes(String(q.field ?? '')))
   const fields = new Map<string, boolean>([['last_name', true], ['phone', true]])
-  for (const q of all) if (ZOOM_FIELDS.includes(String(q.field ?? ''))) fields.set(String(q.field), String(q.field) === 'phone' ? true : !!q.required)
+  for (const q of all) if (ZOOM_FIELDS.includes(String(q.field ?? ''))) fields.set(String(q.field), String(q.field) === 'phone' ? true : !optional && !!q.required)
   const own = all.filter((q) => !ZOOM_FIELDS.includes(String(q.field ?? '')) && String(q.title ?? '').trim())
   return {
     questions: [...fields].map(([field_name, required]) => ({ field_name, required })),
     custom_questions: own.map((q) => ({
       title: String(q.title).trim().slice(0, 300),
       type: q.type === 'single' ? 'single' : 'short',
-      required: !!q.required,
+      required: !optional && !!q.required,
       ...(q.type === 'single' ? { answers: ((q.answers as string[]) ?? []).map((x) => String(x).trim()).filter(Boolean) } : {}),
     })),
   }
 }
 
-type EventDue = { id: string; zoom_account_id: string; zoom_id: string; zoom_kind: string; questions: Row[]; q_hash: string; need_q: boolean }
+type EventDue = { id: string; zoom_account_id: string; zoom_id: string; zoom_kind: string; questions: Row[]; q_hash: string; need_q: boolean; audience?: string }
 /** one webinar date: its questions on Zoom's form when changed, then its registrants → event_regs_save */
 async function pullEvent(db: SupabaseClient, e: EventDue) {
   try {
@@ -163,7 +164,7 @@ async function pullEvent(db: SupabaseClient, e: EventDue) {
     let qNote: string | null = null
     if (e.need_q) {
       try {
-        await zoomGet(db, a, `/${base}/${encodeURIComponent(e.zoom_id)}/registrants/questions`, 'PATCH', questionsBody(e.questions))
+        await zoomGet(db, a, `/${base}/${encodeURIComponent(e.zoom_id)}/registrants/questions`, 'PATCH', questionsBody(e.questions, e.audience === 'courses'))
         qHash = e.q_hash
       } catch (x) {
         qNote = `questions: ${(x as Error).message}`
