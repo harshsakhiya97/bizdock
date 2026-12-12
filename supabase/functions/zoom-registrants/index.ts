@@ -136,7 +136,8 @@ async function registrants(db: SupabaseClient, a: Account, base: string, zoomId:
 
 // Zoom's own registration fields; last name and phone are always asked (required) on a webinar date's form
 const ZOOM_FIELDS = ['address', 'city', 'country', 'zip', 'state', 'phone', 'industry', 'org', 'job_title', 'purchasing_time_frame', 'role_in_purchase_process', 'no_of_employees', 'comments']
-/** optional = the CRM also registers people on this date's form without answers (students of courses): nothing but last name / phone is required */
+/** optional = the CRM also registers people on a webinar date's form without answers (workflow step, students of courses):
+ *  nothing but last name / phone is required there (name, email and phone are always in the CRM) */
 function questionsBody(qs: Row[], optional = false) {
   const all = (qs ?? []).filter((q) => String(q.title ?? '').trim() || ZOOM_FIELDS.includes(String(q.field ?? '')))
   const fields = new Map<string, boolean>([['last_name', true], ['phone', true]])
@@ -164,7 +165,7 @@ async function pullEvent(db: SupabaseClient, e: EventDue) {
     let qNote: string | null = null
     if (e.need_q) {
       try {
-        await zoomGet(db, a, `/${base}/${encodeURIComponent(e.zoom_id)}/registrants/questions`, 'PATCH', questionsBody(e.questions, e.audience === 'courses'))
+        await zoomGet(db, a, `/${base}/${encodeURIComponent(e.zoom_id)}/registrants/questions`, 'PATCH', questionsBody(e.questions, true))
         qHash = e.q_hash
       } catch (x) {
         qNote = `questions: ${(x as Error).message}`
