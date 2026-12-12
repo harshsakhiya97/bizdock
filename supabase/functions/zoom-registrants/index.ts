@@ -2,6 +2,8 @@
 // BizDock as a lead (public.meeting_regs_save: matched by phone, else email; a new lead when there is a phone), per session.
 //   cron (x-cron-secret, every 5 minutes): the meetings due (public.meeting_regs_due)
 //   pull { meeting_id } (a signed-in team member who can see the meeting): that meeting now
+// Webinar dates too (public.event_regs_due / event_regs_save): the webinar's registration questions are put on each date's
+// Zoom form, and who registers there becomes a lead + a webinar registration (so the webinar's workflows run for them).
 // A separate function, so the shared `zoom` function is not touched.
 import { createClient, type SupabaseClient } from 'npm:@supabase/supabase-js@2.49.4'
 
@@ -65,8 +67,13 @@ async function tokenFor(db: SupabaseClient, a: Account): Promise<string> {
   return body.access_token
 }
 
-async function zoomGet(db: SupabaseClient, a: Account, path: string) {
-  const res = await fetch(`https://api.zoom.us/v2${path}`, { headers: { Authorization: `Bearer ${await tokenFor(db, a)}` } })
+async function zoomGet(db: SupabaseClient, a: Account, path: string, method = 'GET', payload?: unknown) {
+  const res = await fetch(`https://api.zoom.us/v2${path}`, {
+    method,
+    headers: { Authorization: `Bearer ${await tokenFor(db, a)}`, ...(payload ? { 'Content-Type': 'application/json' } : {}) },
+    body: payload ? JSON.stringify(payload) : undefined,
+  })
+  if (res.status === 204) return {}
   const text = await res.text()
   let body: Row = {}
   try {
@@ -111,6 +118,68 @@ async function pullOne(db: SupabaseClient, m: { id: string; zoom_account_id: str
   }
 }
 
+/** every approved registrant of a Zoom meeting / webinar (one occurrence when given) */
+async function registrants(db: SupabaseClient, a: Account, base: string, zoomId: string, occurrence: string | null) {
+  const regs: Row[] = []
+  let next = ''
+  for (let i = 0; i < 20; i++) {
+    const q = new URLSearchParams({ status: 'approved', page_size: '300' })
+    if (occurrence) q.set('occurrence_id', occurrence)
+    if (next) q.set('next_page_token', next)
+    const page = await zoomGet(db, a, `/${base}/${encodeURIComponent(zoomId)}/registrants?${q}`)
+    regs.push(...((page.registrants as Row[]) ?? []))
+    next = String(page.next_page_token ?? '')
+    if (!next) break
+  }
+  return regs
+}
+
+// Zoom's own registration fields; last name and phone are always asked (required) on a webinar date's form
+const ZOOM_FIELDS = ['address', 'city', 'country', 'zip', 'state', 'phone', 'industry', 'org', 'job_title', 'purchasing_time_frame', 'role_in_purchase_process', 'no_of_employees', 'comments']
+function questionsBody(qs: Row[]) {
+  const all = (qs ?? []).filter((q) => String(q.title ?? '').trim() || ZOOM_FIELDS.includes(String(q.field ?? '')))
+  const fields = new Map<string, boolean>([['last_name', true], ['phone', true]])
+  for (const q of all) if (ZOOM_FIELDS.includes(String(q.field ?? ''))) fields.set(String(q.field), String(q.field) === 'phone' ? true : !!q.required)
+  const own = all.filter((q) => !ZOOM_FIELDS.includes(String(q.field ?? '')) && String(q.title ?? '').trim())
+  return {
+    questions: [...fields].map(([field_name, required]) => ({ field_name, required })),
+    custom_questions: own.map((q) => ({
+      title: String(q.title).trim().slice(0, 300),
+      type: q.type === 'single' ? 'single' : 'short',
+      required: !!q.required,
+      ...(q.type === 'single' ? { answers: ((q.answers as string[]) ?? []).map((x) => String(x).trim()).filter(Boolean) } : {}),
+    })),
+  }
+}
+
+type EventDue = { id: string; zoom_account_id: string; zoom_id: string; zoom_kind: string; questions: Row[]; q_hash: string; need_q: boolean }
+/** one webinar date: its questions on Zoom's form when changed, then its registrants → event_regs_save */
+async function pullEvent(db: SupabaseClient, e: EventDue) {
+  try {
+    const a = await loadAccount(db, e.zoom_account_id)
+    if (!a) throw new Error('The Zoom account is off or removed.')
+    const base = e.zoom_kind === 'webinar' ? 'webinars' : 'meetings'
+    let qHash: string | null = null
+    let qNote: string | null = null
+    if (e.need_q) {
+      try {
+        await zoomGet(db, a, `/${base}/${encodeURIComponent(e.zoom_id)}/registrants/questions`, 'PATCH', questionsBody(e.questions))
+        qHash = e.q_hash
+      } catch (x) {
+        qNote = `questions: ${(x as Error).message}`
+      }
+    }
+    const regs = await registrants(db, a, base, e.zoom_id, null)
+    const { data, error } = await db.rpc('event_regs_save', { p_event: e.id, p_regs: regs, p_q_hash: qHash })
+    if (error) throw new Error(error.message)
+    return { event: e.id, found: regs.length, ...(data as Row), ...(qNote ? { note: qNote } : {}) }
+  } catch (x) {
+    const msg = (x as Error).message
+    await db.rpc('event_regs_save', { p_event: e.id, p_regs: [], p_error: msg })
+    return { event: e.id, error: msg }
+  }
+}
+
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: cors })
   if (req.method !== 'POST') return fail('Use POST', 405)
@@ -132,6 +201,8 @@ Deno.serve(async (req) => {
     if (error) return fail(error.message, 500)
     const done = []
     for (const m of (due ?? []) as { id: string; zoom_account_id: string; zoom_meeting_id: string; zoom_occurrence_id: string | null }[]) done.push(await pullOne(admin, m))
+    const { data: evs } = await admin.rpc('event_regs_due', { p_limit: 20 })
+    for (const e of (evs ?? []) as EventDue[]) done.push(await pullEvent(admin, e))
     return json({ done })
   }
 
@@ -144,6 +215,17 @@ Deno.serve(async (req) => {
     const { data: m } = await admin.from('meetings').select('id, zoom_account_id, zoom_meeting_id, zoom_occurrence_id, needs_registration').eq('id', String(b.meeting_id)).maybeSingle()
     if (!m || !m.needs_registration || !m.zoom_meeting_id || !m.zoom_account_id) return fail('This meeting has no Zoom registration.')
     return json(await pullOne(admin, m as { id: string; zoom_account_id: string; zoom_meeting_id: string; zoom_occurrence_id: string | null }))
+  }
+  if (action === 'pull_event') {
+    // a team member who can see this webinar date (row security decides)
+    const auth = req.headers.get('Authorization') ?? ''
+    const asCaller = createClient(Deno.env.get('SUPABASE_URL')!, Deno.env.get('SUPABASE_ANON_KEY')!, { global: { headers: { Authorization: auth } }, auth: { persistSession: false } })
+    const { data: seen } = await asCaller.from('events').select('id').eq('id', String(b.event_id ?? '')).maybeSingle()
+    if (!seen) return fail('Webinar date not found', 404)
+    const { data: e } = await admin.from('events').select('id, zoom_account_id, zoom_webinar_id, zoom_kind, webinar:webinars(reg_questions)').eq('id', String(b.event_id)).maybeSingle()
+    if (!e || !e.zoom_webinar_id || !e.zoom_account_id) return fail('This date is not on Zoom yet.')
+    const qs = ((e as unknown as { webinar: { reg_questions: Row[] } | null }).webinar?.reg_questions ?? []) as Row[]
+    return json(await pullEvent(admin, { id: String(e.id), zoom_account_id: String(e.zoom_account_id), zoom_id: String(e.zoom_webinar_id), zoom_kind: String(e.zoom_kind ?? 'meeting'), questions: qs, q_hash: '', need_q: false }))
   }
   return fail('Unknown action')
 })
