@@ -13,6 +13,24 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.66',
+    date: '2026-12-12',
+    title: 'Meetings & webinar registrations, report menu, Magic of Gratitude follow-up',
+    summary: 'Zoom registrations come in as leads, meetings can repeat and need registration, and the Reports menu has its agreed order.',
+    new: [
+      'Meetings: Once or Recurring (weekdays until an end date), Needs registration with your own questions, a common join link, Instant meeting from My Calendar, and Save / Start & copy invite.',
+      'Zoom registrations become leads: each meeting’s and webinar date’s registrants come into the CRM (every 5 minutes, or Refresh), with their answers on the lead’s Workshops tab.',
+      'Webinars: registration questions on each date’s Zoom form (only name, email and phone required; your own questions optional), short registration links on the CRM domain, and after a webinar ends: registered / attended / not attended by category.',
+      'Webinar date: registered students vs new people, with lists and a workflow for the new ones.',
+      'Reports: new “The Manifest Anything Method” report; Magic of Gratitude shows what its people bought after it, with money, people lists and a workflow.',
+      'Workflow report lists: All students, Dr Amiett Kumar- Community, and Batch 29 / 30 push lists.',
+    ],
+    improved: [
+      'Reports menu: MAA renamed Academy, new order; Vision Board, Magic of Gratitude, Dark Meditation and Aadhyaa Shakti inside Other courses; any course’s own report from Course by course (Access Control too).',
+      'Subscriptions: an expired Sampann Sadhana plan whose student bought a batch or a newer plan shows as “Carried on”, not Expired, and gets no end-of-plan reminder.',
+    ],
+  },
+  {
     version: '0.65',
     date: '2026-12-12',
     title: 'Rigi: the old platform’s students and payments',
