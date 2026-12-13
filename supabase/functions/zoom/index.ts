@@ -1636,10 +1636,25 @@ Deno.serve(async (req) => {
       if (link.expires_at && new Date(link.expires_at).getTime() <= Date.now()) return fail('This link has expired.', 410)
       const { data: rec } = await admin
         .from('meeting_recordings')
-        .select('title, recorded_at, duration_sec, video_path, audio_path, summary, transcript, notes')
+        .select('title, recorded_at, duration_sec, video_path, audio_path, summary, transcript, zoom_transcript, notes, meeting_id, event_id, zoom_uuid')
         .eq('id', link.recording_id)
         .maybeSingle()
       if (!rec) return fail('Recording not found.', 404)
+      // Attendees, Q&A, Chat: the recording's own session (a meeting held twice = 2 sessions); names only, no emails
+      const col = rec.meeting_id ? 'meeting_id' : 'event_id'
+      const parent = rec.meeting_id ?? rec.event_id
+      const session = <T extends { zoom_session?: string | null }>(rows: T[]) =>
+        !rec.zoom_uuid || !rows.some((x) => x.zoom_session) ? rows : rows.filter((x) => x.zoom_session === rec.zoom_uuid)
+      const attendees =
+        link.show_attendees && parent
+          ? session(((await admin.from('zoom_attendance').select('name, join_time, leave_time, minutes, zoom_session').eq(col, parent).order('join_time')).data ?? []) as Row[])
+              .map((x) => ({ name: x.name ?? null, join_time: x.join_time ?? null, leave_time: x.leave_time ?? null, minutes: x.minutes ?? 0 }))
+          : null
+      const said =
+        (link.show_qa || link.show_chat) && parent
+          ? session(((await admin.from('zoom_comments').select('kind, name, body, answer, said_at, zoom_session').eq(col, parent).order('said_at')).data ?? []) as Row[])
+          : []
+      const talk = (k: string) => said.filter((x) => x.kind === k).map((x) => ({ name: x.name ?? null, body: x.body, answer: x.answer ?? null, said_at: x.said_at ?? null }))
       const left = link.expires_at ? Math.floor((new Date(link.expires_at).getTime() - Date.now()) / 1000) : 6 * 3600
       const ttl = Math.max(60, Math.min(6 * 3600, left))
       const sign = async (path: string | null) => (path ? (await admin.storage.from(REC_BUCKET).createSignedUrl(path, ttl)).data?.signedUrl ?? null : null)
@@ -1649,13 +1664,26 @@ Deno.serve(async (req) => {
         recorded_at: rec.recorded_at,
         duration_sec: rec.duration_sec,
         expires_at: link.expires_at,
-        show: { video: link.show_video, summary: link.show_summary, notes: link.show_notes, transcript: link.show_transcript },
+        show: {
+          video: link.show_video,
+          attendees: !!link.show_attendees,
+          zoom_transcript: !!link.show_zoom_transcript,
+          transcript: link.show_transcript,
+          summary: link.show_summary,
+          qa: !!link.show_qa,
+          chat: !!link.show_chat,
+          notes: link.show_notes,
+        },
         allow_download: !!link.allow_download,
         video_url: link.show_video ? await sign(rec.video_path) : null,
         audio_url: link.show_video && !rec.video_path ? await sign(rec.audio_path) : null,
         summary: link.show_summary ? rec.summary ?? null : null,
         notes: link.show_notes ? rec.notes ?? null : null,
         transcript: link.show_transcript ? rec.transcript ?? null : null,
+        zoom_transcript: link.show_zoom_transcript ? rec.zoom_transcript ?? null : null,
+        attendees,
+        qa: link.show_qa ? talk('qa') : null,
+        chat: link.show_chat ? talk('chat') : null,
       })
     }
     // <meeting-id>, or <meeting-id>-<yyyymmdd> for one session of a recurring meeting, or

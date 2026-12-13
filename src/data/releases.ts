@@ -13,6 +13,15 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.78',
+    date: '2026-12-13',
+    title: 'Share recording: choose any tab',
+    summary: 'A recording’s share link can now show any of its tabs: Attendees, Transcript, AI Transcript, AI Summary, Q&A, Chat and Notes, beside the video.',
+    new: [
+      'Share recording → Show on the page: Video, Attendees, Transcript, AI Transcript, AI Summary, Q&A, Chat and Notes. Attendees, Q&A and Chat are that recording’s session only; attendees’ emails are never shown.',
+    ],
+  },
+  {
     version: '0.77',
     date: '2026-12-13',
     title: 'Zoom recordings: player on top, every session on its own, Zoom’s transcript',
