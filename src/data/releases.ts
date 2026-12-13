@@ -13,6 +13,16 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.79',
+    date: '2026-12-13',
+    title: 'Drive: sort by any column, bookmarks bar',
+    summary: 'Sort Drive by Name, Owner, Modified or Size across all pages, and keep your own bookmarks of Drive folders.',
+    new: [
+      'Drive: click Name, Owner, Modified (Opened / Trashed) or Size to sort; click again for the other way, a third time for Drive’s own order. It sorts every page, folders stay first, and it’s remembered in your browser.',
+      'Drive → Bookmarks bar: Bookmark this folder saves a name and the Drive path (which Google Drive and folder). Click a bookmark to jump there; rename or remove it from the bookmark. Bookmarks are personal.',
+    ],
+  },
+  {
     version: '0.78',
     date: '2026-12-13',
     title: 'Share recording: choose any tab',
