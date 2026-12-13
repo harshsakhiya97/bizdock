@@ -13,6 +13,20 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.77',
+    date: '2026-12-13',
+    title: 'Zoom recordings: player on top, every session on its own, Zoom’s transcript',
+    summary: 'Each Zoom recording shows its player first, then Attendees, Transcript, AI Transcript, AI Summary, Q&A, Chat and Notes for that session.',
+    new: [
+      'Meeting → Zoom: each recording has its own section: the player on top, then the tabs Attendees, Transcript, AI Transcript, AI Summary, Q&A, Chat and Notes. A meeting ended and started again (2 recordings) shows the section twice.',
+      'Attendees, Q&A and chat per session: each recording shows who was in that session and what was said there.',
+      'Transcript tab: Zoom’s own transcript (when Audio transcript is on in Zoom), beside the AI Transcript.',
+    ],
+    improved: [
+      'Meetings made in BizDock with Zoom: every session’s recording comes in as soon as Zoom has it (not only the first one found), and the meeting’s time follows the recordings.',
+    ],
+  },
+  {
     version: '0.76',
     date: '2026-12-13',
     title: 'Meeting turns Done when its Zoom recording comes in',
