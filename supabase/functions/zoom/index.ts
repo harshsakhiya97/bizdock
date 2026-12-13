@@ -19,6 +19,8 @@
 //   { action: 'sync', kind, id }                              retry creating the Zoom meeting
 //   { action: 'past_list', integration_id, zoom_meeting_id }  Auto-import: that meeting ID's cloud recordings of the last 60 days
 //   { action: 'past_import', integration_id, zoom_meeting_id, uuids }  import the picked ones (like the webhook)
+//   { action: 'link_check', id }                              a meeting with a pasted Zoom link: find its cloud recording on the
+//                                                             workspace's Zoom accounts (that meeting ID, that day) and attach it
 //   { action: 'rec_ai', id, copy? }                           make a recording's transcript / summary again (and copy again)
 //
 // Anyone with the link (no login):
@@ -988,7 +990,8 @@ async function workRecording(admin: SupabaseClient, id: string, deadline: number
       const parent = r.meeting_id
         ? (await admin.from('meetings').select('zoom_account_id').eq('id', r.meeting_id).maybeSingle()).data
         : (await admin.from('events').select('zoom_account_id').eq('id', r.event_id).maybeSingle()).data
-      const a = await loadAccount(admin, parent?.zoom_account_id)
+      // a meeting with a pasted Zoom link: the recording keeps its own Zoom account
+      const a = await loadAccount(admin, r.zoom_account_id ?? parent?.zoom_account_id)
       if (!a) throw new Error('its Zoom account was removed or switched off')
       let files = (r.zoom_files ?? []) as Row[]
       // links saved from the webhook (rec/webhook_download/…) need the webhook's one-time download token, not our
@@ -1232,7 +1235,7 @@ async function driveCopy(admin: SupabaseClient, fileId: string, deadline: number
           ? (await admin.from('meetings').select('zoom_account_id, title, lead:leads(first_name, last_name)').eq('id', r.meeting_id).maybeSingle()).data
           : (await admin.from('events').select('zoom_account_id, title').eq('id', r.event_id).maybeSingle()).data
       ) as { zoom_account_id?: string; title?: string | null; lead?: { first_name?: string; last_name?: string } | null } | null
-      const { data: acc } = await admin.from('integrations').select('label, config').eq('id', parent?.zoom_account_id ?? '').maybeSingle()
+      const { data: acc } = await admin.from('integrations').select('label, config').eq('id', r.zoom_account_id ?? parent?.zoom_account_id ?? '').maybeSingle()
       // the meeting's title in BizDock (after the recording, AI names it by the lead / attendees), else the lead, else Zoom's topic
       const who = [parent?.lead?.first_name, parent?.lead?.last_name].filter(Boolean).join(' ')
       const title = String(parent?.title || (who ? `Meeting with ${who}` : '') || r.title || 'Zoom meeting').replace(/[\\/]+/g, '-').slice(0, 140)
@@ -1283,7 +1286,7 @@ async function driveCopy(admin: SupabaseClient, fileId: string, deadline: number
         const parent = r.meeting_id
           ? (await admin.from('meetings').select('zoom_account_id').eq('id', r.meeting_id).maybeSingle()).data
           : (await admin.from('events').select('zoom_account_id').eq('id', r.event_id).maybeSingle()).data
-        const a = await loadAccount(admin, parent?.zoom_account_id)
+        const a = await loadAccount(admin, r.zoom_account_id ?? parent?.zoom_account_id)
         if (!a) throw new Error('its Zoom account was removed or switched off')
         return await fetch(`${src}${src.includes('?') ? '&' : '?'}access_token=${await tokenFor(a)}`, { headers })
       }
@@ -1738,6 +1741,82 @@ Deno.serve(async (req) => {
     }
     if (!imported && problems.length) return fail(problems[0])
     return json({ ok: true, imported })
+  }
+
+  if (action === 'link_check') {
+    // Check Zoom for recording: a meeting with a pasted Zoom link (BizDock didn't create it in Zoom). Each Zoom account of the
+    // workspace is asked for that meeting ID's sessions on the meeting's day; a finished recording closest to the meeting's
+    // time is attached (the same match Zoom's webhook uses), then copied, summarised, sent to Drive like any other
+    const { data: seen } = await asCaller.from('meetings').select('id').eq('id', String(b.id)).maybeSingle()
+    if (!seen) return fail('Not found.', 404)
+    const { data: m } = await admin.from('meetings').select('id, tenant_id, meeting_date, link_zoom_id').eq('id', String(b.id)).maybeSingle()
+    if (!m?.link_zoom_id) return fail('This meeting has no Zoom meeting link.')
+    const { data: accs } = await admin.from('integrations').select('id').eq('tenant_id', m.tenant_id).eq('provider', 'zoom').eq('is_enabled', true)
+    if (!accs?.length) return fail('No Zoom account is connected in System Connections.')
+    const day = String(m.meeting_date)
+    let added = 0
+    let processing = 0
+    let sessions = 0
+    let reached = false
+    const problems: string[] = []
+    for (const { id: accId } of accs as { id: string }[]) {
+      const a = await loadAccount(admin, accId)
+      if (!a) continue
+      // the meeting ID's sessions held that day (± a day around midnight), else its latest one
+      const keys = new Set<string>()
+      try {
+        const got = await zoom(a, 'GET', `/past_meetings/${m.link_zoom_id}/instances`)
+        reached = true
+        for (const x of ((got.meetings as Row[]) ?? [])) {
+          if (!x.uuid || !x.start_time) continue
+          const d = istDay(String(x.start_time))
+          const near = Math.abs(Date.parse(`${d}T00:00:00Z`) - Date.parse(`${day}T00:00:00Z`)) <= 86_400_000
+          if (near) keys.add(String(x.uuid))
+        }
+      } catch (e) {
+        // not a meeting of this account (or no meeting:read): try the next one
+        if (!(e instanceof ZoomError && (e.status === 404 || e.status === 400 || e.code === 3001))) problems.push((e as Error).message)
+      }
+      const recs: Row[] = []
+      if (keys.size) {
+        for (const k of keys) {
+          try {
+            recs.push(await zoom(a, 'GET', `/meetings/${uuidPath(k)}/recordings`))
+          } catch (e) {
+            if (!(e instanceof ZoomError && (e.status === 404 || e.code === 3301))) problems.push((e as Error).message)
+          }
+        }
+      } else {
+        try {
+          const rec = await zoom(a, 'GET', `/meetings/${m.link_zoom_id}/recordings`)
+          reached = true
+          recs.push(rec)
+        } catch (e) {
+          if (!(e instanceof ZoomError && (e.status === 404 || e.status === 400 || e.code === 3301 || e.code === 3001))) problems.push((e as Error).message)
+        }
+      }
+      for (const rec of recs) {
+        if (!rec.uuid || !rec.start_time) continue
+        const { data: match } = await admin.rpc('zoom_link_meeting_for', { p_tenant: m.tenant_id, p_zoom_id: String(m.link_zoom_id), p_start: rec.start_time })
+        if (match !== m.id) continue
+        const media = ((rec.recording_files as Row[]) ?? []).filter((f) => f.download_url && (f.file_type === 'MP4' || f.file_type === 'M4A'))
+        if (!media.length) continue
+        if (media.some((f) => f.status && f.status !== 'completed')) {
+          processing++
+          continue
+        }
+        const { data: res, error } = await admin.rpc('zoom_attach_recording', { p_meeting: m.id, p_integration: a.id, p_rec: rec })
+        if (error) problems.push(error.message)
+        else if (res === 'added') added++
+        else if (res === 'already') sessions++
+      }
+    }
+    if (added) return json({ ok: true, added, note: `Recording found on Zoom — it's being copied now; the summary follows in a few minutes.` })
+    if (processing) return json({ ok: true, added: 0, note: 'Zoom is still processing the recording. Please check again in a few minutes.' })
+    if (sessions) return json({ ok: true, added: 0, note: 'This meeting’s Zoom recording is already here.' })
+    if (problems.length) return fail(problems[0])
+    if (!reached) return fail('This Zoom meeting isn’t in any Zoom account connected in System Connections.')
+    return json({ ok: true, added: 0, note: 'No cloud recording on Zoom for this meeting yet (was cloud recording on?).' })
   }
 
   if (action === 'rec_ai') {

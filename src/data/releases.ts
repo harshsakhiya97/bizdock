@@ -13,6 +13,17 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.75',
+    date: '2026-12-13',
+    title: 'Zoom recordings for meetings with a pasted Zoom link',
+    summary: 'Made the meeting in Zoom and pasted its link in BizDock? Its cloud recording now comes to that meeting by itself, or with Check Zoom for recording.',
+    new: [
+      'Meetings with a pasted Zoom link (Zoom: “No Zoom — paste a link”): when Zoom finishes the cloud recording, it is attached to that meeting (same meeting ID, closest to the meeting’s time), then copied, summarised, saved to Drive and deleted from Zoom like the others.',
+      'Meeting → Recording: Check Zoom for recording, to look for it now on the Zoom accounts in System Connections.',
+    ],
+    improved: ['Cancelling or deleting a meeting with a pasted Zoom link never changes the meeting in Zoom.'],
+  },
+  {
     version: '0.74',
     date: '2026-12-11',
     title: 'WATI balance in System Connections, low-balance alert',
