@@ -13,6 +13,13 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.76',
+    date: '2026-12-13',
+    title: 'Meeting turns Done when its Zoom recording comes in',
+    summary: 'A meeting with a pasted Zoom link is marked Done by itself once its Zoom recording is found.',
+    improved: ['Meetings with a pasted Zoom link: when the Zoom recording is attached (by itself or with Check Zoom for recording), a Scheduled meeting becomes Done. No-show, Cancelled and Done stay as they are.'],
+  },
+  {
     version: '0.75',
     date: '2026-12-13',
     title: 'Zoom recordings for meetings with a pasted Zoom link',
