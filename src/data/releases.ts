@@ -13,6 +13,31 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.67',
+    date: '2026-12-14',
+    title: 'Tasks feedback, access per business, HR & Payroll',
+    summary: 'Dr. Amiett Kumar’s Tasks feedback is in, access can be set per business, and HR & Payroll (holidays, leave, summary, attendance report, salary, staff, settings) is added.',
+    new: [
+      'Tasks: statuses New / In process / Done (Overdue is a tag after the title), a status dropdown (Done opens the side panel to save), any number of files, links (title + link) and comments, tasks grouped by due date, a Board view, and an “Assigned by me” switch.',
+      'My Day: the same status dropdown, side panel and due-date groups; team leads see their team with a people dropdown.',
+      'Team Members: delete a person (with confirmation; their tasks and history stay), businesses per person, Employee ID, and a two-column form with mobile and email required.',
+      'Access Control: rows follow the side menu with View / Add / Edit / Delete ticks, and a business picker to give different access per business.',
+      'HR & Payroll: Holidays, Leave requests, Monthly summary, Attendance report, Salary, Staff details and HR settings, each with its own tick in Access Control.',
+      'Salary slip opens as a page like the invoices (Print / Save PDF), with employee details, days, earnings and deductions, net salary in words and signatures.',
+      'Attendance report: everyone’s discipline for any dates, and the team’s in / out for any day.',
+      'Rigi badges on courses, purchases and payments imported from Rigi.',
+    ],
+    improved: [
+      'Clicking a name in Monthly summary or Attendance report opens that person’s attendance calendar; anyone with HR & Payroll access can view any calendar.',
+      'Holidays, Leave requests and Monthly summary use a date range.',
+      'Courses & Services have their own Add / Edit ticks (no longer tied to Leads).',
+      'Report tables: numbers line up with their headings.',
+    ],
+    removed: [
+      'Attendance page: the Rules and Holidays cards (set in HR settings and HR → Holidays) and the discipline / team tables (now in Attendance report).',
+    ],
+  },
+  {
     version: '0.66',
     date: '2026-12-12',
     title: 'Meetings & webinar registrations, report menu, Magic of Gratitude follow-up',
