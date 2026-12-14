@@ -568,7 +568,8 @@ async function sync(db: Db, id: string, days = 0) {
     const c = await cfgOf(db, a.tenant_id)
     const d = await readAccount(db, c, a, since)
     // a deeper read keeps the posts of the last N days (and any without a date)
-    const posts = (d.posts_list || []).filter((p) => p && p.key && (!since || !p.at || p.at >= since))
+    // one row per post (a source can list the same post twice)
+    const posts = [...new Map((d.posts_list || []).filter((p) => p && p.key && (!since || !p.at || p.at >= since)).map((p) => [String(p.key).slice(0, 200), p] as const)).values()]
     const now = Date.now() / 1000
     const recent = posts.filter((p) => !p.at || p.at > now - 60 * 86400).slice(0, 12)
     const vs = recent.map((p) => p.views).filter((x): x is number => x != null && x >= 0)
