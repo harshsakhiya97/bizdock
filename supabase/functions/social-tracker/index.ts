@@ -612,7 +612,8 @@ async function sync(db: Db, id: string, days = 0) {
 // ---------- Connect YouTube (Google login, read-only) ----------
 const YT_SCOPES = ['https://www.googleapis.com/auth/youtube.readonly', 'https://www.googleapis.com/auth/yt-analytics.readonly']
 const FB_SCOPES = ['pages_show_list', 'pages_read_engagement', 'pages_read_user_content', 'read_insights', 'business_management']
-const goodBack = (back: string) => /^https:\/\/[^\s"'<>]+$/.test(back) && back.length <= 500
+// where the login sends the person back: the live app (https), or the app running on this computer while testing (http://localhost)
+const goodBack = (back: string) => (/^https:\/\/[^\s"'<>]+$/.test(back) || /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?\/[^\s"'<>]*$/.test(back)) && back.length <= 500
 const randomHex = (n: number) => Array.from(crypto.getRandomValues(new Uint8Array(n)), (b) => b.toString(16).padStart(2, '0')).join('')
 
 async function connectUrl(db: Db, tenant: string, kind: 'youtube' | 'facebook', memberId: string | null, back: string, linkId: string | null) {
