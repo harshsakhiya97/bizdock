@@ -6,20 +6,26 @@
 //   Facebook page: the connected page's token ("Connect Facebook"), else the Meta token, else the public page, else Apify
 //   X, LinkedIn (person / company), Threads: Apify actors
 //   Telegram channel: public t.me/s page · WhatsApp channel: public channel page (followers only)
-// Keys: System Connections → "Social media tracker" (integrations provider 'social_tracker').
+// Keys: BizDock's own Meta app / Google app / YouTube API key are saved once in admin.bizdock.in → System Connections
+// (public.platform_secrets, service role only) and used first; a workspace's own keys in System Connections → "Social media
+// tracker" stay as a fallback. Apify (Threads, X, LinkedIn) is always the workspace's own token.
+// With BizDock's keys the logins come back through bizdock.in/connect/facebook/callback and /connect/google/callback
+// (bizdock.in sends the browser on to …/social-tracker/fb-callback and /google-callback).
+// Instagram: accounts linked to a connected Facebook page are added by Connect Facebook and read with the page's token.
 //
 // Calls:
 //   cron (x-cron-secret): { action: 'sync', id, days? }              read one account now (the 5-minute tick sends these);
 //                                                                   days: also pull every post of the last N days (max 30)
 //   app (signed-in member who can see Reports):
 //     { action: 'add', tenant_id, platform, handle, label?, grp?, mine? }   track an account (then reads it)
-//     { action: 'update', id, label?, grp?, mine?, main? }                  name / section / mine / main (★)
+//     { action: 'update', id, label?, grp?, mine?, main?, goal?, goal_by? }  name / section / mine / main (★) / goal
 //     { action: 'archive', id }                                            stop tracking (the history stays)
-//     { action: 'refresh', id } · { action: 'refresh_all', tenant_id }     read now
+//     { action: 'refresh', id } · { action: 'refresh_all', tenant_id, platforms? }   read now
 //     { action: 'manual', id, day, followers, posts?, views? }             type a reading in (any account)
 //     { action: 'yt_connect' | 'fb_connect', tenant_id, return_to }        → { url } of the Google / Facebook login
 //     { action: 'yt_remove' | 'fb_remove', id }                            forget a connected channel / page
 //     { action: 'link_create', tenant_id, grp?, note?, days? } · { action: 'link_stop', id }
+//     { action: 'setup', tenant_id }  → which sign-ins / keys are ready (youtube, facebook, youtube_key, apify)
 //   anyone with a share link: { action: 'pub_info', token } · { action: 'pub_connect', token, kind: 'youtube'|'facebook', return_to }
 //   GET …/social-tracker/google-callback · GET …/social-tracker/fb-callback   (the logins come back here)
 // A separate function: no other function is changed.
@@ -31,6 +37,9 @@ const SUPABASE_URL = Deno.env.get('SUPABASE_URL')!
 const SELF = `${SUPABASE_URL}/functions/v1/social-tracker`
 const GOOGLE_CB = `${SELF}/google-callback`
 const FB_CB = `${SELF}/fb-callback`
+// BizDock's own apps send the logins back to bizdock.in, which forwards here
+const BIZ_GOOGLE_CB = 'https://bizdock.in/connect/google/callback'
+const BIZ_FB_CB = 'https://bizdock.in/connect/facebook/callback'
 const GRAPH = 'https://graph.facebook.com/v23.0'
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36'
 
@@ -60,6 +69,7 @@ export const PLATFORMS: Record<string, { label: string; hint: string; unit: stri
 type Cfg = {
   youtube_api_key: string; meta_ig_token: string; meta_ig_user_id: string; apify_token: string; apify_on: boolean; apify_every_days: number
   google_client_id: string; google_client_secret: string; fb_app_id: string; fb_app_secret: string; fb_config_id: string
+  google_cb: string; fb_cb: string
   apify_profile_actor: string; apify_profile_actor_backup: string; actors: Record<string, Row>
 }
 async function cfgOf(db: Db, tenant: string): Promise<Cfg> {
@@ -68,11 +78,20 @@ async function cfgOf(db: Db, tenant: string): Promise<Cfg> {
   const s = (k: string) => String(c[k] ?? '').trim()
   let actors: Record<string, Row> = {}
   try { actors = s('actors') ? JSON.parse(s('actors')) : {} } catch { actors = {} }
+  // BizDock's own keys first (admin.bizdock.in → System Connections: Google app, Meta app; public.platform_secrets)
+  const { data: pk } = await db.from('platform_secrets').select('key, value')
+    .in('key', ['GOOGLE_OAUTH_CLIENT_ID', 'GOOGLE_OAUTH_CLIENT_SECRET', 'YOUTUBE_API_KEY', 'META_SOCIAL_APP_ID', 'META_SOCIAL_APP_SECRET', 'META_SOCIAL_CONFIG_ID'])
+  const pf = new Map(((pk ?? []) as { key: string; value: string | null }[]).map((r) => [r.key, String(r.value ?? '').trim()]))
+  const g = (k: string) => pf.get(k) || ''
+  const bizMeta = !!(g('META_SOCIAL_APP_ID') && g('META_SOCIAL_APP_SECRET'))
+  const bizGoogle = !!(g('GOOGLE_OAUTH_CLIENT_ID') && g('GOOGLE_OAUTH_CLIENT_SECRET'))
   return {
-    youtube_api_key: s('youtube_api_key'), meta_ig_token: s('meta_ig_token'), meta_ig_user_id: s('meta_ig_user_id'),
+    youtube_api_key: g('YOUTUBE_API_KEY') || s('youtube_api_key'), meta_ig_token: s('meta_ig_token'), meta_ig_user_id: s('meta_ig_user_id'),
     apify_token: s('apify_token'), apify_on: s('apify_on') !== 'No', apify_every_days: Math.max(1, Math.min(7, Number(s('apify_every_days')) || 2)),
-    google_client_id: s('google_client_id'), google_client_secret: s('google_client_secret'),
-    fb_app_id: s('fb_app_id'), fb_app_secret: s('fb_app_secret'), fb_config_id: s('fb_config_id'),
+    google_client_id: bizGoogle ? g('GOOGLE_OAUTH_CLIENT_ID') : s('google_client_id'), google_client_secret: bizGoogle ? g('GOOGLE_OAUTH_CLIENT_SECRET') : s('google_client_secret'),
+    fb_app_id: bizMeta ? g('META_SOCIAL_APP_ID') : s('fb_app_id'), fb_app_secret: bizMeta ? g('META_SOCIAL_APP_SECRET') : s('fb_app_secret'),
+    fb_config_id: bizMeta ? g('META_SOCIAL_CONFIG_ID') : s('fb_config_id'),
+    google_cb: bizGoogle ? BIZ_GOOGLE_CB : GOOGLE_CB, fb_cb: bizMeta ? BIZ_FB_CB : FB_CB,
     apify_profile_actor: s('apify_profile_actor') || 'dami_studio~instagram-profile-scraper',
     apify_profile_actor_backup: s('apify_profile_actor_backup') || 'apify~instagram-profile-scraper',
     actors,
@@ -124,6 +143,29 @@ function findStr(o: unknown, keys: string[]): string {
     if (typeof v === 'string' && v.trim()) return v.trim()
   }
   return ''
+}
+// an account's picture in whatever an Apify actor returns: a real image address only (not a photo page or a post)
+const PIC_KEYS = ['profilePicUrlHD', 'profilePicture', 'profile_picture', 'profilePicUrl', 'profile_pic_url_hd', 'profile_pic_url', 'profilePictureUrl', 'profile_picture_url',
+  'profileImageUrl', 'profile_image_url_https', 'profile_image_url', 'avatarUrl', 'avatar', 'logoUrl', 'logo_url', 'logo', 'companyLogo', 'company_logo', 'hd_profile_pic_versions', 'picture', 'image']
+const isImg = (u: string) => /^https:\/\//i.test(u) && !/facebook\.com\/(photo|[^?#]*\/photos)/i.test(u) && !/\/(posts?|reel|p|status)\//i.test(u)
+function picOf(o: unknown, depth = 3): string {
+  if (!o || typeof o !== 'object' || depth < 0) return ''
+  const one = (v: unknown): string => {
+    if (typeof v === 'string') return isImg(v.trim()) ? v.trim() : ''
+    if (Array.isArray(v)) { for (const x of v) { const u = one(x); if (u) return u } return '' }
+    if (v && typeof v === 'object') return one((v as Row).url) || one((v as Row).src) || one((v as Row).image) || one((v as Row).uri)
+    return ''
+  }
+  for (const k of PIC_KEYS) { const u = one((o as Row)[k]); if (u) return u }
+  for (const k of ['author', 'user', 'owner', 'basic_info', 'profile', 'company', 'data']) { const u = picOf((o as Row)[k], depth - 1); if (u) return u }
+  return ''
+}
+/** text safe to save: no null characters, no half emoji (a lone surrogate) */
+function clean<T>(v: T): T {
+  if (typeof v === 'string') return v.replace(/\u0000/g, '').replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '') as T
+  if (Array.isArray(v)) return v.map(clean) as T
+  if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v as Row).map(([k, x]) => [k, clean(x)])) as T
+  return v
 }
 const tsOf = (v: unknown): number => {
   if (v == null || v === '') return 0
@@ -223,8 +265,8 @@ const fill = (v: unknown, a: Acc): unknown =>
     ? v.replace(/\{handle\}/g, a.handle).replace(/\{url\}/g, a.url || '')
     : Array.isArray(v) ? v.map((x) => fill(x, a)) : v && typeof v === 'object' ? Object.fromEntries(Object.entries(v as Row).map(([k, x]) => [k, fill(x, a)])) : v
 async function apify(c: Cfg, actor: string, input: unknown, sec = 110): Promise<Row[]> {
-  if (!c.apify_on) throw new Stop('Apify is switched off (System Connections → Social media tracker).')
-  if (!c.apify_token) throw new Stop('Apify token is not set (System Connections → Social media tracker).')
+  if (!c.apify_on) throw new Stop('Apify is switched off for this workspace.')
+  if (!c.apify_token) throw new Stop('Apify is not connected (System Connections → Apify).')
   let r: Response
   try {
     r = await fetch(`https://api.apify.com/v2/acts/${actor}/run-sync-get-dataset-items?clean=true&timeout=${sec - 10}`, {
@@ -253,38 +295,58 @@ async function graph(path: string, token: string): Promise<Row> {
   if (!r.ok || err) { const e = new Error(err?.message || `Meta error ${r.status}`) as Error & { code?: number }; e.code = err?.code; throw e }
   return j
 }
+// one Instagram account through Meta's Graph API: `viewer` is an Instagram business account id with its token.
+// handle = null: the viewer's own account (exact numbers); a handle: another business / creator account (Business Discovery)
+async function igGraph(viewer: string, token: string, handle: string | null, since: number): Promise<Read | null> {
+  const fields = 'username,name,biography,profile_picture_url,followers_count,follows_count,media_count'
+  const media = 'id,caption,like_count,comments_count,view_count,timestamp,permalink,media_type,media_product_type'
+  const wrap = (inner: string) => handle ? `${encodeURIComponent(viewer)}?fields=business_discovery.username(${handle}){${inner}}` : `${encodeURIComponent(viewer)}?fields=${inner}`
+  const pick = (j: Row) => (handle ? (j.business_discovery as Row | undefined) : j)
+  const b = pick(await graph(wrap(`${fields},media.limit(24){${media}}`), token))
+  if (!b || b.followers_count == null) return null
+  const media0 = (((b.media as Row | undefined)?.data as Row[] | undefined) ?? [])
+  // deeper read: next pages of posts until older than `since` (at most 6 pages)
+  let after = String((((b.media as Row | undefined)?.paging as Row | undefined)?.cursors as Row | undefined)?.after || '')
+  for (let i = 0; since && after && i < 6 && media0.length && tsOf(media0[media0.length - 1].timestamp) > since; i++) {
+    try {
+      const m = pick(await graph(wrap(`media.after(${after}).limit(50){${media}}`), token))?.media as Row | undefined
+      const d = ((m?.data as Row[] | undefined) ?? [])
+      if (!d.length) break
+      media0.push(...d)
+      after = String(((m?.paging as Row | undefined)?.cursors as Row | undefined)?.after || '')
+    } catch { break }
+  }
+  const posts = media0.map((m) => {
+    const sc = (String(m.permalink || '').match(/\/(?:reels?|p)\/([A-Za-z0-9_-]+)/) || [])[1] || String(m.id)
+    return { key: sc, url: String(m.permalink || ''), text: String(m.caption || '').replace(/\s+/g, ' ').slice(0, 600), at: tsOf(m.timestamp), views: num(m.view_count), likes: num(m.like_count), comments: num(m.comments_count), shares: null }
+  })
+  return {
+    followers: num(b.followers_count), following: num(b.follows_count), posts: num(b.media_count), source: handle ? 'meta' : 'meta-connected',
+    profile: { name: b.name || '', pic: b.profile_picture_url || '', bio: String(b.biography || '').slice(0, 300) }, posts_list: posts,
+  }
+}
 async function fetchInstagram(db: Db, c: Cfg, a: Acc, since = 0): Promise<Read> {
+  // 1. Instagram accounts linked to the workspace's connected Facebook pages (Connect Facebook)
+  const { data: conns } = await db.from('social_fb_pages').select('ig_id, ig_username, secret_id').eq('tenant_id', a.tenant_id).eq('status', 'active').not('ig_id', 'is', null)
+  const list = (conns ?? []) as { ig_id: string; ig_username: string | null; secret_id: string | null }[]
+  const own = list.find((x) => (x.ig_username || '').toLowerCase() === a.handle.toLowerCase())
+  if (own) {
+    const tok = await secretGet(db, own.secret_id)
+    if (tok) { try { const r = await igGraph(own.ig_id, tok, null, since); if (r) return r } catch { /* other ways below */ } }
+  }
+  // 2. any other business / creator account: Business Discovery through a connected Instagram account
+  for (const v of list.filter((x) => x !== own).slice(0, 2)) {
+    const tok = await secretGet(db, v.secret_id)
+    if (!tok) continue
+    try { const r = await igGraph(v.ig_id, tok, a.handle, since); if (r) return r } catch { /* next */ }
+  }
+  // 3. a Meta token typed in System Connections (older setup)
   if (c.meta_ig_token && c.meta_ig_user_id) {
     try {
-      const fields = 'username,name,biography,profile_picture_url,followers_count,follows_count,media_count'
-      const media = 'id,caption,like_count,comments_count,view_count,timestamp,permalink,media_type,media_product_type'
-      const j = await graph(`${encodeURIComponent(c.meta_ig_user_id)}?fields=business_discovery.username(${a.handle}){${fields},media.limit(24){${media}}}`, c.meta_ig_token)
-      const b = j.business_discovery as Row | undefined
-      if (b) {
-        const media0 = (((b.media as Row | undefined)?.data as Row[] | undefined) ?? [])
-        // deeper read: next pages of posts until older than `since` (at most 6 pages)
-        let after = String((((b.media as Row | undefined)?.paging as Row | undefined)?.cursors as Row | undefined)?.after || '')
-        for (let i = 0; since && after && i < 6 && media0.length && tsOf(media0[media0.length - 1].timestamp) > since; i++) {
-          try {
-            const n = await graph(`${encodeURIComponent(c.meta_ig_user_id)}?fields=business_discovery.username(${a.handle}){media.after(${after}).limit(50){${media}}}`, c.meta_ig_token)
-            const m = (n.business_discovery as Row | undefined)?.media as Row | undefined
-            const d = ((m?.data as Row[] | undefined) ?? [])
-            if (!d.length) break
-            media0.push(...d)
-            after = String(((m?.paging as Row | undefined)?.cursors as Row | undefined)?.after || '')
-          } catch { break }
-        }
-        const posts = media0.map((m) => {
-          const sc = (String(m.permalink || '').match(/\/(?:reels?|p)\/([A-Za-z0-9_-]+)/) || [])[1] || String(m.id)
-          return { key: sc, url: String(m.permalink || ''), text: String(m.caption || '').replace(/\s+/g, ' ').slice(0, 600), at: tsOf(m.timestamp), views: num(m.view_count), likes: num(m.like_count), comments: num(m.comments_count), shares: null }
-        })
-        return {
-          followers: num(b.followers_count), following: num(b.follows_count), posts: num(b.media_count), source: 'meta',
-          profile: { name: b.name || '', pic: b.profile_picture_url || '', bio: String(b.biography || '').slice(0, 300) }, posts_list: posts,
-        }
-      }
+      const r = await igGraph(c.meta_ig_user_id, c.meta_ig_token, a.handle, since)
+      if (r) return r
     } catch (e) {
-      if ((e as { code?: number }).code === 190) throw new Stop('The Meta (Instagram) token has expired or is not valid. Update it in System Connections → Social media tracker.')
+      if ((e as { code?: number }).code === 190 && !list.length) throw new Stop('The Meta (Instagram) token has expired or is not valid. Connect Facebook again on the Instagram page.')
       // personal account or Meta's limit: Apify below
     }
   }
@@ -304,7 +366,7 @@ async function fetchInstagram(db: Db, c: Cfg, a: Acc, since = 0): Promise<Read> 
   }
 }
 async function yt(c: Cfg, q: string) {
-  if (!c.youtube_api_key) throw new Stop('YouTube API key is not set (System Connections → Social media tracker).')
+  if (!c.youtube_api_key) throw new Stop('YouTube API key is not set (BizDock: admin.bizdock.in → System Connections → Google app).')
   const r = await fetch(`https://www.googleapis.com/youtube/v3/${q}${q.includes('?') ? '&' : '?'}key=${encodeURIComponent(c.youtube_api_key)}`, { signal: AbortSignal.timeout(30000) })
   const j = (await r.json().catch(() => ({}))) as Row
   if (!r.ok) {
@@ -463,7 +525,8 @@ async function fetchApify(c: Cfg, a: Acc, since = 0): Promise<Read> {
     followers, following: findNum(src, FOLLOWING_KEYS), posts: findNum(src, POSTS_KEYS), source: 'apify',
     profile: {
       name: findStr(src, ['name', 'title', 'fullName', 'full_name', 'author.name', 'basic_info.fullname', 'user.name', 'pageName']) || [findStr(src, ['author.first_name']), findStr(src, ['author.last_name'])].filter(Boolean).join(' '),
-      pic: findStr(src, ['profilePicture', 'profile_picture', 'profilePicUrl', 'author.profilePicture', 'author.profile_picture', 'basic_info.profile_picture_url', 'logo', 'profilePhoto']),
+      // a Facebook page read by Apify gives a photo page, not the image: the page's own public picture instead
+      pic: picOf(prof) || picOf(list[0]) || (a.platform === 'facebook' ? `https://graph.facebook.com/${encodeURIComponent(a.handle)}/picture?type=large` : ''),
       bio: findStr(src, ['description', 'bio', 'headline', 'author.description', 'basic_info.headline', 'intro', 'about']).slice(0, 300),
     },
     extra: pageLikes != null ? { page_likes: pageLikes } : null,
@@ -566,7 +629,8 @@ async function sync(db: Db, id: string, days = 0) {
   await db.from('social_accounts').update({ status: 'running', queued_at: new Date().toISOString() }).eq('id', a.id)
   try {
     const c = await cfgOf(db, a.tenant_id)
-    const d = await readAccount(db, c, a, since)
+    // fetched text can hold half an emoji (cut by .slice) or a null character, which the database refuses as JSON
+    const d = clean(await readAccount(db, c, a, since))
     // a deeper read keeps the posts of the last N days (and any without a date)
     // one row per post (a source can list the same post twice)
     const posts = [...new Map((d.posts_list || []).filter((p) => p && p.key && (!since || !p.at || p.at >= since)).map((p) => [String(p.key).slice(0, 200), p] as const)).values()]
@@ -611,7 +675,7 @@ async function sync(db: Db, id: string, days = 0) {
 
 // ---------- Connect YouTube (Google login, read-only) ----------
 const YT_SCOPES = ['https://www.googleapis.com/auth/youtube.readonly', 'https://www.googleapis.com/auth/yt-analytics.readonly']
-const FB_SCOPES = ['pages_show_list', 'pages_read_engagement', 'pages_read_user_content', 'read_insights', 'business_management']
+const FB_SCOPES = ['pages_show_list', 'pages_read_engagement', 'pages_read_user_content', 'read_insights', 'business_management', 'instagram_basic', 'instagram_manage_insights']
 // where the login sends the person back: the live app (https), or the app running on this computer while testing (http://localhost)
 const goodBack = (back: string) => (/^https:\/\/[^\s"'<>]+$/.test(back) || /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?\/[^\s"'<>]*$/.test(back)) && back.length <= 500
 const randomHex = (n: number) => Array.from(crypto.getRandomValues(new Uint8Array(n)), (b) => b.toString(16).padStart(2, '0')).join('')
@@ -621,17 +685,17 @@ async function connectUrl(db: Db, tenant: string, kind: 'youtube' | 'facebook', 
   if (!goodBack(back)) throw new Stop('Bad return address.')
   const state = randomHex(24)
   if (kind === 'youtube') {
-    if (!c.google_client_id || !c.google_client_secret) throw new Stop('Google sign-in is not set up yet (System Connections → Social media tracker: Google OAuth Client ID and Secret).')
+    if (!c.google_client_id || !c.google_client_secret) throw new Stop('Google sign-in is not set up yet (BizDock: admin.bizdock.in → System Connections → Google app).')
     await db.from('social_oauth_states').insert({ state, tenant_id: tenant, kind, member_id: memberId, link_id: linkId, return_to: back })
     return `https://accounts.google.com/o/oauth2/v2/auth?${new URLSearchParams({
-      client_id: c.google_client_id, redirect_uri: GOOGLE_CB, response_type: 'code', scope: YT_SCOPES.join(' '), access_type: 'offline',
+      client_id: c.google_client_id, redirect_uri: c.google_cb, response_type: 'code', scope: YT_SCOPES.join(' '), access_type: 'offline',
       prompt: 'consent select_account', include_granted_scopes: 'false', state,
     })}`
   }
-  if (!c.fb_app_id || !c.fb_app_secret) throw new Stop('Facebook connect is not set up yet (System Connections → Social media tracker: Meta App ID and App Secret).')
+  if (!c.fb_app_id || !c.fb_app_secret) throw new Stop('Facebook connect is not set up yet (BizDock: admin.bizdock.in → System Connections → Meta app).')
   await db.from('social_oauth_states').insert({ state, tenant_id: tenant, kind, member_id: memberId, link_id: linkId, return_to: back })
   return `https://www.facebook.com/v23.0/dialog/oauth?${new URLSearchParams({
-    client_id: c.fb_app_id, redirect_uri: FB_CB, state, response_type: 'code',
+    client_id: c.fb_app_id, redirect_uri: c.fb_cb, state, response_type: 'code',
     ...(c.fb_config_id ? { config_id: c.fb_config_id, override_default_response_type: 'true' } : { scope: FB_SCOPES.join(',') }),
   })}`
 }
@@ -670,7 +734,7 @@ async function googleCallback(db: Db, url: URL) {
     const c = await cfgOf(db, row.tenant_id)
     const r = await fetch('https://oauth2.googleapis.com/token', {
       method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({ client_id: c.google_client_id, client_secret: c.google_client_secret, grant_type: 'authorization_code', code: url.searchParams.get('code') || '', redirect_uri: GOOGLE_CB }),
+      body: new URLSearchParams({ client_id: c.google_client_id, client_secret: c.google_client_secret, grant_type: 'authorization_code', code: url.searchParams.get('code') || '', redirect_uri: c.google_cb }),
       signal: AbortSignal.timeout(30000),
     })
     const t = (await r.json().catch(() => ({}))) as Row
@@ -721,7 +785,7 @@ async function fbCallback(db: Db, url: URL) {
   if (url.searchParams.get('error')) return back(row.return_to, { fb: 'cancelled' })
   try {
     const c = await cfgOf(db, row.tenant_id)
-    const t1 = await graph(`oauth/access_token?${new URLSearchParams({ client_id: c.fb_app_id, client_secret: c.fb_app_secret, redirect_uri: FB_CB, code: url.searchParams.get('code') || '' })}`, '')
+    const t1 = await graph(`oauth/access_token?${new URLSearchParams({ client_id: c.fb_app_id, client_secret: c.fb_app_secret, redirect_uri: c.fb_cb, code: url.searchParams.get('code') || '' })}`, '')
     const t2 = await graph(`oauth/access_token?${new URLSearchParams({ grant_type: 'fb_exchange_token', client_id: c.fb_app_id, client_secret: c.fb_app_secret, fb_exchange_token: String(t1.access_token) })}`, '').catch(() => t1)
     const userTok = String(t2.access_token || t1.access_token)
     const me = await graph('me?fields=name', userTok).catch(() => ({} as Row))
@@ -735,6 +799,7 @@ async function fbCallback(db: Db, url: URL) {
     }
     const link = await linkGrp(db, row.link_id)
     let added = 0
+    let igs = 0
     const toRead: string[] = []
     for (const p of pages) {
       if (!p.access_token) continue
@@ -744,6 +809,26 @@ async function fbCallback(db: Db, url: URL) {
       const vals = { name: p.name || null, username: p.username || null, pic, secret_id: sid, connected_by: (me.name as string) || null, ig_id: ((p.instagram_business_account as Row | undefined)?.id as string) || null, status: 'active' }
       if (old) await db.from('social_fb_pages').update(vals).eq('id', (old as { id: string }).id)
       else await db.from('social_fb_pages').insert({ tenant_id: row.tenant_id, page_id: String(p.id), ...vals })
+      // the page's linked Instagram professional account: remembered, and tracked on the Instagram page
+      if (vals.ig_id) {
+        const ig = await graph(`${vals.ig_id}?fields=username,name`, String(p.access_token)).catch(() => null)
+        const u = String(ig?.username || '').toLowerCase()
+        if (u) {
+          igs++
+          await db.from('social_fb_pages').update({ ig_username: u }).eq('tenant_id', row.tenant_id).eq('page_id', String(p.id))
+          const { data: exi } = await db.from('social_accounts').select('id, grp').eq('tenant_id', row.tenant_id).eq('platform', 'instagram').is('archived_at', null).ilike('handle', u).limit(1).maybeSingle()
+          if (exi) {
+            if (link?.grp && !(exi as { grp: string | null }).grp) await db.from('social_accounts').update({ grp: link.grp }).eq('id', (exi as { id: string }).id)
+            toRead.push((exi as { id: string }).id)
+          } else {
+            const { data: ni } = await db.from('social_accounts').insert({
+              tenant_id: row.tenant_id, platform: 'instagram', handle: u, url: `https://www.instagram.com/${u}/`,
+              label: (ig?.name as string) || null, mine: !link, grp: link?.grp ?? null, created_by: row.member_id,
+            }).select('id').single()
+            if (ni) { toRead.push((ni as { id: string }).id); added++ }
+          }
+        }
+      }
       const { data: ex } = await db.from('social_accounts').select('id, grp').eq('tenant_id', row.tenant_id).eq('platform', 'facebook').is('archived_at', null)
         .or(`handle.eq.${p.id},handle.ilike.${String(p.username || '-')}`).limit(1).maybeSingle()
       if (ex) {
@@ -759,7 +844,7 @@ async function fbCallback(db: Db, url: URL) {
       }
     }
     await queue(db, toRead)
-    return back(row.return_to, { fb: 'ok', pages: String(pages.length), added: String(added) })
+    return back(row.return_to, { fb: 'ok', pages: String(pages.length), added: String(added), igs: String(igs) })
   } catch (e) {
     return page('Could not connect Facebook', (e as Error).message || 'Something went wrong.')
   }
@@ -859,6 +944,8 @@ Deno.serve(async (req) => {
       if (b.mine !== undefined) patch.mine = !!b.mine
       if (b.main !== undefined) patch.main = !!b.main
       if (b.url !== undefined) patch.url = str(b.url, 500) || null
+      if (b.goal !== undefined) patch.goal = num(b.goal) && num(b.goal)! > 0 ? Math.round(num(b.goal)!) : null
+      if (b.goal_by !== undefined) patch.goal_by = /^\d{4}-\d{2}-\d{2}$/.test(String(b.goal_by ?? '')) ? String(b.goal_by) : null
       const { error } = await admin.from('social_accounts').update(patch).eq('id', accId)
       if (error) return fail(error.message)
       return json({ ok: true })
@@ -877,7 +964,11 @@ Deno.serve(async (req) => {
       return json({ ok: true })
     }
     if (action === 'refresh_all') {
-      const { data } = await admin.from('social_accounts').select('id').eq('tenant_id', tenant).is('archived_at', null).neq('platform', 'manual').not('status', 'in', '(queued,running)')
+      let q = admin.from('social_accounts').select('id').eq('tenant_id', tenant).is('archived_at', null).neq('platform', 'manual').not('status', 'in', '(queued,running)')
+      // one platform's page: only its accounts
+      const only = Array.isArray(b.platforms) ? (b.platforms as unknown[]).map(String).filter((x) => PLATFORMS[x]) : []
+      if (only.length) q = q.in('platform', only)
+      const { data } = await q
       const ids = ((data ?? []) as { id: string }[]).map((x) => x.id)
       await queue(admin, ids)
       return json({ queued: ids.length })
@@ -894,12 +985,37 @@ Deno.serve(async (req) => {
       await admin.from('social_accounts').update({ status: 'ok', error: null }).eq('id', accId).eq('platform', 'manual')
       return json({ ok: true })
     }
+    if (action === 'setup') {
+      const c = await cfgOf(admin, tenant)
+      return json({
+        youtube: !!(c.google_client_id && c.google_client_secret), facebook: !!(c.fb_app_id && c.fb_app_secret),
+        youtube_key: !!c.youtube_api_key, apify: !!c.apify_token && c.apify_on,
+      })
+    }
     if (action === 'yt_connect' || action === 'fb_connect') {
       return json({ url: await connectUrl(admin, tenant, action === 'yt_connect' ? 'youtube' : 'facebook', memberId, String(b.return_to ?? ''), null) })
     }
     if (action === 'yt_remove' || action === 'fb_remove') {
-      // the connection stops (status removed); the channel / page stays tracked with the public numbers
-      await admin.from(action === 'yt_remove' ? 'social_yt_channels' : 'social_fb_pages').update({ status: 'removed', secret_id: null }).eq('id', accId)
+      // the connection stops (status removed), and its accounts stop being tracked (archived: their history stays)
+      const now = new Date().toISOString()
+      if (action === 'yt_remove') {
+        const { data } = await admin.from('social_yt_channels').select('channel_id, handle').eq('id', accId).maybeSingle()
+        const ch = data as { channel_id: string; handle: string | null } | null
+        await admin.from('social_yt_channels').update({ status: 'removed', secret_id: null }).eq('id', accId)
+        if (ch) {
+          await admin.from('social_accounts').update({ archived_at: now, status: 'ok' }).eq('tenant_id', tenant).eq('platform', 'youtube').is('archived_at', null)
+            .or(`handle.eq.${ch.channel_id}${ch.handle ? `,handle.ilike.${ch.handle}` : ''}`)
+        }
+      } else {
+        const { data } = await admin.from('social_fb_pages').select('page_id, username, ig_username').eq('id', accId).maybeSingle()
+        const pg = data as { page_id: string; username: string | null; ig_username: string | null } | null
+        await admin.from('social_fb_pages').update({ status: 'removed', secret_id: null }).eq('id', accId)
+        if (pg) {
+          await admin.from('social_accounts').update({ archived_at: now, status: 'ok' }).eq('tenant_id', tenant).eq('platform', 'facebook').is('archived_at', null)
+            .or(`handle.eq.${pg.page_id}${pg.username ? `,handle.ilike.${pg.username}` : ''}`)
+          if (pg.ig_username) await admin.from('social_accounts').update({ archived_at: now, status: 'ok' }).eq('tenant_id', tenant).eq('platform', 'instagram').is('archived_at', null).ilike('handle', pg.ig_username)
+        }
+      }
       return json({ ok: true })
     }
     if (action === 'link_create') {

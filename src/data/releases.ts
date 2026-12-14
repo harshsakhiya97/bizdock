@@ -13,6 +13,24 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.68',
+    date: '2026-12-14',
+    title: 'Social Media Tracker, checkout summary to team leads, Dashboards for leads',
+    summary: 'One Social Media Tracker with a tab per platform and sign-in to connect accounts, checkout summaries go to the team lead, and only the Owner, Tech Support and team leads see Dashboards.',
+    new: [
+      'Social Media Tracker: one side-menu item with tabs for All, YouTube, Instagram, Facebook, Threads, LinkedIn, Telegram, WhatsApp Channel and Twitter (X).',
+      'All tab: totals, every platform and account, top posts, accounts that need attention, and month by month.',
+      'Each platform: account pills and Add account (sign in with Google / Facebook in a popup, or a public link), followers day by day, views, best and weakest posts, a goal, refresh for one account, and remove an account (with confirmation).',
+      'Access Control: one Social Media Tracker row with a tick for each platform tab.',
+      'System Connections: Apify card (token only) for Threads, LinkedIn and Twitter (X).',
+    ],
+    improved: [
+      'Checkout summary: a member’s report goes to their team lead, a team lead’s to Dr. Amiett Kumar; a member whose team has no lead sends none.',
+      'Dashboards: only the Owner, Tech Support and team leads see it; members open on My Day.',
+      'Account names and pictures are read automatically and kept up to date.',
+    ],
+  },
+  {
     version: '0.67',
     date: '2026-12-14',
     title: 'Tasks feedback, access per business, HR & Payroll',
