@@ -2,18 +2,20 @@ import { supabase } from '@/lib/supabase'
 
 /** BizDock's own Google app (Google Ads): its keys are saved here (admin) and read by the google-oauth and google-ads functions */
 // (no developer token: Google ended them in September 2026; API access follows the Cloud project's level)
-export type GoogleKey = 'GOOGLE_OAUTH_CLIENT_ID' | 'GOOGLE_OAUTH_CLIENT_SECRET'
+export type GoogleKey = 'GOOGLE_OAUTH_CLIENT_ID' | 'GOOGLE_OAUTH_CLIENT_SECRET' | 'YOUTUBE_API_KEY'
 export type GoogleKeyStatus = { key: GoogleKey; is_set: boolean; preview: string | null; updated_at: string | null }
 export type GoogleConnection = { tenant_name: string; google_email: string | null; accounts: number; status: string; last_error: string | null; connected_at: string }
 
 /** what goes into the OAuth client's Authorized redirect URIs: on bizdock.in, forwarded to the google-oauth function by
  *  site-api/ (npm run deploy:api) */
 export const GOOGLE_REDIRECT_URL = 'https://bizdock.in/api/google-oauth.php'
+/** the Social Media Tracker's Sign in with Google (YouTube) comes back here (bizdock.in .htaccess → social-tracker) */
+export const YOUTUBE_REDIRECT_URL = 'https://bizdock.in/connect/google/callback'
 
 export async function googleAppStatus() {
   const { data, error } = await supabase.rpc('admin_platform_secrets')
   if (error) throw new Error(error.message)
-  return ((data ?? []) as GoogleKeyStatus[]).filter((k) => k.key === 'GOOGLE_OAUTH_CLIENT_ID' || k.key === 'GOOGLE_OAUTH_CLIENT_SECRET')
+  return ((data ?? []) as GoogleKeyStatus[]).filter((k) => k.key === 'GOOGLE_OAUTH_CLIENT_ID' || k.key === 'GOOGLE_OAUTH_CLIENT_SECRET' || k.key === 'YOUTUBE_API_KEY')
 }
 
 /** saves the filled-in keys (an empty one keeps what's saved) */

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
-import { CircleAlert, Mail, Megaphone, Pause, Play, PlugZap, RefreshCw, Settings, Trash2, Video } from 'lucide-react'
+import { CircleAlert, Mail, Megaphone, Pause, Play, PlugZap, RefreshCw, Settings, Share2, Trash2, Video } from 'lucide-react'
 import { Act, Acts } from '@/components/Acts'
 import { Modal } from '@/components/Modal'
 import { ConfirmModal, PageHead } from '@/components/ui'
@@ -9,6 +9,8 @@ import { EmailAccountDrawer } from './EmailAccountDrawer'
 import { providerOf } from './mailProviders'
 import { ZoomAppDrawer } from './ZoomAppDrawer'
 import { GoogleAppDrawer } from './GoogleAppDrawer'
+import { MetaAppDrawer } from './MetaAppDrawer'
+import { metaAppStatus, type MetaKeyStatus } from './metaApp'
 import { googleAppStatus, googleConnections, type GoogleConnection, type GoogleKeyStatus } from './googleApp'
 import { zoomAppStatus, zoomConnections, type SecretStatus, type ZoomConnection } from './zoomApp'
 
@@ -16,6 +18,7 @@ import { zoomAppStatus, zoomConnections, type SecretStatus, type ZoomConnection 
 const GOOGLE_USES: [string, string][] = [
   ['Google Ads', 'spend, campaigns and results (read only)'],
   ['Google Drive', 'the Drive page, Zoom recordings saved into it'],
+  ['YouTube', 'Social Media Tracker: Sign in with Google (exact subscribers) and public channels'],
 ]
 
 /** BizDock admin → System Connections: the platform's own services. For now: Email (cPanel mailboxes). */
@@ -46,6 +49,13 @@ export function ConnectionsPage() {
     googleConnections().then(setGConns, () => undefined)
   }, [])
   useEffect(loadGoogle, [loadGoogle])
+  // Meta app: BizDock's own Meta app (every client's Social Media Tracker → Continue with Facebook)
+  const [mKeys, setMKeys] = useState<MetaKeyStatus[]>([])
+  const [mOpen, setMOpen] = useState(false)
+  const loadMeta = useCallback(() => {
+    metaAppStatus().then(setMKeys, () => undefined)
+  }, [])
+  useEffect(loadMeta, [loadMeta])
 
   const load = useCallback(() => {
     listAccounts().then(setRows, (e: Error) => setNotice({ error: e.message }))
@@ -93,7 +103,9 @@ export function ConnectionsPage() {
 
   const count = rows?.length ?? 0
   const zoomReady = zoomKeys.length > 0 && zoomKeys.every((k) => k.is_set)
-  const gReady = gKeys.length > 0 && gKeys.every((k) => k.is_set)
+  // the YouTube API key is optional: ready = the OAuth client
+  const gReady = gKeys.filter((k) => k.key !== 'YOUTUBE_API_KEY').length > 0 && gKeys.filter((k) => k.key !== 'YOUTUBE_API_KEY').every((k) => k.is_set)
+  const mReady = ['META_SOCIAL_APP_ID', 'META_SOCIAL_APP_SECRET'].every((k) => mKeys.some((x) => x.key === k && x.is_set))
   const active = (rows ?? []).filter((a) => a.is_enabled).length
   const broken = (rows ?? []).filter((a) => a.is_enabled && a.status === 'error').length
   const lastChecked = (rows ?? []).reduce<string | null>((t, a) => (a.last_synced_at && (!t || a.last_synced_at > t) ? a.last_synced_at : t), null)
@@ -220,7 +232,7 @@ export function ConnectionsPage() {
               </span>
             </div>
           </div>
-          <p className="int-desc">BizDock’s own Google app (Google Cloud project, made with tech@bizdock.in). Every client’s Google connections (Connect Google Ads, Connect Google Drive…) use these keys.</p>
+          <p className="int-desc">BizDock’s own Google app (Google Cloud project, made with tech@bizdock.in). Every client’s Google connections (Connect Google Ads, Connect Google Drive, Sign in with Google for YouTube…) use these keys.</p>
           <div className="int-used">
             <span>Used for</span> clients connect in one click:
             <ul className="int-used-list">
@@ -254,7 +266,49 @@ export function ConnectionsPage() {
             </button>
           </div>
         </section>
+
+        <section className="card int-card">
+          <div className="int-top">
+            <div className="int-icon" style={{ ['--c' as string]: '#1877f2' }}>
+              <Share2 size={20} />
+            </div>
+            <div className="int-title">
+              <b>Meta app</b>
+              <span className={cn('badge', mReady ? 'badge-success' : mKeys.some((k) => k.is_set) ? 'badge-danger' : 'badge-muted')}>
+                {mReady ? 'Keys saved' : mKeys.some((k) => k.is_set) ? 'Keys missing' : 'Not set up'}
+              </span>
+            </div>
+          </div>
+          <p className="int-desc">BizDock’s own Meta app (Facebook Login for Business). Every client’s Social Media Tracker → Continue with Facebook uses these keys.</p>
+          <div className="int-used">
+            <span>Used for</span> clients connect in one click:
+            <ul className="int-used-list">
+              <li>
+                <b>Facebook pages</b> · followers, posts and post views
+              </li>
+              <li>
+                <b>Instagram</b> · accounts linked to those pages: exact followers and post insights
+              </li>
+            </ul>
+          </div>
+          <div className="int-foot">
+            <span className="muted small">{mReady ? `Keys saved ${ago(mKeys.filter((k) => k.is_set).map((k) => k.updated_at ?? '').sort().pop() ?? null)}` : 'Paste the Meta app’s keys once'}</span>
+            <button type="button" className="btn btn-sm btn-primary" onClick={() => setMOpen(true)}>
+              <PlugZap size={14} /> {mReady ? 'Settings' : 'Set up'}
+            </button>
+          </div>
+        </section>
       </div>
+
+      <MetaAppDrawer
+        open={mOpen}
+        status={mKeys}
+        onClose={() => setMOpen(false)}
+        onSaved={(msg) => {
+          setNotice({ ok: msg })
+          loadMeta()
+        }}
+      />
 
       {listOpen && rows && rows.length > 0 && (
         <Modal open onClose={() => setListOpen(false)} width={680} title={`Email · ${count} mailbox${count === 1 ? '' : 'es'}`}>

@@ -4,7 +4,7 @@ import { Drawer } from '@/components/Drawer'
 import { Label, PasswordInput, TextInput } from '@/components/Field'
 import { FormPromptTabs, PromptBox } from './PromptBox'
 import { CopyUrl } from './ZoomAppDrawer'
-import { GOOGLE_APP_PROMPT, GOOGLE_REDIRECT_URL, saveGoogleApp, type GoogleKey, type GoogleKeyStatus } from './googleApp'
+import { GOOGLE_APP_PROMPT, GOOGLE_REDIRECT_URL, YOUTUBE_REDIRECT_URL, saveGoogleApp, type GoogleKey, type GoogleKeyStatus } from './googleApp'
 
 const TABS = [
   ['keys', 'Keys'],
@@ -24,7 +24,7 @@ export function GoogleAppDrawer({
   onSaved: (msg: string) => void
 }) {
   const [tab, setTab] = useState<'keys' | 'steps'>('keys')
-  const [f, setF] = useState<Record<GoogleKey, string>>({ GOOGLE_OAUTH_CLIENT_ID: '', GOOGLE_OAUTH_CLIENT_SECRET: '' })
+  const [f, setF] = useState<Record<GoogleKey, string>>({ GOOGLE_OAUTH_CLIENT_ID: '', GOOGLE_OAUTH_CLIENT_SECRET: '', YOUTUBE_API_KEY: '' })
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const st = (k: GoogleKey) => status.find((s) => s.key === k)
@@ -33,7 +33,7 @@ export function GoogleAppDrawer({
     if (!open) return
     setTab('keys')
     setError(null)
-    setF({ GOOGLE_OAUTH_CLIENT_ID: st('GOOGLE_OAUTH_CLIENT_ID')?.preview ?? '', GOOGLE_OAUTH_CLIENT_SECRET: '' })
+    setF({ GOOGLE_OAUTH_CLIENT_ID: st('GOOGLE_OAUTH_CLIENT_ID')?.preview ?? '', GOOGLE_OAUTH_CLIENT_SECRET: '', YOUTUBE_API_KEY: '' })
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open])
 
@@ -46,7 +46,7 @@ export function GoogleAppDrawer({
     try {
       const id = f.GOOGLE_OAUTH_CLIENT_ID.trim()
       await saveGoogleApp({ ...f, GOOGLE_OAUTH_CLIENT_ID: id && id !== st('GOOGLE_OAUTH_CLIENT_ID')?.preview ? id : '' })
-      onSaved('Google app keys saved. Clients’ Connect Google Ads and Connect Google Drive use them now.')
+      onSaved('Google app keys saved. Clients’ Connect Google Ads, Connect Google Drive and Sign in with Google (YouTube) use them now.')
       onClose()
     } catch (err) {
       setError((err as Error).message)
@@ -62,7 +62,7 @@ export function GoogleAppDrawer({
     <Drawer
       open={open}
       onClose={onClose}
-      title="Google app (Google Ads & Google Drive)"
+      title="Google app (Google Ads, Google Drive & YouTube)"
       footer={
         <>
           <Button variant="outline" onClick={onClose}>
@@ -99,7 +99,18 @@ export function GoogleAppDrawer({
               onChange={(e) => set('GOOGLE_OAUTH_CLIENT_SECRET', e.target.value)}
             />
           </div>
+          <div className="span-2">
+            <Label htmlFor="ga-yt">YouTube API key</Label>
+            <PasswordInput
+              id="ga-yt"
+              autoComplete="new-password"
+              placeholder={saved('YOUTUBE_API_KEY', 'Optional · Credentials → API key (YouTube Data API v3)')}
+              value={f.YOUTUBE_API_KEY}
+              onChange={(e) => set('YOUTUBE_API_KEY', e.target.value)}
+            />
+          </div>
           <CopyUrl label="Authorized redirect URI" url={GOOGLE_REDIRECT_URL} hint="Paste in Google Cloud: Clients → BizDock (Web application) → Authorized redirect URIs." />
+          <CopyUrl label="Authorized redirect URI (YouTube)" url={YOUTUBE_REDIRECT_URL} hint="Add it to the same client too: the Social Media Tracker’s Sign in with Google comes back here." />
         </form>
       ) : (
         <div className="stack">
@@ -112,6 +123,7 @@ export function GoogleAppDrawer({
               <li>OAuth consent screen: External, BizDock, bizdock.in with the privacy policy and terms links, scopes …/auth/adwords and …/auth/drive. Audience: In production (Testing logins expire after 7 days).</li>
               <li>Clients → OAuth client (Web application) with the redirect URI on the Keys tab. Copy the Client ID and Secret into the Keys tab and Save (no developer token).</li>
               <li>Verify bizdock.in in Google Search Console, then submit the consent screen for Google’s verification.</li>
+              <li>YouTube (Social Media Tracker): enable YouTube Data API v3 and YouTube Analytics API, add the scopes …/auth/youtube.readonly and …/auth/yt-analytics.readonly, add the YouTube redirect URI to the client, and make an API key for YouTube Data API v3.</li>
               <li>Until Google verifies the app, clients see an “unverified app” warning (Advanced → Go to BizDock) and only 100 Google logins can connect.</li>
             </ol>
           </div>
