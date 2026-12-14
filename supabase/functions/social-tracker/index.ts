@@ -9,7 +9,8 @@
 // Keys: System Connections → "Social media tracker" (integrations provider 'social_tracker').
 //
 // Calls:
-//   cron (x-cron-secret): { action: 'sync', id }                     read one account now (the 5-minute tick sends these)
+//   cron (x-cron-secret): { action: 'sync', id, days? }              read one account now (the 5-minute tick sends these);
+//                                                                   days: also pull every post of the last N days (max 30)
 //   app (signed-in member who can see Reports):
 //     { action: 'add', tenant_id, platform, handle, label?, grp?, mine? }   track an account (then reads it)
 //     { action: 'update', id, label?, grp?, mine?, main? }                  name / section / mine / main (★)
@@ -252,7 +253,7 @@ async function graph(path: string, token: string): Promise<Row> {
   if (!r.ok || err) { const e = new Error(err?.message || `Meta error ${r.status}`) as Error & { code?: number }; e.code = err?.code; throw e }
   return j
 }
-async function fetchInstagram(db: Db, c: Cfg, a: Acc): Promise<Read> {
+async function fetchInstagram(db: Db, c: Cfg, a: Acc, since = 0): Promise<Read> {
   if (c.meta_ig_token && c.meta_ig_user_id) {
     try {
       const fields = 'username,name,biography,profile_picture_url,followers_count,follows_count,media_count'
@@ -260,7 +261,20 @@ async function fetchInstagram(db: Db, c: Cfg, a: Acc): Promise<Read> {
       const j = await graph(`${encodeURIComponent(c.meta_ig_user_id)}?fields=business_discovery.username(${a.handle}){${fields},media.limit(24){${media}}}`, c.meta_ig_token)
       const b = j.business_discovery as Row | undefined
       if (b) {
-        const posts = (((b.media as Row | undefined)?.data as Row[] | undefined) ?? []).map((m) => {
+        const media0 = (((b.media as Row | undefined)?.data as Row[] | undefined) ?? [])
+        // deeper read: next pages of posts until older than `since` (at most 6 pages)
+        let after = String((((b.media as Row | undefined)?.paging as Row | undefined)?.cursors as Row | undefined)?.after || '')
+        for (let i = 0; since && after && i < 6 && media0.length && tsOf(media0[media0.length - 1].timestamp) > since; i++) {
+          try {
+            const n = await graph(`${encodeURIComponent(c.meta_ig_user_id)}?fields=business_discovery.username(${a.handle}){media.after(${after}).limit(50){${media}}}`, c.meta_ig_token)
+            const m = (n.business_discovery as Row | undefined)?.media as Row | undefined
+            const d = ((m?.data as Row[] | undefined) ?? [])
+            if (!d.length) break
+            media0.push(...d)
+            after = String(((m?.paging as Row | undefined)?.cursors as Row | undefined)?.after || '')
+          } catch { break }
+        }
+        const posts = media0.map((m) => {
           const sc = (String(m.permalink || '').match(/\/(?:reels?|p)\/([A-Za-z0-9_-]+)/) || [])[1] || String(m.id)
           return { key: sc, url: String(m.permalink || ''), text: String(m.caption || '').replace(/\s+/g, ' ').slice(0, 600), at: tsOf(m.timestamp), views: num(m.view_count), likes: num(m.like_count), comments: num(m.comments_count), shares: null }
         })
@@ -344,15 +358,29 @@ async function exactSubs(db: Db, c: Cfg, tenant: string, channelId: string): Pro
     return null
   }
 }
-async function fetchYouTube(db: Db, c: Cfg, a: Acc): Promise<Read> {
+async function fetchYouTube(db: Db, c: Cfg, a: Acc, since = 0): Promise<Read> {
   const ch = await ytChannel(c, a.handle)
   let posts: Post[] = []
   if (ch.uploads) {
-    const pl = await yt(c, `playlistItems?part=contentDetails&maxResults=15&playlistId=${encodeURIComponent(ch.uploads)}`)
-    const ids = ((pl.items as Row[] | undefined) ?? []).map((x) => (x.contentDetails as Row | undefined)?.videoId).filter(Boolean)
-    if (ids.length) {
-      const v = await yt(c, `videos?part=snippet,statistics&id=${ids.join(',')}`)
-      posts = ((v.items as Row[] | undefined) ?? []).map((x) => {
+    // normally the latest 15 videos; a deeper read pages back until older than `since` (at most 6 pages of 50)
+    const items: Row[] = []
+    let pageToken = ''
+    for (let i = 0; i < (since ? 6 : 1); i++) {
+      const pl = await yt(c, `playlistItems?part=contentDetails&maxResults=${since ? 50 : 15}&playlistId=${encodeURIComponent(ch.uploads)}${pageToken ? `&pageToken=${pageToken}` : ''}`)
+      const got = (pl.items as Row[] | undefined) ?? []
+      items.push(...got)
+      pageToken = String(pl.nextPageToken || '')
+      const last = got[got.length - 1]
+      if (!pageToken || !got.length || tsOf((last?.contentDetails as Row | undefined)?.videoPublishedAt) < since) break
+    }
+    const ids = items.map((x) => (x.contentDetails as Row | undefined)?.videoId).filter(Boolean)
+    const vids: Row[] = []
+    for (let i = 0; i < ids.length; i += 50) {
+      const v = await yt(c, `videos?part=snippet,statistics&id=${ids.slice(i, i + 50).join(',')}`)
+      vids.push(...((v.items as Row[] | undefined) ?? []))
+    }
+    if (vids.length) {
+      posts = vids.map((x) => {
         const sn = (x.snippet ?? {}) as Row
         const st = (x.statistics ?? {}) as Row
         return { key: String(x.id), url: `https://www.youtube.com/watch?v=${x.id}`, text: String(sn.title || '').slice(0, 300), at: tsOf(sn.publishedAt), views: num(st.viewCount), likes: num(st.likeCount), comments: num(st.commentCount), shares: null }
@@ -366,14 +394,26 @@ async function fetchYouTube(db: Db, c: Cfg, a: Acc): Promise<Read> {
     profile: { name: ch.title, pic: ch.thumb, bio: '' }, posts_list: posts,
   }
 }
-async function fetchTelegram(a: Acc): Promise<Read> {
+async function fetchTelegram(a: Acc, since = 0): Promise<Read> {
   const html = await getHtml(`https://t.me/s/${encodeURIComponent(a.handle)}`)
   if (!/tgme_channel_info|tgme_widget_message/.test(html)) throw new Stop('This Telegram channel is private or has no public preview.')
   const counters: Record<string, number | null> = {}
   for (const m of html.matchAll(/<span class="counter_value">([^<]+)<\/span>\s*<span class="counter_type">([^<]+)<\/span>/g)) counters[m[2].trim().toLowerCase()] = num(m[1])
   const followers = counters.subscribers ?? counters.subscriber ?? counters.members ?? num((html.match(/([\d.,]+\s*[KMB]?)\s+subscribers/i) || [])[1])
   const posts: Post[] = []
-  for (const block of html.split('tgme_widget_message_wrap').slice(1)) {
+  // deeper read: older pages (?before=<oldest post number>) until older than `since` (at most 15 pages)
+  let pages = [html]
+  if (since) {
+    let page = html
+    for (let i = 0; i < 15; i++) {
+      const nums = [...page.matchAll(/data-post="[^"\/]+\/(\d+)"/g)].map((m) => Number(m[1]))
+      const times = [...page.matchAll(/<time[^>]+datetime="([^"]+)"/g)].map((m) => tsOf(m[1])).filter(Boolean)
+      if (!nums.length || (times.length && Math.min(...times) < since)) break
+      try { page = await getHtml(`https://t.me/s/${encodeURIComponent(a.handle)}?before=${Math.min(...nums)}`) } catch { break }
+      pages = [page, ...pages]
+    }
+  }
+  for (const block of pages.join('').split('tgme_widget_message_wrap').slice(1)) {
     const id = (block.match(/data-post="([^"]+)"/) || [])[1]
     if (!id) continue
     const text = decode((block.match(/<div class="tgme_widget_message_text[^"]*"[^>]*>([\s\S]*?)<\/div>/) || [])[1] || '')
@@ -387,7 +427,7 @@ async function fetchTelegram(a: Acc): Promise<Read> {
     followers, posts: null, source: 'telegram',
     profile: { name: meta(html, 'og:title'), pic: meta(html, 'og:image'), bio: meta(html, 'og:description').slice(0, 300) },
     extra: { photos: counters.photos ?? null, videos: counters.videos ?? null, links: counters.links ?? null },
-    posts_list: posts.reverse().slice(0, 20),
+    posts_list: since ? [...new Map(posts.map((x) => [x.key, x])).values()].reverse() : posts.reverse().slice(0, 20),
   }
 }
 async function fetchWhatsApp(a: Acc): Promise<Read> {
@@ -397,12 +437,19 @@ async function fetchWhatsApp(a: Acc): Promise<Read> {
   if (followers == null) throw new Stop('Could not read the follower count from this WhatsApp channel page.')
   return { followers, source: 'whatsapp', profile: { name: meta(html, 'og:title'), pic: meta(html, 'og:image'), bio: meta(html, 'og:description').slice(0, 300) }, posts_list: [] }
 }
-async function fetchApify(c: Cfg, a: Acc): Promise<Read> {
+// a deeper read (last N days of posts): more items from the posts actor
+const deeper = (input: unknown): unknown => {
+  if (!input || typeof input !== 'object') return input
+  const o = { ...(input as Row) }
+  for (const k of ['maxItems', 'limit', 'resultsLimit']) if (typeof o[k] === 'number') o[k] = Math.max(Number(o[k]), 50)
+  return o
+}
+async function fetchApify(c: Cfg, a: Acc, since = 0): Promise<Read> {
   const conf = ({ ...ACTORS, ...c.actors } as Record<string, Row>)[a.platform]
   if (!conf?.actor) throw new Stop('No Apify actor is set for this platform.')
   // posts and profile at the same time (the edge call has about 150 seconds)
   const [lr, pr] = await Promise.allSettled([
-    apify(c, String(conf.actor), fill(conf.input, a)),
+    apify(c, String(conf.actor), since ? deeper(fill(conf.input, a)) : fill(conf.input, a)),
     conf.profileActor ? apify(c, String(conf.profileActor), fill(conf.profileInput, a)) : Promise.resolve([] as Row[]),
   ])
   if (lr.status === 'rejected' && lr.reason instanceof Stop) throw lr.reason
@@ -420,7 +467,7 @@ async function fetchApify(c: Cfg, a: Acc): Promise<Read> {
       bio: findStr(src, ['description', 'bio', 'headline', 'author.description', 'basic_info.headline', 'intro', 'about']).slice(0, 300),
     },
     extra: pageLikes != null ? { page_likes: pageLikes } : null,
-    posts_list: list.map(normPost).filter(Boolean).slice(0, 20) as Post[],
+    posts_list: list.map(normPost).filter(Boolean).slice(0, since ? 200 : 20) as Post[],
   }
 }
 async function pageToken(userToken: string, pageId: string): Promise<Row | null> {
@@ -434,7 +481,7 @@ async function pageToken(userToken: string, pageId: string): Promise<Row | null>
   }
   return null
 }
-async function fetchFacebook(db: Db, c: Cfg, a: Acc): Promise<Read> {
+async function fetchFacebook(db: Db, c: Cfg, a: Acc, since = 0): Promise<Read> {
   const { data: conn } = await db.from('social_fb_pages').select('page_id, secret_id').eq('tenant_id', a.tenant_id).eq('status', 'active').or(`page_id.eq.${a.handle},username.ilike.${a.handle}`).limit(1).maybeSingle()
   const connTok = await secretGet(db, (conn as { secret_id?: string } | null)?.secret_id)
   const userToken = connTok || c.meta_ig_token
@@ -453,8 +500,8 @@ async function fetchFacebook(db: Db, c: Cfg, a: Acc): Promise<Read> {
       }
       let f: Row | null = null
       let viewsErr = ''
-      try { f = await graph(`${base},insights.metric(post_media_view){name,values}&limit=15`, token) } catch (e) { viewsErr = `expand: ${(e as Error).message}`; f = null }
-      if (!f) { try { f = await graph(`${base}&limit=15`, token) } catch { f = null } }
+      try { f = await graph(`${base},insights.metric(post_media_view){name,values}&limit=${since ? 50 : 15}${since ? `&since=${Math.floor(since)}` : ''}`, token) } catch (e) { viewsErr = `expand: ${(e as Error).message}`; f = null }
+      if (!f) { try { f = await graph(`${base}&limit=${since ? 50 : 15}${since ? `&since=${Math.floor(since)}` : ''}`, token) } catch { f = null } }
       const posts: Post[] = ((f?.data as Row[] | undefined) ?? []).map((x) => ({
         key: String(x.id), url: String(x.permalink_url || ''), text: String(x.message || '').replace(/\s+/g, ' ').slice(0, 600), at: tsOf(x.created_time), views: viewsOf(x),
         likes: num(((x.reactions as Row | undefined)?.summary as Row | undefined)?.total_count), comments: num(((x.comments as Row | undefined)?.summary as Row | undefined)?.total_count),
@@ -492,18 +539,18 @@ async function fetchFacebook(db: Db, c: Cfg, a: Acc): Promise<Read> {
       }
     }
   } catch { /* Apify below */ }
-  try { return await fetchApify(c, a) } catch (e) {
+  try { return await fetchApify(c, a, since) } catch (e) {
     throw new Stop(`Meta could not read this Facebook page${metaErr ? ` (${metaErr.slice(0, 140)})` : ''} and Apify also failed (${String((e as Error).message).slice(0, 140)}). Connect the page with "Connect Facebook", or fix Apify.`)
   }
 }
-async function readAccount(db: Db, c: Cfg, a: Acc): Promise<Read> {
+async function readAccount(db: Db, c: Cfg, a: Acc, since = 0): Promise<Read> {
   switch (a.platform) {
-    case 'instagram': return fetchInstagram(db, c, a)
-    case 'youtube': return fetchYouTube(db, c, a)
-    case 'telegram': return fetchTelegram(a)
+    case 'instagram': return fetchInstagram(db, c, a, since)
+    case 'youtube': return fetchYouTube(db, c, a, since)
+    case 'telegram': return fetchTelegram(a, since)
     case 'whatsapp': return fetchWhatsApp(a)
-    case 'facebook': return fetchFacebook(db, c, a)
-    case 'x': case 'linkedin': case 'linkedin_company': case 'threads': return fetchApify(c, a)
+    case 'facebook': return fetchFacebook(db, c, a, since)
+    case 'x': case 'linkedin': case 'linkedin_company': case 'threads': return fetchApify(c, a, since)
     case 'manual': throw new Stop('This account’s numbers are typed in (Add a reading).')
     default: throw new Stop('This platform is not supported.')
   }
@@ -511,15 +558,17 @@ async function readAccount(db: Db, c: Cfg, a: Acc): Promise<Read> {
 
 // ---------- one reading: today's row + the recent posts ----------
 const avg = (arr: number[]) => (arr.length ? Math.round(arr.reduce((s, x) => s + x, 0) / arr.length) : null)
-async function sync(db: Db, id: string) {
+async function sync(db: Db, id: string, days = 0) {
+  const since = days > 0 ? Date.now() / 1000 - Math.min(30, days) * 86400 : 0
   const { data } = await db.from('social_accounts').select('id, tenant_id, platform, handle, url, archived_at').eq('id', id).maybeSingle()
   const a = data as (Acc & { archived_at: string | null }) | null
   if (!a || a.archived_at) return { skipped: true }
   await db.from('social_accounts').update({ status: 'running', queued_at: new Date().toISOString() }).eq('id', a.id)
   try {
     const c = await cfgOf(db, a.tenant_id)
-    const d = await readAccount(db, c, a)
-    const posts = (d.posts_list || []).filter((p) => p && p.key)
+    const d = await readAccount(db, c, a, since)
+    // a deeper read keeps the posts of the last N days (and any without a date)
+    const posts = (d.posts_list || []).filter((p) => p && p.key && (!since || !p.at || p.at >= since))
     const now = Date.now() / 1000
     const recent = posts.filter((p) => !p.at || p.at > now - 60 * 86400).slice(0, 12)
     const vs = recent.map((p) => p.views).filter((x): x is number => x != null && x >= 0)
@@ -733,7 +782,7 @@ Deno.serve(async (req) => {
     if (cronHeader) {
       const { data: secret } = await admin.rpc('workflow_cron_secret')
       if (!secret || cronHeader !== secret) return fail('Not allowed', 401)
-      if (action === 'sync') return json(await sync(admin, String(b.id ?? '')))
+      if (action === 'sync') return json(await sync(admin, String(b.id ?? ''), Number(b.days) || 0))
       return fail('Unknown action')
     }
 
