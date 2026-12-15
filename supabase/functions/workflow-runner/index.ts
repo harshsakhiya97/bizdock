@@ -221,9 +221,11 @@ async function advance(admin: SupabaseClient, run: Run) {
       }
     } else if (n.type === 'bulk_whatsapp') {
       // what the times count from (the run's start, the event, the lead's meeting or a date-time field), before or after it
+      // "Fixed date and time": each message has its own moment (r.at), the same for everyone; no base time
+      const fixed = d.anchor === 'fixed'
       let start: number
       try {
-        start = await bulkBase(admin, run, wf as Record<string, unknown>, d, ctx)
+        start = fixed ? 0 : await bulkBase(admin, run, wf as Record<string, unknown>, d, ctx)
       } catch (e) {
         note(n, 'failed', (e as Error).message)
         return save({ status: 'failed', node_id: at, error: (e as Error).message })
@@ -232,13 +234,15 @@ async function advance(admin: SupabaseClient, run: Run) {
       const sign = (r: Record<string, unknown>) => (d.anchor && d.anchor !== 'start' && (r.dir ?? d.direction) === 'before' ? -1 : 1)
       // messages in time order; each one is due this long before / after that moment
       const rows = ((d.rows ?? []) as Record<string, unknown>[])
-        .map((r, idx) => ({ r, idx, min: sign(r) * (Number(r.amount) || 0) * ((UNIT_MS[String(r.unit)] ?? UNIT_MS.minutes) / 60_000) }))
+        .map((r, idx) => ({ r, idx, min: fixed ? Date.parse(String(r.at ?? '')) / 60_000 : sign(r) * (Number(r.amount) || 0) * ((UNIT_MS[String(r.unit)] ?? UNIT_MS.minutes) / 60_000) }))
+        .filter((x) => Number.isFinite(x.min))
         .sort((a, b) => a.min - b.min || a.idx - b.idx)
       const entering = !(state.bulk && state.bulk.node === n.id)
       let k = entering ? 0 : state.bulk!.i
       // "Skip messages already past": on reaching the step, the ones whose time has gone (e.g. "1 day before" for someone
       // who registered an hour before the webinar) aren't sent
-      if (entering && d.skip_past) {
+      // fixed dates always skip the dates already gone (someone who joins later gets only what is still ahead)
+      if (entering && (d.skip_past || fixed)) {
         const from = k
         while (k < rows.length && start + rows[k].min * 60_000 < Date.now() - 60_000) k++
         if (k > from) note(n, 'skipped', `${k - from} message${k - from > 1 ? 's' : ''} already past when the step started: not sent.`)
