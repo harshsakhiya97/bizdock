@@ -13,6 +13,15 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.70',
+    date: '2026-12-15',
+    title: 'AI Calling Templates only with Individual call',
+    summary: 'AI Calling → Templates now opens only for people who have Individual call; Manage templates decides who can change the scripts.',
+    improved: [
+      'AI Calling: Templates shows only when Individual call is ticked in Access Control; Manage templates lets them add, edit and delete scripts.',
+    ],
+  },
+  {
     version: '0.69',
     date: '2026-12-15',
     title: 'Access Control: greyed-out ticks show empty',
