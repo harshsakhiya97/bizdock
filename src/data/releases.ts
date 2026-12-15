@@ -13,6 +13,16 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.69',
+    date: '2026-12-15',
+    title: 'Access Control: greyed-out ticks show empty',
+    summary: 'In Access Control, a right that can’t be used because its page is switched off now shows unticked, and switching a page off clears the rights under it.',
+    improved: [
+      'Access Control: a greyed-out tick always shows unticked.',
+      'Access Control: unticking a page’s View also clears its Add / Edit / Delete and extra rights (for example Manage templates under AI Calling), so old ticks don’t come back.',
+    ],
+  },
+  {
     version: '0.68',
     date: '2026-12-14',
     title: 'Social Media Tracker, checkout summary to team leads, Dashboards for leads',
