@@ -13,6 +13,7 @@
 // analytics (attendance, Q&A, chat, polls → the webinar's lead category by minutes attended). Before / After webinar runs carry their date
 // (event_id). Email and Call are skipped (logged) — they come later.
 import { createClient, type SupabaseClient } from 'npm:@supabase/supabase-js@2.49.4'
+import { interaktSend } from '../_shared/interakt.ts'
 
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } })
 
@@ -1495,7 +1496,14 @@ async function bulkBase(admin: SupabaseClient, run: Run, wf: Record<string, unkn
       raw = sent[key] ?? Object.entries(sent).find(([k]) => varKey(k) === key)?.[1]
     }
     const t = parseWhen(raw)
-    if (t == null) throw new Error(`"${key}" has no readable date-time to count the times from${raw ? ` (got "${String(raw).slice(0, 40)}")` : ''}.`)
+    if (t == null) {
+      // a webinar date-time with nothing behind it: say why and what to pick instead
+      if (!raw && key.includes('webinar_'))
+        throw new Error(
+          `"${key}" is empty for this run: it has no webinar date (a "Before / After a webinar" trigger or a "Register for webinar" step gives it). Pick "Fixed date and time" or "The start" in Times count from, or start it from the webinar.`,
+        )
+      throw new Error(`"${key}" has no readable date-time to count the times from${raw ? ` (got "${String(raw).slice(0, 40)}")` : ''}.`)
+    }
     return t
   }
   return new Date(run.created_at).getTime()
@@ -1615,12 +1623,22 @@ async function sendTemplate(
   workflowName: string,
   logRow: Record<string, unknown>,
 ) {
-  // the workspace's WATI connection
+  // the workspace's WhatsApp connection (WATI or Interakt)
   const { data: integ } = await admin.from('integrations').select('config, is_enabled').eq('tenant_id', ctx.tenantId).eq('provider', 'whatsapp').maybeSingle()
   if (!integ) throw new Error('WhatsApp is not connected (System Connections).')
   if (!integ.is_enabled) throw new Error('WhatsApp is paused in System Connections.')
   const cfg = (integ.config ?? {}) as Record<string, string>
-  if (cfg.vendor !== 'wati') throw new Error('Only WATI can send from workflows for now.')
+  // Interakt: the template's {{1}}, {{2}}… from the step's values (same as WhatsApp campaigns)
+  if (cfg.vendor === 'interakt') {
+    const values = Object.fromEntries(Object.entries((d.params ?? {}) as Record<string, string>).map(([k, v]) => [k, fill(String(v ?? ''), ctx.vars).trim() || '-']))
+    const sent = await interaktSend(cfg, to, template, values, `workflow:${run.workflow_id}`)
+    if (!run.is_test) await admin.from('whatsapp_logs').insert({ ...logRow, body: sent.text, params: values, status: 'sent', wati_id: sent.id })
+    if (run.lead_id && (!d.to || d.to === 'lead')) {
+      await admin.from('lead_messages').insert({ tenant_id: run.tenant_id, lead_id: run.lead_id, channel: 'whatsapp', title: template, body: sent.text, via: 'workflow' })
+    }
+    return `Sent "${template}" to +${to} (Interakt)`
+  }
+  if (cfg.vendor !== 'wati') throw new Error('This WhatsApp connection can\'t send from workflows (only WATI or Interakt).')
   const base = (cfg.api_endpoint ?? '').trim().replace(/\/+$/, '').replace(/\/api\/v\d.*$/, '')
   const token = (cfg.access_token ?? '').trim().replace(/^Bearer\s+/i, '')
   if (!/^https:\/\/[^/]+\/\w+/.test(base) || !token) throw new Error('The WATI API endpoint or access token is missing (System Connections).')
