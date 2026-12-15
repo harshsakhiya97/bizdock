@@ -13,6 +13,18 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.73',
+    date: '2026-12-15',
+    title: 'Workflow start times and fixed-date WhatsApp',
+    new: [
+      'Workflows → People from a report list: a Start time (right away, or at a date and time); nobody starts before it.',
+      'Bulk WhatsApp: times can count from “Fixed date and time (same for everyone)”: each message has its own date and time; people who join later get only the messages still ahead.',
+    ],
+    improved: [
+      'Deploy: a stuck upload gives up after 15 seconds and is tried again.',
+    ],
+  },
+  {
     version: '0.72',
     date: '2026-12-15',
     title: 'Webinar registration counts past 1,000',
