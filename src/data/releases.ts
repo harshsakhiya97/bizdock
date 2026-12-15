@@ -13,6 +13,16 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.80',
+    date: '2026-12-15',
+    title: 'Short link in Zoom invites for single meetings',
+    summary: 'Copy invite now gives the short BizDock link for single Zoom meetings too, not only recurring ones.',
+    new: [
+      'Copy invite, Save & copy invite and Start & copy invite use the short link (…/join/<meeting ID>) for a single Zoom meeting; it opens the meeting, or Zoom’s registration form when the meeting needs registration.',
+      'The Zoom panel of a single meeting shows that Short link with Copy link.',
+    ],
+  },
+  {
     version: '0.79',
     date: '2026-12-13',
     title: 'Drive: sort by any column, bookmarks bar',
