@@ -13,6 +13,37 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.72',
+    date: '2026-12-15',
+    title: 'Webinar registration counts past 1,000',
+    fixed: [
+      'Webinar dates with more than 1,000 registrations: the calendar card, the date list and the Participants tab now count and show everyone (they stopped at 1,000).',
+    ],
+  },
+  {
+    version: '0.71',
+    date: '2026-12-15',
+    title: 'Zoom recordings, Drive, Email, TagMango workflows',
+    summary: 'Zoom recordings with every tab (also for webinars), Google Drive and Email (Tech Support only for now), and TagMango events that start workflows as they happen.',
+    new: [
+      'Zoom: Connect with Zoom or keys, several accounts, webhook for recordings, host key, and recordings saved to Google Drive (optionally deleted from Zoom).',
+      'Meetings and webinar dates: the recording with Attendees, Transcript, AI Transcript, AI Summary, Q&A, Chat and Notes; Copy link (share page) and Download. Webinars open on Participants.',
+      'Utility → Drive: your Google Drive inside BizDock (connect with Google in System Connections).',
+      'Utility → Email: your mailboxes (cPanel, Gmail, Zoho, Yahoo): inbox, replies, new and scheduled emails; mailboxes added in System Connections → Email.',
+      'Workflows → TagMango trigger: new purchase, order started, payment failed, any order status, recurring payment, refund, sign-ups, lead captured, course progress / completed, webinar attended, subscription expired (instantly, with the Platform Integrations key).',
+      'Workflows: Switch on “TagMango order” (started / paid / failed) and a Wait for payment step (Paid, Failed, Not paid in time).',
+      'Workflows: several lines out of one step (branches run at the same time), shown as branches in Runs.',
+    ],
+    improved: [
+      'Every webinar shows on everyone’s calendar.',
+      'Webinar date: Start as host only until it ends; the registered count line removed (the tabs show it).',
+      'Lead page: a count on the Webinars tab.',
+      'System Connections: every settings panel in two tabs (Keys, Prompt & steps); TagMango works with the sync key, the Platform Integrations key, or both; keys stay masked.',
+      'TagMango logs: the cards count everything (events, purchases, syncs, errors).',
+      'Drive and Email: only Tech Support sees them unless ticked in Access Control.',
+    ],
+  },
+  {
     version: '0.70',
     date: '2026-12-15',
     title: 'AI Calling Templates only with Individual call',

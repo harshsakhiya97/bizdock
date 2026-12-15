@@ -6,6 +6,8 @@
 //   { action: 'cron' }                                        pull attendance / Q&A / chat for everything that has ended
 //   { action: 'rec_find' }                                    find the cloud recordings of what ended (→ meeting_recordings)
 //   { action: 'rec_work' }                                    copy recordings into storage, then transcript + summary (Gemini)
+//   { action: 'drive' }                                       recordings of Zoom accounts that save to Google Drive (config.drive_id) → that Drive;
+//                                                             with config.zoom_delete_after_drive, then to Zoom's trash
 //   { action: 'create_adhoc', tenant_id, account?, topic, start, duration }   workflow step (no lead) → { id, join_url, password, start_url }
 //   { action: 'book_meeting', meeting_id, account?, topic? }  workflow step: the Zoom meeting of a CRM meeting it just added
 //   { action: 'register', event_id, email?, first_name, last_name?, phone }   workflow step (Register for webinar): a registrant of the date's
@@ -15,6 +17,10 @@
 //   { action: 'pull', kind, id }                              fetch attendance / comments now
 //   { action: 'start', kind, id }                             Join as the host: a fresh start link (+ the account's host key)
 //   { action: 'sync', kind, id }                              retry creating the Zoom meeting
+//   { action: 'past_list', integration_id, zoom_meeting_id }  Auto-import: that meeting ID's cloud recordings of the last 60 days
+//   { action: 'past_import', integration_id, zoom_meeting_id, uuids }  import the picked ones (like the webhook)
+//   { action: 'link_check', id }                              a meeting with a pasted Zoom link: find its cloud recording on the
+//                                                             workspace's Zoom accounts (that meeting ID, that day) and attach it
 //   { action: 'rec_ai', id, copy? }                           make a recording's transcript / summary again (and copy again)
 //
 // Anyone with the link (no login):
@@ -22,6 +28,8 @@
 //                                                             (links valid 6 hours) — <app>/zoom/<meeting-id>
 // Keys never reach the browser. Times are India time.
 import { createClient, type SupabaseClient } from 'npm:@supabase/supabase-js@2.49.4'
+import { platformSecret } from '../_shared/platform-secret.ts'
+import { ensureFolder, googleToken, uploadSession, uploadStatus } from '../_shared/google.ts'
 
 // deno-lint-ignore no-explicit-any
 type Db = SupabaseClient<any, any, any>
@@ -99,8 +107,8 @@ async function oauthToken(a: Account): Promise<string> {
   const t = await read()
   if (!t) throw await reconnect('no login saved')
   if (Date.parse(t.expires_at) > Date.now() + 60_000) return keep(t)
-  const id = (Deno.env.get('ZOOM_OAUTH_CLIENT_ID') ?? '').trim()
-  const secret = (Deno.env.get('ZOOM_OAUTH_CLIENT_SECRET') ?? '').trim()
+  const id = await platformSecret(db, 'ZOOM_OAUTH_CLIENT_ID')
+  const secret = await platformSecret(db, 'ZOOM_OAUTH_CLIENT_SECRET')
   const res = await fetch(`https://zoom.us/oauth/token?grant_type=refresh_token&refresh_token=${encodeURIComponent(t.refresh_token)}`, {
     method: 'POST',
     headers: { Authorization: `Basic ${btoa(`${id}:${secret}`)}` },
@@ -166,7 +174,7 @@ const minutesBetween = (a: string, b: string) => {
 }
 
 // ---------------- create / update / delete ----------------
-async function upsertZoom(a: Account, kind: 'meeting' | 'webinar', zoomId: string | null, topic: string, date: string, start: string, end: string | null, registration = false) {
+async function upsertZoom(a: Account, kind: 'meeting' | 'webinar', zoomId: string | null, topic: string, date: string, start: string, end: string | null, registration = false, selfReg = false) {
   const body = {
     topic: topic.slice(0, 200),
     type: kind === 'webinar' ? 5 : 2,
@@ -190,7 +198,8 @@ async function upsertZoom(a: Account, kind: 'meeting' | 'webinar', zoomId: strin
               registrants_confirmation_email: false,
               auto_recording: a.cloud_record ? 'cloud' : 'none',
             }
-          : { join_before_host: true, waiting_room: false, auto_recording: a.cloud_record ? 'cloud' : 'none' },
+          : // a meeting: Zoom's own registration form when "Needs registration" is ticked (Zoom's emails on)
+            { join_before_host: true, waiting_room: false, auto_recording: a.cloud_record ? 'cloud' : 'none', ...(kind === 'meeting' ? regSettings(selfReg, false) : {}) },
   }
   /** registration form: first name and email (always), last name and phone required too */
   const questions = async (id: string) => {
@@ -212,7 +221,7 @@ async function upsertZoom(a: Account, kind: 'meeting' | 'webinar', zoomId: strin
       await zoom(a, 'PATCH', `/${base}/${zoomId}`, body)
       await questions(zoomId)
       const got = await zoom(a, 'GET', `/${base}/${zoomId}`)
-      return { id: zoomId, join_url: String(got.join_url ?? ''), start_url: String(got.start_url ?? ''), password: String(got.password ?? '') }
+      return { id: zoomId, join_url: String(got.join_url ?? ''), start_url: String(got.start_url ?? ''), password: String(got.password ?? ''), registration_url: String(got.registration_url ?? '') }
     } catch (e) {
       if (!(e instanceof ZoomError) || (e.status !== 404 && e.code !== 3001)) throw e
       // gone in Zoom (or another account) → create a new one
@@ -220,7 +229,7 @@ async function upsertZoom(a: Account, kind: 'meeting' | 'webinar', zoomId: strin
   }
   const made = await zoom(a, 'POST', `/users/${hostOf(a)}/${base}`, body)
   await questions(String(made.id))
-  return { id: String(made.id), join_url: String(made.join_url ?? ''), start_url: String(made.start_url ?? ''), password: String(made.password ?? '') }
+  return { id: String(made.id), join_url: String(made.join_url ?? ''), start_url: String(made.start_url ?? ''), password: String(made.password ?? ''), registration_url: String(made.registration_url ?? '') }
 }
 
 /** a Zoom account = a System Connections row (integrations, provider 'zoom') */
@@ -261,17 +270,140 @@ async function syncMeeting(admin: SupabaseClient, id: string) {
   if (!a) return { skipped: true }
   const who = [m.lead?.first_name, m.lead?.last_name].filter(Boolean).join(' ') || 'guest'
   // a team (internal) meeting: its title
-  const topic = m.kind === 'team' ? String(m.title || 'Team meeting') : `Meeting with ${who}`
+  const topic = m.kind === 'team' ? String(m.title || 'Team meeting') : m.title ? String(m.title) : `Meeting with ${who}`
+  if (m.series_id) return await syncSeries(admin, a, m, topic)
   try {
-    const z = await upsertZoom(a, 'meeting', m.zoom_meeting_id, topic, m.meeting_date, m.start_time, m.end_time)
+    const z = await upsertZoom(a, 'meeting', m.zoom_meeting_id, topic, m.meeting_date, m.start_time, m.end_time, false, !!m.needs_registration)
+    await putQuestions(a, z.id, m)
     await admin
       .from('meetings')
-      .update({ zoom_meeting_id: z.id, link: z.join_url || m.link, zoom_start_url: z.start_url, zoom_password: z.password, zoom_error: null, zoom_pull_count: 0, zoom_pulled_at: null })
+      .update({ zoom_meeting_id: z.id, link: z.join_url || m.link, zoom_start_url: z.start_url, zoom_password: z.password, zoom_registration_url: m.needs_registration ? z.registration_url || null : null, zoom_error: null, zoom_pull_count: 0, zoom_pulled_at: null })
       .eq('id', id)
     return { ok: true, zoom_id: z.id }
   } catch (e) {
     await admin.from('meetings').update({ zoom_error: (e as Error).message }).eq('id', id)
     return { error: (e as Error).message }
+  }
+}
+
+// ---------------- recurring meetings (a series on one Zoom recurring meeting) ----------------
+const istDay = (iso: string) => new Date(Date.parse(iso) + 330 * 60_000).toISOString().slice(0, 10)
+/** a Zoom meeting UUID in a URL path (Zoom: double-encode one that starts with "/" or has "//") */
+const uuidPath = (u: string) => (u.startsWith('/') || u.includes('//') ? encodeURIComponent(encodeURIComponent(u)) : encodeURIComponent(u))
+
+/** Zoom's occurrences of the recurring meeting → each session row gets its occurrence id (matched by India date) */
+async function mapOccurrences(admin: SupabaseClient, a: Account, zoomId: string, seriesId: string) {
+  const got = await zoom(a, 'GET', `/meetings/${zoomId}?show_previous_occurrences=true`)
+  const byDay = new Map<string, string>()
+  for (const o of (got.occurrences as Row[]) ?? []) if (o.start_time && o.occurrence_id) byDay.set(istDay(String(o.start_time)), String(o.occurrence_id))
+  const { data: rows } = await admin.from('meetings').select('id, meeting_date, zoom_occurrence_id').eq('series_id', seriesId)
+  for (const r of (rows ?? []) as Row[]) {
+    const occ = byDay.get(String(r.meeting_date)) ?? null
+    if (occ && occ !== r.zoom_occurrence_id) await admin.from('meetings').update({ zoom_occurrence_id: occ }).eq('id', String(r.id))
+  }
+  return got
+}
+
+/** the settings of a meeting with Zoom's own registration (people register for the session they pick), or without */
+const regSettings = (on: boolean, recurring: boolean) =>
+  on ? { approval_type: 0, ...(recurring ? { registration_type: 2 } : {}) } : { approval_type: 2 }
+
+/** the meeting's registration questions → Zoom's registration form (custom questions: short text / single choice) */
+async function putQuestions(a: Account, zoomId: string, m: Row) {
+  if (!m.needs_registration) return
+  const all = ((m.reg_questions as Row[]) ?? []).filter((q) => String(q.title ?? '').trim())
+  // Zoom's own fields (city, phone …); last name is always asked, required
+  const ZOOM_FIELDS = ['address', 'city', 'country', 'zip', 'state', 'phone', 'industry', 'org', 'job_title', 'purchasing_time_frame', 'role_in_purchase_process', 'no_of_employees', 'comments']
+  const fields = new Map<string, boolean>([['last_name', true]])
+  for (const q of all) if (ZOOM_FIELDS.includes(String(q.field ?? ''))) fields.set(String(q.field), !!q.required)
+  const qs = all.filter((q) => !ZOOM_FIELDS.includes(String(q.field ?? '')))
+  await zoom(a, 'PATCH', `/meetings/${zoomId}/registrants/questions`, {
+    questions: [...fields].map(([field_name, required]) => ({ field_name, required })),
+    custom_questions: qs.map((q) => ({
+      title: String(q.title).trim().slice(0, 300),
+      type: q.type === 'single' ? 'single' : 'short',
+      required: !!q.required,
+      ...(q.type === 'single' ? { answers: ((q.answers as string[]) ?? []).map((x) => String(x).trim()).filter(Boolean) } : {}),
+    })),
+  })
+}
+
+/** a session of a series: the first sync makes the one recurring Zoom meeting; later ones move / rename its occurrence */
+async function syncSeries(admin: SupabaseClient, a: Account, m: Row, topic: string) {
+  const sid = String(m.series_id)
+  const { data: all } = await admin.from('meetings').select('id, meeting_date, start_time, end_time, status, zoom_meeting_id').eq('series_id', sid).order('meeting_date')
+  const rows = (all ?? []) as Row[]
+  const zoomId = String(m.zoom_meeting_id ?? rows.find((r) => r.zoom_meeting_id)?.zoom_meeting_id ?? '')
+  const reg = !!m.needs_registration
+  try {
+    if (!zoomId) {
+      const live = rows.filter((r) => r.status !== 'cancelled')
+      const first = live[0] ?? m
+      const last = live[live.length - 1] ?? m
+      const days = [...new Set(((m.repeat_days as number[]) ?? []).length ? (m.repeat_days as number[]) : live.map((r) => new Date(`${r.meeting_date}T00:00:00Z`).getUTCDay()))]
+      const made = await zoom(a, 'POST', `/users/${hostOf(a)}/meetings`, {
+        topic: topic.slice(0, 200),
+        type: 8,
+        start_time: `${first.meeting_date}T${hms(String(first.start_time))}`,
+        timezone: 'Asia/Kolkata',
+        duration: minutesBetween(String(m.start_time), String(m.end_time)),
+        recurrence: {
+          type: 2,
+          repeat_interval: 1,
+          weekly_days: days.map((d) => d + 1).sort().join(','),
+          end_date_time: `${(m.repeat_until as string) || last.meeting_date}T18:29:00Z`,
+        },
+        settings: { join_before_host: true, waiting_room: false, auto_recording: a.cloud_record ? 'cloud' : 'none', ...regSettings(reg, true) },
+      })
+      const zid = String(made.id)
+      await putQuestions(a, zid, m)
+      const got = await mapOccurrences(admin, a, zid, sid)
+      await admin
+        .from('meetings')
+        .update({
+          zoom_meeting_id: zid,
+          link: String(got.join_url ?? made.join_url ?? ''),
+          zoom_start_url: String(made.start_url ?? ''),
+          zoom_password: String(made.password ?? ''),
+          zoom_registration_url: reg ? String(got.registration_url ?? made.registration_url ?? '') || null : null,
+          zoom_error: null,
+        })
+        .eq('series_id', sid)
+        .neq('status', 'cancelled')
+      // sessions picked on days Zoom doesn't repeat on (none, normally): left as they are
+      return { ok: true, zoom_id: zid }
+    }
+    // the series' name / registration (whole meeting), then this session's own time (its occurrence)
+    await zoom(a, 'PATCH', `/meetings/${zoomId}`, { topic: topic.slice(0, 200), settings: regSettings(reg, true) })
+    await putQuestions(a, zoomId, m)
+    let occ = String(m.zoom_occurrence_id ?? '')
+    if (!occ) {
+      await mapOccurrences(admin, a, zoomId, sid)
+      const { data: again } = await admin.from('meetings').select('zoom_occurrence_id').eq('id', String(m.id)).maybeSingle()
+      occ = String(again?.zoom_occurrence_id ?? '')
+    }
+    if (occ) await zoom(a, 'PATCH', `/meetings/${zoomId}?occurrence_id=${occ}`, { start_time: `${m.meeting_date}T${hms(String(m.start_time))}`, timezone: 'Asia/Kolkata', duration: minutesBetween(String(m.start_time), String(m.end_time)) })
+    const got = await zoom(a, 'GET', `/meetings/${zoomId}`)
+    await admin
+      .from('meetings')
+      .update({ zoom_meeting_id: zoomId, link: String(got.join_url ?? m.link ?? ''), zoom_start_url: String(got.start_url ?? ''), zoom_password: String(got.password ?? ''), zoom_registration_url: reg ? String(got.registration_url ?? '') || null : null, zoom_error: null })
+      .eq('id', String(m.id))
+    return { ok: true, zoom_id: zoomId }
+  } catch (e) {
+    await admin.from('meetings').update({ zoom_error: (e as Error).message }).eq('id', String(m.id))
+    return { error: (e as Error).message }
+  }
+}
+
+/** a session of a series: the key of its held meeting (its instance UUID, by India date) for reports / recordings; null = not held yet */
+async function sessionKey(a: Account, kind: 'meeting' | 'event', row: Row, zoomId: string): Promise<string | null> {
+  if (kind !== 'meeting' || !row.series_id) return zoomId
+  try {
+    const got = await zoom(a, 'GET', `/past_meetings/${zoomId}/instances`)
+    const hit = ((got.meetings as Row[]) ?? []).filter((x) => x.start_time && istDay(String(x.start_time)) === String(row.meeting_date)).pop()
+    return hit?.uuid ? uuidPath(String(hit.uuid)) : null
+  } catch {
+    return null
   }
 }
 
@@ -298,7 +430,8 @@ async function removeZoom(admin: SupabaseClient, b: Row) {
   const a = await loadAccount(admin, b.account)
   if (a && b.zoom_id) {
     try {
-      await zoom(a, 'DELETE', `/${b.kind === 'webinar' ? 'webinars' : 'meetings'}/${b.zoom_id}`)
+      // a session of a series: only its occurrence
+      await zoom(a, 'DELETE', `/${b.kind === 'webinar' ? 'webinars' : 'meetings'}/${b.zoom_id}${b.occurrence ? `?occurrence_id=${encodeURIComponent(String(b.occurrence))}` : ''}`)
     } catch (e) {
       if (!(e instanceof ZoomError) || e.status !== 404) console.log('zoom delete', (e as Error).message)
     }
@@ -331,161 +464,208 @@ function parseChat(text: string, startedAt: number) {
 async function pull(admin: SupabaseClient, kind: 'meeting' | 'event', id: string, manual = false) {
   const table = kind === 'meeting' ? 'meetings' : 'events'
   const { data: row } = await admin.from(table).select('*').eq('id', id).maybeSingle()
-  const zoomId = kind === 'meeting' ? row?.zoom_meeting_id : row?.zoom_webinar_id
+  let zoomId = kind === 'meeting' ? row?.zoom_meeting_id : row?.zoom_webinar_id
+  // a meeting imported from a Zoom recording (auto-import / manual import): its held meeting is the recording's
+  // instance (its UUID), so attendance, Q&A and chat come from that one session
+  let importKey: string | null = null
+  if (row && !zoomId && kind === 'meeting' && row.zoom_import) {
+    const { data: rec } = await admin.from('meeting_recordings').select('zoom_uuid').eq('meeting_id', id).eq('source', 'zoom').not('zoom_uuid', 'is', null).order('recorded_at').limit(1).maybeSingle()
+    if (rec?.zoom_uuid) {
+      importKey = uuidPath(String(rec.zoom_uuid))
+      zoomId = importKey
+    }
+  }
   if (!row || !zoomId) return { error: 'No Zoom meeting on this one yet.' }
   const a = await loadAccount(admin, row.zoom_account_id)
   if (!a) return { error: 'Its Zoom account was removed or switched off.' }
   const isWebinar = kind === 'event' && row.zoom_kind === 'webinar'
   const notes: string[] = []
+  // a session of a series: its own held meeting (the recurring meeting's instance on that date)
+  const sKey = importKey ?? (await sessionKey(a, kind, row, String(zoomId)))
 
-  // 1. who joined (several joins of one person are added up)
-  let participants: Row[] = []
-  try {
-    // the report (scope report:read:…:admin); an account connected without it (e.g. Connect with Zoom): the past
-    // meeting / webinar participants (scope meeting:read:list_past_participants / webinar:read:list_past_participants)
-    const w = isWebinar ? 'webinars' : 'meetings'
-    participants = await zoomAll(a, `/report/${w}/${zoomId}/participants`, 'participants').catch((e) =>
-      e instanceof ZoomError && /scope/i.test(e.message) ? zoomAll(a, `/past_${w}/${zoomId}/participants`, 'participants') : Promise.reject(e),
-    )
-  } catch (e) {
-    // 3001 "Meeting does not exist" = not held yet, or Zoom hasn't made the report yet
-    notes.push(
-      e instanceof ZoomError && (e.code === 3001 || e.status === 404)
-        ? 'Attendance: Zoom has no report yet — the meeting hasn’t been held, or ended only a few minutes ago.'
-        : `Attendance: ${(e as Error).message}`,
-    )
-  }
-  const people = new Map<string, { name: string; email: string; join: string | null; leave: string | null; secs: number; sessions: number }>()
-  for (const p of participants) {
-    const email = norm(p.user_email)
-    const name = String(p.name ?? '').trim()
-    const key = email || `name:${norm(name)}`
-    const cur = people.get(key) ?? { name, email, join: null, leave: null, secs: 0, sessions: 0 }
-    const j = p.join_time ? String(p.join_time) : null
-    const l = p.leave_time ? String(p.leave_time) : null
-    if (j && (!cur.join || j < cur.join)) cur.join = j
-    if (l && (!cur.leave || l > cur.leave)) cur.leave = l
-    cur.secs += Number(p.duration) || 0
-    cur.sessions++
-    if (!cur.name && name) cur.name = name
-    people.set(key, cur)
-  }
-
-  // leads to match: the meeting's lead, or leads of the event's business, by email
-  const emails = [...people.values()].map((p) => p.email).filter(Boolean)
-  const leadByEmail = new Map<string, string>()
-  // a team (internal) meeting has no leads to match
-  if (emails.length && !(kind === 'meeting' && row.kind === 'team')) {
-    let q = admin.from('leads').select('id, email').eq('tenant_id', row.tenant_id).in('email', emails)
-    if (row.business_id) q = q.eq('business_id', row.business_id)
-    const { data: ls } = await q
-    for (const l of ls ?? []) leadByEmail.set(norm(l.email), l.id)
-  }
-  // a webinar date: the leads registered for it (by the email they registered with)
-  if (kind === 'event' && row.webinar_id) {
-    const { data: regs } = await admin.from('webinar_registrations').select('lead_id, leads(email, phone)').eq('event_id', id)
-    for (const r of (regs ?? []) as unknown as { lead_id: string; leads: { email: string | null; phone: string | null } | null }[]) {
-      // the email they registered with: their own, else the placeholder from their phone
-      for (const e of [norm(r.leads?.email), placeholderEmail(r.leads?.phone)]) if (e && !leadByEmail.has(e)) leadByEmail.set(e, r.lead_id)
+  // attendance, Q&A, polls and chat of one held session (its key: the meeting ID, or a session's UUID)
+  const fetchSession = async (sKey: string | null) => {
+    // 1. who joined (several joins of one person are added up)
+    let participants: Row[] = []
+    try {
+      // the report (scope report:read:…:admin); an account connected without it (e.g. Connect with Zoom): the past
+      // meeting / webinar participants (scope meeting:read:list_past_participants / webinar:read:list_past_participants)
+      const w = isWebinar ? 'webinars' : 'meetings'
+      participants = await zoomAll(a, `/report/${w}/${sKey ?? '0'}/participants`, 'participants').catch((e) =>
+        e instanceof ZoomError && /scope/i.test(e.message) ? zoomAll(a, `/past_${w}/${sKey ?? '0'}/participants`, 'participants') : Promise.reject(e),
+      )
+    } catch (e) {
+      // 3001 "Meeting does not exist" = not held yet, or Zoom hasn't made the report yet
+      notes.push(
+        e instanceof ZoomError && (e.code === 3001 || e.status === 404)
+          ? 'Attendance: Zoom has no report yet — the meeting hasn’t been held, or ended only a few minutes ago.'
+          : `Attendance: ${(e as Error).message}`,
+      )
     }
-  }
-  let meetingLead: { id: string; email: string; first: string } | null = null
-  if (kind === 'meeting' && row.lead_id) {
-    const { data: l } = await admin.from('leads').select('id, email, first_name').eq('id', row.lead_id).maybeSingle()
-    if (l) meetingLead = { id: l.id, email: norm(l.email), first: norm(l.first_name) }
-  }
-  const leadFor = (email: string, name: string) => {
-    if (email && leadByEmail.has(email)) return leadByEmail.get(email)!
-    if (meetingLead && ((email && email === meetingLead.email) || (!email && meetingLead.first && norm(name).startsWith(meetingLead.first)))) return meetingLead.id
-    return null
-  }
+    const people = new Map<string, { name: string; email: string; join: string | null; leave: string | null; secs: number; sessions: number }>()
+    for (const p of participants) {
+      const email = norm(p.user_email)
+      const name = String(p.name ?? '').trim()
+      const key = email || `name:${norm(name)}`
+      const cur = people.get(key) ?? { name, email, join: null, leave: null, secs: 0, sessions: 0 }
+      const j = p.join_time ? String(p.join_time) : null
+      const l = p.leave_time ? String(p.leave_time) : null
+      if (j && (!cur.join || j < cur.join)) cur.join = j
+      if (l && (!cur.leave || l > cur.leave)) cur.leave = l
+      cur.secs += Number(p.duration) || 0
+      cur.sessions++
+      if (!cur.name && name) cur.name = name
+      people.set(key, cur)
+    }
 
-  const att = [...people.values()].map((p) => ({
-    tenant_id: row.tenant_id,
-    meeting_id: kind === 'meeting' ? id : null,
-    event_id: kind === 'event' ? id : null,
-    lead_id: leadFor(p.email, p.name),
-    name: p.name || null,
-    email: p.email || null,
-    join_time: p.join,
-    leave_time: p.leave,
-    minutes: Math.round(p.secs / 60),
-    sessions: p.sessions,
-  }))
-  const nameToEmail = new Map(att.filter((p) => p.name && p.email).map((p) => [norm(p.name), p.email!]))
-
-  // 2. Q&A (webinars; meetings where Zoom has it)
-  const comments: Row[] = []
-  try {
-    // webinars: past_webinars (scope webinar:read:past_qa:admin), else the report
-    const qa = isWebinar
-      ? await zoom(a, 'GET', `/past_webinars/${zoomId}/qa`).catch(() => zoom(a, 'GET', `/report/webinars/${zoomId}/qa`))
-      : await zoom(a, 'GET', `/report/meetings/${zoomId}/qa`).catch(() => zoom(a, 'GET', `/past_meetings/${zoomId}/qa`))
-    for (const q of (qa.questions as Row[]) ?? []) {
-      const email = norm(q.email)
-      const name = String(q.name ?? '').trim()
-      for (const d of (q.question_details as Row[]) ?? []) {
-        if (!d.question) continue
-        comments.push({
-          kind: 'qa',
-          name: name || null,
-          email: email || null,
-          lead_id: leadFor(email, name),
-          body: String(d.question),
-          answer: d.answer ? String(d.answer) : null,
-          said_at: d.create_time ? String(d.create_time) : null,
-        })
+    // leads to match: the meeting's lead, or leads of the event's business, by email
+    const emails = [...people.values()].map((p) => p.email).filter(Boolean)
+    const leadByEmail = new Map<string, string>()
+    // a team (internal) meeting has no leads to match
+    if (emails.length && !(kind === 'meeting' && row.kind === 'team')) {
+      let q = admin.from('leads').select('id, email').eq('tenant_id', row.tenant_id).in('email', emails)
+      if (row.business_id) q = q.eq('business_id', row.business_id)
+      const { data: ls } = await q
+      for (const l of ls ?? []) leadByEmail.set(norm(l.email), l.id)
+    }
+    // a webinar date: the leads registered for it (by the email they registered with)
+    if (kind === 'event' && row.webinar_id) {
+      const { data: regs } = await admin.from('webinar_registrations').select('lead_id, leads(email, phone)').eq('event_id', id)
+      for (const r of (regs ?? []) as unknown as { lead_id: string; leads: { email: string | null; phone: string | null } | null }[]) {
+        // the email they registered with: their own, else the placeholder from their phone
+        for (const e of [norm(r.leads?.email), placeholderEmail(r.leads?.phone)]) if (e && !leadByEmail.has(e)) leadByEmail.set(e, r.lead_id)
       }
     }
-  } catch (e) {
-    if (isWebinar) notes.push(`Q&A: ${(e as Error).message}`)
-  }
+    let meetingLead: { id: string; email: string; first: string } | null = null
+    if (kind === 'meeting' && row.lead_id) {
+      const { data: l } = await admin.from('leads').select('id, email, first_name').eq('id', row.lead_id).maybeSingle()
+      if (l) meetingLead = { id: l.id, email: norm(l.email), first: norm(l.first_name) }
+    }
+    const leadFor = (email: string, name: string) => {
+      if (email && leadByEmail.has(email)) return leadByEmail.get(email)!
+      if (meetingLead && ((email && email === meetingLead.email) || (!email && meetingLead.first && norm(name).startsWith(meetingLead.first)))) return meetingLead.id
+      return null
+    }
 
-  // 2b. polls (webinars, and the meetings of webinar dates): each answer kept as question → answer
-  let pollsFound = false
-  if (isWebinar || (kind === 'event' && row.webinar_id)) {
+    const att = [...people.values()].map((p) => ({
+      tenant_id: row.tenant_id,
+      meeting_id: kind === 'meeting' ? id : null,
+      event_id: kind === 'event' ? id : null,
+      lead_id: leadFor(p.email, p.name),
+      name: p.name || null,
+      email: p.email || null,
+      join_time: p.join,
+      leave_time: p.leave,
+      minutes: Math.round(p.secs / 60),
+      sessions: p.sessions,
+    }))
+    const nameToEmail = new Map(att.filter((p) => p.name && p.email).map((p) => [norm(p.name), p.email!]))
+
+    // 2. Q&A (webinars; meetings where Zoom has it)
+    const comments: Row[] = []
     try {
-      const pl = isWebinar
-        ? await zoom(a, 'GET', `/past_webinars/${zoomId}/polls`).catch(() => zoom(a, 'GET', `/report/webinars/${zoomId}/polls`))
-        : await zoom(a, 'GET', `/past_meetings/${zoomId}/polls`).catch(() => zoom(a, 'GET', `/report/meetings/${zoomId}/polls`))
-      pollsFound = true
-      for (const q of (pl.questions as Row[]) ?? []) {
+      // webinars: past_webinars (scope webinar:read:past_qa:admin), else the report
+      const qa = isWebinar
+        ? await zoom(a, 'GET', `/past_webinars/${zoomId}/qa`).catch(() => zoom(a, 'GET', `/report/webinars/${zoomId}/qa`))
+        : await zoom(a, 'GET', `/report/meetings/${sKey ?? '0'}/qa`).catch(() => zoom(a, 'GET', `/past_meetings/${sKey ?? '0'}/qa`))
+      for (const q of (qa.questions as Row[]) ?? []) {
         const email = norm(q.email)
         const name = String(q.name ?? '').trim()
         for (const d of (q.question_details as Row[]) ?? []) {
           if (!d.question) continue
           comments.push({
-            kind: 'poll',
+            kind: 'qa',
             name: name || null,
             email: email || null,
             lead_id: leadFor(email, name),
             body: String(d.question),
-            answer: d.answer != null ? String(d.answer) : null,
-            said_at: d.date_time ? String(d.date_time) : null,
+            answer: d.answer ? String(d.answer) : null,
+            said_at: d.create_time ? String(d.create_time) : null,
           })
         }
       }
     } catch (e) {
-      if (!(e instanceof ZoomError) || (e.status !== 404 && e.code !== 3001 && e.code !== 12702)) notes.push(`Polls: ${(e as Error).message}`)
+      if (isWebinar) notes.push(`Q&A: ${(e as Error).message}`)
     }
-  }
 
-  // 3. chat, from the cloud recording
-  let chatFound = false
-  try {
-    const rec = await zoom(a, 'GET', `/meetings/${zoomId}/recordings`)
-    const started = rec.start_time ? Date.parse(String(rec.start_time)) : 0
-    for (const f of ((rec.recording_files as Row[]) ?? []).filter((f) => f.file_type === 'CHAT' && f.download_url)) {
-      const res = await fetch(`${f.download_url}${String(f.download_url).includes('?') ? '&' : '?'}access_token=${await tokenFor(a)}`)
-      if (!res.ok) continue
-      chatFound = true
-      for (const c of parseChat(await res.text(), f.recording_start ? Date.parse(String(f.recording_start)) : started)) {
-        const email = nameToEmail.get(norm(c.name)) ?? ''
-        comments.push({ kind: 'chat', name: c.name, email: email || null, lead_id: leadFor(email, c.name), body: c.body, answer: null, said_at: c.at })
+    // 2b. polls (webinars, and the meetings of webinar dates): each answer kept as question → answer
+    let pollsFound = false
+    if (isWebinar || (kind === 'event' && row.webinar_id)) {
+      try {
+        const pl = isWebinar
+          ? await zoom(a, 'GET', `/past_webinars/${zoomId}/polls`).catch(() => zoom(a, 'GET', `/report/webinars/${zoomId}/polls`))
+          : await zoom(a, 'GET', `/past_meetings/${sKey ?? '0'}/polls`).catch(() => zoom(a, 'GET', `/report/meetings/${sKey ?? '0'}/polls`))
+        pollsFound = true
+        for (const q of (pl.questions as Row[]) ?? []) {
+          const email = norm(q.email)
+          const name = String(q.name ?? '').trim()
+          for (const d of (q.question_details as Row[]) ?? []) {
+            if (!d.question) continue
+            comments.push({
+              kind: 'poll',
+              name: name || null,
+              email: email || null,
+              lead_id: leadFor(email, name),
+              body: String(d.question),
+              answer: d.answer != null ? String(d.answer) : null,
+              said_at: d.date_time ? String(d.date_time) : null,
+            })
+          }
+        }
+      } catch (e) {
+        if (!(e instanceof ZoomError) || (e.status !== 404 && e.code !== 3001 && e.code !== 12702)) notes.push(`Polls: ${(e as Error).message}`)
       }
     }
-  } catch (e) {
-    if (!(e instanceof ZoomError) || e.status !== 404) notes.push(`Chat: ${(e as Error).message}`)
+
+    // 3. chat, from the cloud recording (and Zoom's own transcript, kept on the recording)
+    let chatFound = false
+    let zoomTranscript: string | null = null
+    try {
+      const rec = await zoom(a, 'GET', `/meetings/${sKey ?? '0'}/recordings`)
+      const started = rec.start_time ? Date.parse(String(rec.start_time)) : 0
+      const tf = ((rec.recording_files as Row[]) ?? []).find((f) => f.file_type === 'TRANSCRIPT' && f.download_url)
+      if (tf) {
+        const res = await fetch(`${tf.download_url}${String(tf.download_url).includes('?') ? '&' : '?'}access_token=${await tokenFor(a)}`).catch(() => null)
+        if (res?.ok) zoomTranscript = vttText(await res.text()) || null
+      }
+      for (const f of ((rec.recording_files as Row[]) ?? []).filter((f) => f.file_type === 'CHAT' && f.download_url)) {
+        const res = await fetch(`${f.download_url}${String(f.download_url).includes('?') ? '&' : '?'}access_token=${await tokenFor(a)}`)
+        if (!res.ok) continue
+        chatFound = true
+        for (const c of parseChat(await res.text(), f.recording_start ? Date.parse(String(f.recording_start)) : started)) {
+          const email = nameToEmail.get(norm(c.name)) ?? ''
+          comments.push({ kind: 'chat', name: c.name, email: email || null, lead_id: leadFor(email, c.name), body: c.body, answer: null, said_at: c.at })
+        }
+      }
+    } catch (e) {
+      if (!(e instanceof ZoomError) || e.status !== 404) notes.push(`Chat: ${(e as Error).message}`)
+    }
+    return { att, comments, chatFound, pollsFound, zoomTranscript }
+  }
+
+  // a meeting with its Zoom recordings: each recording's session on its own (ended and started again = 2 sessions),
+  // so every recording shows its own attendees, Q&A and chat; else the meeting's session as before
+  const { data: recSessions } =
+    kind === 'meeting'
+      ? await admin.from('meeting_recordings').select('zoom_uuid').eq('meeting_id', id).eq('source', 'zoom').not('zoom_uuid', 'is', null)
+      : { data: [] as { zoom_uuid: string }[] }
+  const uuids = [...new Set(((recSessions ?? []) as { zoom_uuid: string }[]).map((x) => String(x.zoom_uuid)).filter((u) => /^[A-Za-z0-9+/=]{16,}$/.test(u)))]
+  const runs: { key: string | null; session: string | null }[] = uuids.length ? uuids.map((u) => ({ key: uuidPath(u), session: u })) : [{ key: sKey, session: null }]
+  type Got = Awaited<ReturnType<typeof fetchSession>>
+  const att: (Got['att'][number] & { zoom_session: string | null })[] = []
+  const comments: Row[] = []
+  let chatFound = false
+  let pollsFound = false
+  for (const run of runs) {
+    const got = await fetchSession(run.key)
+    att.push(...got.att.map((p) => ({ ...p, zoom_session: run.session })))
+    comments.push(...got.comments.map((c) => ({ ...c, zoom_session: run.session })))
+    chatFound ||= got.chatFound
+    pollsFound ||= got.pollsFound
+    // Zoom's own transcript on that session's recording (once; a recording added before it was kept)
+    if (run.session && got.zoomTranscript) {
+      await admin.from('meeting_recordings').update({ zoom_transcript: got.zoomTranscript }).eq('meeting_id', id).eq('zoom_uuid', run.session).is('zoom_transcript', null)
+    }
   }
 
   // keep the fresh copy (only replace what Zoom gave back)
@@ -507,7 +687,7 @@ async function pull(admin: SupabaseClient, kind: 'meeting' | 'event', id: string
   if (row.zoom_pull_count === 0 && att.length) {
     const what = kind === 'meeting' ? 'the Zoom meeting' : `${row.title} (Zoom)`
     const acts = att
-      .filter((p) => p.lead_id)
+      .filter((p, k) => p.lead_id && att.findIndex((x) => x.lead_id === p.lead_id) === k)
       .map((p) => ({ tenant_id: row.tenant_id, lead_id: p.lead_id, kind: 'note', note: `Attended ${what} · ${p.minutes} min` }))
     if (acts.length) await admin.from('lead_activities').insert(acts)
   }
@@ -564,21 +744,31 @@ async function findRecording(admin: SupabaseClient, kind: 'meeting' | 'event', i
   const { data: row } = await admin.from(table).select('*').eq('id', id).maybeSingle()
   const zoomId = kind === 'meeting' ? row?.zoom_meeting_id : row?.zoom_webinar_id
   if (!row || !zoomId) return { found: false }
-  await admin.from(table).update({ rec_checked_at: new Date().toISOString() }).eq('id', id)
+  const checkedAt = new Date().toISOString()
+  // what Zoom said, kept on the meeting / event for the Recording tab
+  const say = async (r: { found: boolean; note?: string }, state: string) => {
+    await admin.from(table).update({ rec_checked_at: checkedAt, rec_state: state }).eq('id', id)
+    return r
+  }
+  await admin.from(table).update({ rec_checked_at: checkedAt }).eq('id', id)
   const a = await loadAccount(admin, row.zoom_account_id)
   if (!a) return { found: false }
   let rec: Row
   try {
-    rec = await zoom(a, 'GET', `/meetings/${zoomId}/recordings`)
+    // a session of a series: its own held meeting; not held yet = no recording yet
+    const key = await sessionKey(a, kind, row, String(zoomId))
+    if (!key) return say({ found: false, note: 'Recording: none on Zoom yet.' }, 'none')
+    rec = await zoom(a, 'GET', `/meetings/${key}/recordings`)
   } catch (e) {
     // 3301: no recording (not recorded, or not cloud recording)
-    if (e instanceof ZoomError && (e.status === 404 || e.code === 3301)) return { found: false, note: 'Recording: none on Zoom (was cloud recording on?).' }
-    return { found: false, note: `Recording: ${(e as Error).message}` }
+    if (e instanceof ZoomError && (e.status === 404 || e.code === 3301)) return say({ found: false, note: 'Recording: none on Zoom (was cloud recording on?).' }, 'none')
+    return say({ found: false, note: `Recording: ${(e as Error).message}` }, 'error')
   }
   const files = ((rec.recording_files as Row[]) ?? []).filter((f) => f.download_url)
   const media = files.filter((f) => f.file_type === 'MP4' || f.file_type === 'M4A')
-  if (!media.length) return { found: false, note: 'Recording: none on Zoom yet.' }
-  if (media.some((f) => f.status && f.status !== 'completed')) return { found: false, note: 'Recording: Zoom is still processing it.' }
+  if (!media.length) return say({ found: false, note: 'Recording: none on Zoom yet.' }, 'none')
+  if (media.some((f) => f.status && f.status !== 'completed')) return say({ found: false, note: 'Recording: Zoom is still processing it.' }, 'processing')
+  await admin.from(table).update({ rec_state: 'ready' }).eq('id', id)
   const uuid = String(rec.uuid ?? `${zoomId}-${rec.start_time ?? ''}`)
   const { data: have } = await admin.from('meeting_recordings').select('id').eq('tenant_id', row.tenant_id).eq('zoom_uuid', uuid).maybeSingle()
   if (have) return { found: true }
@@ -732,7 +922,100 @@ async function geminiJson(g: { key: string; model: string }, parts: unknown[], p
 const extOf = (p: string) => p.split('.').pop()?.toLowerCase() ?? ''
 const mimeOf = (p: string) => ({ mp4: 'video/mp4', m4a: 'audio/mp4', mp3: 'audio/mpeg', wav: 'audio/wav', webm: 'video/webm', mov: 'video/quicktime', ogg: 'audio/ogg', aac: 'audio/aac' })[extOf(p)] ?? 'application/octet-stream'
 
+const CHECK_PROMPT = `Below is the transcript of a business meeting in India (Hindi, English or Hinglish in Roman script), written by another AI from the audio. Lines are "[mm:ss] Speaker: words".
+Check it and return JSON with:
+- "speakers": speaker labels to rename, [{"from": "<label exactly as in the transcript>", "to": "<the person's name>"}] — only when the transcript makes it clear who that speaker is (how they are addressed, introductions, what they say about themselves), using the attendees' names below when they match. Leave out labels you can't be sure of.
+- "fixes": spelling mistakes in names of people, companies, brands, places and products, [{"from": "<exact text as in the transcript>", "to": "<corrected>"}] — the same mistake once (it is fixed everywhere). Only clear mistakes; never change, add or remove what anyone said, and never translate. At most 60.
+- "summary": in simple English, Markdown bullets under these bold headings: **Purpose**, **Key points**, **What the client asked / objections**, **Prices and offers mentioned**, **Decisions**, **Next steps** (who does what, by when). Use the people's names. Use only what was said; write "—" where nothing was said.`
+
+/**
+ * Claude checks Gemini's transcript (speaker names, spellings) and writes the summary. Claude only answers with the
+ * changes, which are applied here, so the words said stay exactly as Gemini wrote them. null = no Claude connected,
+ * not enough time left, or no usable answer (Gemini's transcript and summary are kept).
+ */
+async function claudeCheck(admin: SupabaseClient, tenantId: string, transcript: string, names: string[], deadline: number) {
+  const left = deadline - Date.now() - 20_000
+  if (left < 45_000) return null
+  const { data: conn } = await admin.from('integrations').select('id, config').eq('tenant_id', tenantId).eq('provider', 'claude').eq('is_enabled', true).order('updated_at', { ascending: false }).limit(1).maybeSingle()
+  const cfg = (conn?.config ?? {}) as Record<string, string>
+  const key = String(cfg.api_key ?? '').trim()
+  if (!conn || !key) return null
+  const model = String(cfg.model || 'claude-haiku-4-5')
+  const r = await fetch('https://api.anthropic.com/v1/messages', {
+    method: 'POST',
+    headers: { 'x-api-key': key, 'anthropic-version': '2023-06-01', 'content-type': 'application/json' },
+    signal: AbortSignal.timeout(Math.min(180_000, left)),
+    body: JSON.stringify({
+      model,
+      max_tokens: 8000,
+      system: `${CHECK_PROMPT}\n\nReply with one JSON object only (no text before or after it, no code fences), with the keys "speakers", "fixes" and "summary".`,
+      messages: [{ role: 'user', content: `${names.length ? `Attendees (from Zoom): ${names.join(', ')}\n\n` : ''}TRANSCRIPT:\n${transcript.slice(0, 500_000)}` }],
+    }),
+  })
+  const d = await r.json().catch(() => ({}))
+  if (!r.ok) throw new Error(`Claude: ${d?.error?.message ?? r.status}`)
+  await admin.from('ai_usage').insert({ tenant_id: tenantId, integration_id: String(conn.id), model, feature: 'meeting_transcript_fix', input_tokens: Number(d?.usage?.input_tokens ?? 0), output_tokens: Number(d?.usage?.output_tokens ?? 0), member_id: null })
+  const text = ((d?.content ?? []) as { type: string; text?: string }[]).filter((x) => x.type === 'text').map((x) => x.text ?? '').join('')
+  const a = text.indexOf('{')
+  const b = text.lastIndexOf('}')
+  let out: { speakers?: { from?: string; to?: string }[]; fixes?: { from?: string; to?: string }[]; summary?: string }
+  try {
+    out = JSON.parse(text.slice(a, b + 1))
+  } catch {
+    throw new Error('Claude gave no usable answer')
+  }
+  const esc = (x: string) => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  let t = transcript
+  for (const sp of out.speakers ?? []) {
+    const from = String(sp.from ?? '').trim()
+    const to = String(sp.to ?? '').trim()
+    if (!from || !to || from === to || to.length > 60) continue
+    // only the speaker label at the start of a line: "[12:30] Speaker 1:" → "[12:30] Atul:"
+    t = t.replace(new RegExp(`^(\\[[^\\]]*\\]\\s*)${esc(from)}:`, 'gm'), `$1${to}:`)
+  }
+  for (const f of (out.fixes ?? []).slice(0, 60)) {
+    const from = String(f.from ?? '')
+    const to = String(f.to ?? '')
+    if (from.trim().length < 3 || !to.trim() || from === to || to.length > from.length * 3 + 20) continue
+    t = t.split(from).join(to)
+  }
+  return { transcript: t, summary: String(out.summary ?? '').trim() }
+}
+
 /** one claimed recording: copy its files, then the transcript and summary (and the note on the lead) */
+/**
+ * A meeting made from an imported Zoom recording (Auto-import recordings): its title becomes "<client> - <purpose>"
+ * (4–6 words) from the AI summary and the transcript — only while it still has Zoom's own topic (a title someone
+ * typed is kept).
+ */
+async function titleImported(admin: SupabaseClient, g: { id: string; key: string; model: string }, recId: string) {
+  const { data: r } = await admin.from('meeting_recordings').select('tenant_id, meeting_id, title, summary, transcript').eq('id', recId).maybeSingle()
+  if (!r?.meeting_id || !r.summary) return { skipped: 'no summary' }
+  const { data: m } = await admin.from('meetings').select('id, title, zoom_import, assigned_to').eq('id', r.meeting_id).maybeSingle()
+  if (!m?.zoom_import || String(m.title ?? '').trim() !== String(r.title ?? '').trim()) return { skipped: 'not imported or already titled' }
+  const { data: host } = await admin.from('tenant_members').select('user_id').eq('id', m.assigned_to).maybeSingle()
+  const { data: prof } = host?.user_id ? await admin.from('profiles').select('full_name').eq('id', host.user_id).maybeSingle() : { data: null }
+  const hostName = String(prof?.full_name ?? '').trim()
+  const prompt = `Below are the AI summary and the start of the transcript of a business meeting in India (Hindi, English or Hinglish).
+Write the meeting's title, in English, as "<client name> - <purpose>", 4 to 6 words in all, e.g. "Dipankar Dey - Podcast proposal call" or "RK Enterprise - Automation demo".
+- <client name>: the main outside person (or their company) this meeting was with — NOT the host${hostName ? ` (${hostName})` : ''} or his own team (Pride, Viral Sakhiya). Take the name from the transcript (speaker names, how people are addressed) and the summary. Spell it properly with capitals.
+- If it was only the host's own team, use "Team" as the name.
+- <purpose>: 2–4 words, what the meeting was for.
+No quotes, no date, no full stop.
+
+SUMMARY:
+${String(r.summary).slice(0, 8000)}
+
+TRANSCRIPT (start):
+${String(r.transcript ?? '').slice(0, 12000)}`
+  const res = await geminiJson(g, [{ text: prompt }], { title: { type: 'STRING' } })
+  await admin.from('ai_usage').insert({ tenant_id: r.tenant_id, integration_id: g.id, model: g.model, feature: 'meeting_title', input_tokens: res.inTok, output_tokens: res.outTok, member_id: null })
+  const title = String(res.out.title ?? '').replace(/["“”.]+/g, '').replace(/\s+/g, ' ').trim().slice(0, 80)
+  if (!title) return { skipped: 'no title' }
+  await admin.from('meetings').update({ title }).eq('id', m.id).eq('zoom_import', true)
+  return { title }
+}
+
 async function workRecording(admin: SupabaseClient, id: string, deadline: number) {
   const { data: r } = await admin.from('meeting_recordings').select('*').eq('id', id).maybeSingle()
   if (!r) return
@@ -742,9 +1025,21 @@ async function workRecording(admin: SupabaseClient, id: string, deadline: number
       const parent = r.meeting_id
         ? (await admin.from('meetings').select('zoom_account_id').eq('id', r.meeting_id).maybeSingle()).data
         : (await admin.from('events').select('zoom_account_id').eq('id', r.event_id).maybeSingle()).data
-      const a = await loadAccount(admin, parent?.zoom_account_id)
+      // a meeting with a pasted Zoom link: the recording keeps its own Zoom account
+      const a = await loadAccount(admin, r.zoom_account_id ?? parent?.zoom_account_id)
       if (!a) throw new Error('its Zoom account was removed or switched off')
-      const files = (r.zoom_files ?? []) as Row[]
+      let files = (r.zoom_files ?? []) as Row[]
+      // links saved from the webhook (rec/webhook_download/…) need the webhook's one-time download token, not our
+      // account token (→ 401), so take fresh links from the Zoom API first
+      if (r.zoom_uuid && files.some((f) => String(f.download_url ?? '').includes('webhook_download'))) {
+        const rec = await zoom(a, 'GET', `/meetings/${uuidPath(String(r.zoom_uuid))}/recordings`)
+        const fresh = ((rec.recording_files as Row[]) ?? []).filter((f) => f.download_url)
+          .map((f) => ({ id: f.id, file_type: f.file_type, recording_type: f.recording_type, file_size: f.file_size, file_extension: f.file_extension, download_url: f.download_url }))
+        if (fresh.length) {
+          files = fresh
+          await admin.from('meeting_recordings').update({ zoom_files: fresh }).eq('id', r.id)
+        }
+      }
       const withToken = async (u: unknown) => `${u}${String(u).includes('?') ? '&' : '?'}access_token=${await tokenFor(a)}`
       const d = new Date(r.recorded_at ?? r.created_at)
       const base = `${r.tenant_id}/${d.getUTCFullYear()}/${String(d.getUTCMonth() + 1).padStart(2, '0')}/${r.id}`
@@ -767,10 +1062,16 @@ async function workRecording(admin: SupabaseClient, id: string, deadline: number
           notes.push(`Video not copied: ${(e as Error).message}`)
         }
       }
-      const vtt = files.find((f) => f.file_type === 'TRANSCRIPT')
-      if (vtt) {
-        const t = await fetch(await withToken(vtt.download_url))
-        if (t.ok) patch.transcript = vttText(await t.text()) || null
+      // Zoom's own transcript is kept as it is (the Transcript tab); the AI transcript is still made from the audio
+      // (Gemini, then checked by Claude)
+      const zt = files.find((f) => f.file_type === 'TRANSCRIPT')
+      if (zt) {
+        try {
+          const res = await fetch(await withToken(zt.download_url))
+          if (res.ok) patch.zoom_transcript = vttText(await res.text()) || null
+        } catch {
+          // only a nice-to-have
+        }
       }
       await admin.from('meeting_recordings').update({ ...patch, copy_status: 'done', copy_error: notes.join(' · ') || null }).eq('id', id)
       Object.assign(r, patch, { copy_status: 'done' })
@@ -793,6 +1094,7 @@ async function workRecording(admin: SupabaseClient, id: string, deadline: number
     let summary = ''
     let inTok = 0
     let outTok = 0
+    let names: string[] = []
     if (transcript) {
       const res = await geminiJson(g, [{ text: SUMMARY_PROMPT + transcript.slice(0, 600_000) }], { summary: { type: 'STRING' } })
       summary = String(res.out.summary ?? '')
@@ -807,14 +1109,40 @@ async function workRecording(admin: SupabaseClient, id: string, deadline: number
       const size = Number((r.audio_path ? r.audio_size : r.video_size) ?? 0)
       const gf = await toGemini(g.key, path, size, mimeOf(path))
       gfile = gf
-      const res = await geminiJson(g, [{ file_data: { mime_type: gf.mimeType ?? mimeOf(path), file_uri: gf.uri } }, { text: REC_PROMPT }], { transcript: { type: 'STRING' }, summary: { type: 'STRING' } })
+      // who was there (Zoom's attendance), so the speakers get names instead of "Speaker 1"
+      const { data: att } = await admin
+        .from('zoom_attendance')
+        .select('name')
+        .eq(r.meeting_id ? 'meeting_id' : 'event_id', r.meeting_id ?? r.event_id)
+        .limit(200)
+      names = [...new Set(((att ?? []) as { name: string | null }[]).map((x) => String(x.name ?? '').trim()).filter((n) => n && !n.includes('@')))]
+      const who = names.length
+        ? `\n\nPeople in this meeting (from Zoom's attendance): ${names.join(', ')}. Name each speaker with one of these names whenever you can tell who is speaking — from how they are addressed ("Atul sir"), introductions, their role in the talk, or their voice staying the same through the call. Keep the same name for the same voice all through. Use "Speaker 1" / "Speaker 2" only for a voice you cannot match to anyone.`
+        : ''
+      const res = await geminiJson(g, [{ file_data: { mime_type: gf.mimeType ?? mimeOf(path), file_uri: gf.uri } }, { text: REC_PROMPT + who }], { transcript: { type: 'STRING' }, summary: { type: 'STRING' } })
       transcript = String(res.out.transcript ?? '')
       summary = String(res.out.summary ?? '')
       inTok = res.inTok
       outTok = res.outTok
+      await admin.from('ai_usage').insert({ tenant_id: r.tenant_id, integration_id: g.id, model: g.model, feature: 'meeting_transcript', input_tokens: inTok, output_tokens: outTok, member_id: null })
+      inTok = 0
+      outTok = 0
+      // Claude reads Gemini's transcript: fixes speaker names and spellings (not what was said) and writes the summary
+      if (transcript) {
+        const fixed = await claudeCheck(admin, r.tenant_id, transcript, names, deadline).catch((e) => {
+          console.log('claude check', (e as Error).message)
+          return null
+        })
+        if (fixed) {
+          transcript = fixed.transcript
+          if (fixed.summary) summary = fixed.summary
+        }
+      }
     }
-    await admin.from('ai_usage').insert({ tenant_id: r.tenant_id, integration_id: g.id, model: g.model, feature: 'meeting_summary', input_tokens: inTok, output_tokens: outTok, member_id: null })
+    if (inTok || outTok) await admin.from('ai_usage').insert({ tenant_id: r.tenant_id, integration_id: g.id, model: g.model, feature: 'meeting_summary', input_tokens: inTok, output_tokens: outTok, member_id: null })
     await admin.from('meeting_recordings').update({ transcript: transcript || null, summary: summary || null, ai_status: 'done', ai_error: null, ai_at: new Date().toISOString() }).eq('id', id)
+    // an imported recording's meeting: "<client> - <purpose>" as its title
+    if (summary) await titleImported(admin, g, id).catch((e) => console.log('title', (e as Error).message))
     // the summary as a note on the meeting's lead (once)
     if (summary && r.meeting_id && !r.note_added) {
       const { data: m } = await admin.from('meetings').select('lead_id, meeting_date, kind').eq('id', r.meeting_id).maybeSingle()
@@ -833,6 +1161,256 @@ async function workRecording(admin: SupabaseClient, id: string, deadline: number
 }
 
 // ---------------- handler ----------------
+// ---------------- recordings → the client's Google Drive (Zoom accounts with "Save recordings in Google Drive") ----------------
+const NICE: Record<string, string> = {
+  shared_screen_with_speaker_view: 'Screen with speaker',
+  'shared_screen_with_speaker_view(CC)': 'Screen with speaker (captions)',
+  shared_screen_with_gallery_view: 'Screen with gallery',
+  speaker_view: 'Speaker view',
+  active_speaker: 'Active speaker',
+  gallery_view: 'Gallery view',
+  shared_screen: 'Screen share',
+  audio_only: 'Audio',
+  audio_transcript: 'Transcript',
+  chat_file: 'Chat',
+  closed_caption: 'Captions',
+  timeline: 'Timeline',
+  summary: 'Summary',
+  poll: 'Poll results',
+}
+const MIME: Record<string, string> = { mp4: 'video/mp4', m4a: 'audio/mp4', vtt: 'text/vtt', txt: 'text/plain', json: 'application/json', csv: 'text/csv' }
+const monthName = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
+
+/** a recording to copy: its files (every file Zoom has; else what BizDock kept) → drive_copy_files */
+async function driveFind(admin: SupabaseClient, c: { recording_id: string; tenant_id: string; zoom_account_id: string; drive_integration_id: string }) {
+  const { data: r } = await admin.from('meeting_recordings').select('*').eq('id', c.recording_id).maybeSingle()
+  if (!r) return
+  const files: { source_key: string; name: string; mime: string | null; size: number | null; source_url: string }[] = []
+  const a = await loadAccount(admin, c.zoom_account_id)
+  let gone = false
+  if (a && r.zoom_uuid) {
+    try {
+      const rec = await zoom(a, 'GET', `/meetings/${uuidPath(String(r.zoom_uuid))}/recordings`)
+      const list = ((rec.recording_files as Row[]) ?? []).filter((f) => f.download_url && (!f.status || f.status === 'completed'))
+      // each person's own audio (Zoom: "Record a separate audio file for each participant")
+      const people = ((rec.participant_audio_files as Row[]) ?? []).filter((f) => f.download_url && (!f.status || f.status === 'completed'))
+      // Zoom's own file names: GMT<start, UTC>_Recording<view>.<ext>
+      const st = new Date(String(rec.start_time ?? r.recorded_at ?? r.created_at))
+      const p2 = (n: number) => String(n).padStart(2, '0')
+      const base = `GMT${st.getUTCFullYear()}${p2(st.getUTCMonth() + 1)}${p2(st.getUTCDate())}-${p2(st.getUTCHours())}${p2(st.getUTCMinutes())}${p2(st.getUTCSeconds())}_Recording`
+      const seen = new Map<string, number>()
+      const add = (f: Row, name: string) => {
+        const n = (seen.get(name) ?? 0) + 1
+        seen.set(name, n)
+        const ext = name.slice(name.lastIndexOf('.') + 1)
+        const unique = n > 1 ? name.replace(/(\.[^.]+)$/, `_${n}$1`) : name
+        files.push({ source_key: String(f.id ?? `${f.file_type}-${files.length}`), name: unique, mime: MIME[ext] ?? null, size: Number(f.file_size) || null, source_url: String(f.download_url) })
+      }
+      for (const f of list) {
+        const ext = String(f.file_extension ?? f.file_type ?? 'bin').toLowerCase()
+        const type = String(f.recording_type ?? '')
+        const name =
+          type === 'audio_only' ? `${base}.m4a`
+          : type === 'audio_transcript' ? `${base}.transcript.vtt`
+          : type === 'chat_file' ? `${base}.chat.txt`
+          : type === 'closed_caption' ? `${base}.cc.vtt`
+          : type === 'timeline' ? `${base}.timeline.json`
+          : `${base}_${(NICE[type] ?? type ?? String(f.file_type ?? 'file')).toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '')}.${ext}`
+        add(f, name)
+      }
+      people.forEach((f, i) => add(f, `${base}_separate${i + 1}${f.file_name ? `_${String(f.file_name).replace(/[\\/:*?"<>|]+/g, '').slice(0, 60)}` : ''}.m4a`))
+      if (!list.length) gone = true
+    } catch (e) {
+      if (e instanceof ZoomError && (e.status === 404 || e.code === 3301)) gone = true
+      else {
+        await admin.from('meeting_recordings').update({ drive_error: (e as Error).message.slice(0, 300) }).eq('id', r.id)
+        return
+      }
+    }
+  } else gone = true
+  // not on Zoom any more: the copies BizDock kept (video / audio, transcript, summary)
+  if (gone) {
+    if (r.video_path) files.push({ source_key: 'bizdock-video', name: 'Video.mp4', mime: 'video/mp4', size: Number(r.video_size) || null, source_url: `storage:${r.video_path}` })
+    if (r.audio_path) files.push({ source_key: 'bizdock-audio', name: 'Audio.m4a', mime: 'audio/mp4', size: Number(r.audio_size) || null, source_url: `storage:${r.audio_path}` })
+    if (r.transcript) files.push({ source_key: 'bizdock-transcript', name: 'Transcript.txt', mime: 'text/plain', size: null, source_url: 'text:transcript' })
+    if (r.summary) files.push({ source_key: 'bizdock-summary', name: 'Summary.txt', mime: 'text/plain', size: null, source_url: 'text:summary' })
+  }
+  if (!files.length) {
+    await admin.from('meeting_recordings').update({ drive_status: 'gone', drive_error: 'No recording files on Zoom or in BizDock any more.' }).eq('id', r.id)
+    return
+  }
+  const { error } = await admin
+    .from('drive_copy_files')
+    .upsert(files.map((f) => ({ ...f, tenant_id: r.tenant_id, recording_id: r.id })), { onConflict: 'recording_id,source_key', ignoreDuplicates: true })
+  if (error) {
+    await admin.from('meeting_recordings').update({ drive_error: error.message.slice(0, 300) }).eq('id', r.id)
+    return
+  }
+  await admin.from('meeting_recordings').update({ drive_status: 'waiting', drive_error: null, drive_integration_id: c.drive_integration_id }).eq('id', r.id)
+}
+
+/** one file → Drive: a resumable upload streamed from Zoom (or BizDock's copy); a cut-off one carries on next time */
+async function driveCopy(admin: SupabaseClient, fileId: string, deadline: number) {
+  const { data: f } = await admin.from('drive_copy_files').select('*').eq('id', fileId).maybeSingle()
+  if (!f || !['waiting', 'copying'].includes(f.status)) return
+  const { data: r } = await admin.from('meeting_recordings').select('*').eq('id', f.recording_id).maybeSingle()
+  const failed = async (msg: string) => {
+    const tries = Number(f.tries) + 1
+    await admin.from('drive_copy_files').update({ tries, error: msg.slice(0, 300), status: tries >= 5 ? 'error' : 'copying', updated_at: new Date().toISOString() }).eq('id', f.id)
+    if (tries >= 5 && r) await admin.from('meeting_recordings').update({ drive_status: 'error', drive_error: `${f.name}: ${msg}`.slice(0, 300) }).eq('id', r.id)
+  }
+  if (!r) return failed('The recording was removed.')
+  try {
+    // the Drive the Zoom account picked (when the recording was found)
+    const { data: conn } = await admin
+      .from('integrations')
+      .select('id')
+      .eq('id', String(r.drive_integration_id ?? ''))
+      .eq('tenant_id', f.tenant_id)
+      .eq('provider', 'google_drive')
+      .eq('status', 'connected')
+      .maybeSingle()
+    if (!conn) throw new Error('Its Google Drive isn’t connected any more.')
+    const token = await googleToken(admin, conn.id)
+    // its folder: <the Zoom account's folder, else My Drive> / BizDock / Zoom / <the meeting's title in BizDock · date, time>
+    let folder = r.drive_folder_id as string | null
+    if (!folder) {
+      const parent = (
+        r.meeting_id
+          ? (await admin.from('meetings').select('zoom_account_id, title, lead:leads(first_name, last_name)').eq('id', r.meeting_id).maybeSingle()).data
+          : (await admin.from('events').select('zoom_account_id, title').eq('id', r.event_id).maybeSingle()).data
+      ) as { zoom_account_id?: string; title?: string | null; lead?: { first_name?: string; last_name?: string } | null } | null
+      const { data: acc } = await admin.from('integrations').select('label, config').eq('id', r.zoom_account_id ?? parent?.zoom_account_id ?? '').maybeSingle()
+      // the meeting's title in BizDock (after the recording, AI names it by the lead / attendees), else the lead, else Zoom's topic
+      const who = [parent?.lead?.first_name, parent?.lead?.last_name].filter(Boolean).join(' ')
+      const title = String(parent?.title || (who ? `Meeting with ${who}` : '') || r.title || 'Zoom meeting').replace(/[\\/]+/g, '-').slice(0, 140)
+      const picked = String((acc?.config as Record<string, string> | null)?.drive_folder_id ?? '').replace(/[^\w-]/g, '')
+      const at = new Date(Date.parse(String(r.recorded_at ?? r.created_at)) + 330 * 60_000)
+      const day = `${String(at.getUTCDate()).padStart(2, '0')} ${monthName[at.getUTCMonth()]} ${at.getUTCFullYear()}`
+      const h = at.getUTCHours()
+      const hm = `${String(h % 12 || 12).padStart(2, '0')}.${String(at.getUTCMinutes()).padStart(2, '0')} ${h < 12 ? 'AM' : 'PM'}`
+      const meetingFolder = `${title} · ${day}, ${hm}`
+      // <the picked folder (else My Drive)> / BizDock / Zoom / <meeting>
+      folder = picked
+        ? await ensureFolder(admin, f.tenant_id, token, ['BizDock', 'Zoom', meetingFolder], conn.id, picked)
+        : await ensureFolder(admin, f.tenant_id, token, ['BizDock', 'Zoom', meetingFolder], conn.id)
+      await admin.from('meeting_recordings').update({ drive_folder_id: folder, drive_status: 'copying' }).eq('id', r.id)
+    }
+    const src = String(f.source_url)
+
+    // already in that folder (a copy made before, or the client's own): not again
+    const esc = String(f.name).replace(/\\/g, '\\\\').replace(/'/g, "\\'")
+    const have = await fetch(
+      `https://www.googleapis.com/drive/v3/files?${new URLSearchParams({ q: `name='${esc}' and '${folder}' in parents and trashed=false`, fields: 'files(id)', pageSize: '1', supportsAllDrives: 'true', includeItemsFromAllDrives: 'true' })}`,
+      { headers: { Authorization: `Bearer ${token}` } },
+    )
+      .then((x) => x.json())
+      .catch(() => ({}))
+    if (have?.files?.[0]?.id && !f.upload_url) {
+      await admin.from('drive_copy_files').update({ status: 'done', drive_file_id: have.files[0].id, error: null, updated_at: new Date().toISOString() }).eq('id', f.id)
+      const { data: left } = await admin.from('drive_copy_files').select('id').eq('recording_id', r.id).neq('status', 'done').limit(1)
+      if (!left?.length) await admin.from('meeting_recordings').update({ drive_status: 'done', drive_error: null, drive_at: new Date().toISOString() }).eq('id', r.id)
+      return
+    }
+
+    // small text: straight in one go
+    if (src.startsWith('text:')) {
+      const text = String(src === 'text:summary' ? (r.summary ?? '') : (r.transcript ?? ''))
+      const url = await uploadSession(token, { name: f.name, parents: [folder], mimeType: 'text/plain' }, new TextEncoder().encode(text).length || null)
+      const up = await fetch(url, { method: 'PUT', headers: { 'Content-Type': 'text/plain' }, body: text })
+      const d = await up.json().catch(() => ({}))
+      if (!up.ok || !d.id) throw new Error(d?.error?.message ?? `Google Drive error ${up.status}`)
+      await admin.from('drive_copy_files').update({ status: 'done', drive_file_id: d.id, error: null, updated_at: new Date().toISOString() }).eq('id', f.id)
+    } else {
+      // the source: Zoom (with the account's token) or BizDock's storage copy
+      const fetchSource = async (from: number) => {
+        const headers: Record<string, string> = from > 0 ? { Range: `bytes=${from}-` } : {}
+        if (src.startsWith('storage:')) {
+          return await fetch(`${SUPA_URL}/storage/v1/object/${REC_BUCKET}/${src.slice(8)}`, { headers: { ...headers, Authorization: `Bearer ${SERVICE_KEY}`, apikey: SERVICE_KEY } })
+        }
+        const parent = r.meeting_id
+          ? (await admin.from('meetings').select('zoom_account_id').eq('id', r.meeting_id).maybeSingle()).data
+          : (await admin.from('events').select('zoom_account_id').eq('id', r.event_id).maybeSingle()).data
+        const a = await loadAccount(admin, r.zoom_account_id ?? parent?.zoom_account_id)
+        if (!a) throw new Error('its Zoom account was removed or switched off')
+        return await fetch(`${src}${src.includes('?') ? '&' : '?'}access_token=${await tokenFor(a)}`, { headers })
+      }
+      let size = Number(f.size) || 0
+      let url = f.upload_url as string | null
+      let from = 0
+      if (url && size) {
+        const st = await uploadStatus(url, size)
+        if (st.id) {
+          await admin.from('drive_copy_files').update({ status: 'done', drive_file_id: st.id, bytes_done: size, error: null, updated_at: new Date().toISOString() }).eq('id', f.id)
+          url = null
+        } else if (st.gone) url = null
+        else from = st.offset
+      }
+      const { data: now } = await admin.from('drive_copy_files').select('status').eq('id', f.id).maybeSingle()
+      if (now?.status !== 'done') {
+        let res = await fetchSource(from)
+        if (!res.ok || !res.body) throw new Error(`download answered ${res.status}`)
+        // the server ignored the range: start over
+        if (from > 0 && res.status !== 206) {
+          await res.body.cancel()
+          from = 0
+          url = null
+          res = await fetchSource(0)
+          if (!res.ok || !res.body) throw new Error(`download answered ${res.status}`)
+        }
+        if (!size) size = Number(res.headers.get('content-length')) || 0
+        if (!size || (from === 0 && size < 8 * 1024 * 1024)) {
+          // small files (and unknown sizes): read them whole, then one upload with their real length
+          // (Zoom's file_size for some small files, e.g. the AI Summary JSON, isn't the size it sends → Drive answered 400)
+          const buf = new Uint8Array(await res.arrayBuffer())
+          size = buf.length
+          const u = await uploadSession(token, { name: f.name, parents: [folder], ...(f.mime ? { mimeType: f.mime } : {}) }, size || null)
+          const up = await fetch(u, { method: 'PUT', body: buf })
+          const d = await up.json().catch(() => ({}))
+          if (!up.ok || !d.id) throw new Error(d?.error?.message ?? `Google Drive error ${up.status}`)
+          await admin.from('drive_copy_files').update({ status: 'done', drive_file_id: d.id, size, bytes_done: size, error: null, updated_at: new Date().toISOString() }).eq('id', f.id)
+        } else {
+          if (!url) {
+            url = await uploadSession(token, { name: f.name, parents: [folder], ...(f.mime ? { mimeType: f.mime } : {}) }, size)
+            from = 0
+          }
+          await admin.from('drive_copy_files').update({ status: 'copying', upload_url: url, size, bytes_done: from, updated_at: new Date().toISOString() }).eq('id', f.id)
+          // stream the rest; stopped before the time runs out (the next run carries on from what Google has)
+          const stop = new AbortController()
+          const timer = setTimeout(() => stop.abort(), Math.max(10_000, deadline - Date.now() - 20_000))
+          try {
+            const up = await fetch(url, {
+              method: 'PUT',
+              headers: { 'Content-Length': String(size - from), 'Content-Range': `bytes ${from}-${size - 1}/${size}`, ...(f.mime ? { 'Content-Type': f.mime } : {}) },
+              body: res.body,
+              signal: stop.signal,
+              duplex: 'half',
+            } as RequestInit)
+            const d = await up.json().catch(() => ({}))
+            if (!up.ok || !d.id) throw new Error(d?.error?.message ?? `Google Drive answered ${up.status}`)
+            await admin.from('drive_copy_files').update({ status: 'done', drive_file_id: d.id, bytes_done: size, error: null, updated_at: new Date().toISOString() }).eq('id', f.id)
+          } catch (e) {
+            if (stop.signal.aborted) {
+              // not a failure: carries on next run
+              const st = await uploadStatus(url, size)
+              await admin.from('drive_copy_files').update({ bytes_done: st.offset, updated_at: new Date().toISOString() }).eq('id', f.id)
+              return
+            }
+            throw e
+          } finally {
+            clearTimeout(timer)
+          }
+        }
+      }
+    }
+    // every file of the recording in Drive → done
+    const { data: left } = await admin.from('drive_copy_files').select('id').eq('recording_id', r.id).neq('status', 'done').limit(1)
+    if (!left?.length) await admin.from('meeting_recordings').update({ drive_status: 'done', drive_error: null, drive_at: new Date().toISOString() }).eq('id', r.id)
+  } catch (e) {
+    await failed((e as Error).message)
+  }
+}
+
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: cors })
   if (req.method !== 'POST') return fail('Use POST', 405)
@@ -877,6 +1455,31 @@ Deno.serve(async (req) => {
       }
       return json({ done })
     }
+    if (action === 'rec_titles') {
+      // imported recordings' meetings still named after Zoom's topic → "<client> - <purpose>" (up to 15 a call)
+      const { data: recs } = await admin
+        .from('meeting_recordings')
+        .select('id, tenant_id, title, meeting:meetings!inner(title, zoom_import)')
+        .eq('meetings.zoom_import', true)
+        .eq('ai_status', 'done')
+        .not('summary', 'is', null)
+        .limit(200)
+      const todo = ((recs ?? []) as unknown as { id: string; tenant_id: string; title: string; meeting: { title: string } }[]).filter((x) => String(x.meeting?.title ?? '').trim() === String(x.title ?? '').trim()).slice(0, 15)
+      const done = []
+      for (const x of todo) {
+        const g = await geminiFor(admin, x.tenant_id)
+        if ('error' in g) {
+          done.push({ id: x.id, error: g.error })
+          continue
+        }
+        try {
+          done.push({ id: x.id, ...(await titleImported(admin, g, x.id)) })
+        } catch (e) {
+          done.push({ id: x.id, error: (e as Error).message })
+        }
+      }
+      return json({ done })
+    }
     if (action === 'rec_work') {
       // up to ~4.5 minutes: claim a recording, work on it, let it go, next
       const deadline = Date.now() + 270_000
@@ -892,6 +1495,48 @@ Deno.serve(async (req) => {
         n++
       }
       return json({ worked: n })
+    }
+    if (action === 'drive') {
+      // recordings → the client's Google Drive: look at new ones, then upload files for up to ~4.5 minutes
+      const deadline = Date.now() + 270_000
+      const { data: todo } = await admin.rpc('drive_candidates', { p_limit: 5 })
+      for (const c of (todo ?? []) as { recording_id: string; tenant_id: string; zoom_account_id: string; drive_integration_id: string }[]) await driveFind(admin, c)
+      let n = 0
+      while (Date.now() < deadline - 60_000) {
+        const { data: id } = await admin.rpc('drive_claim')
+        if (!id) break
+        try {
+          await driveCopy(admin, String(id), deadline)
+        } finally {
+          await admin.from('drive_copy_files').update({ lease_until: null }).eq('id', String(id))
+        }
+        n++
+      }
+      // "Delete from Zoom after it is in Drive": every file of the recording is in Drive → the Zoom cloud recording to Zoom's trash
+      let deleted = 0
+      const { data: del } = await admin.rpc('zoom_delete_candidates', { p_limit: 10 })
+      for (const d of (del ?? []) as { recording_id: string; zoom_account_id: string; zoom_uuid: string }[]) {
+        if (Date.now() > deadline) break
+        const a = await loadAccount(admin, d.zoom_account_id)
+        if (!a) continue
+        try {
+          await zoom(a, 'DELETE', `/meetings/${uuidPath(d.zoom_uuid)}/recordings?action=trash`)
+          await admin.from('meeting_recordings').update({ zoom_deleted_at: new Date().toISOString(), zoom_delete_error: null }).eq('id', d.recording_id)
+          deleted++
+        } catch (e) {
+          // already gone from Zoom: nothing left to delete
+          if (e instanceof ZoomError && (e.status === 404 || e.code === 3301)) {
+            await admin.from('meeting_recordings').update({ zoom_deleted_at: new Date().toISOString(), zoom_delete_error: 'Already gone from Zoom' }).eq('id', d.recording_id)
+            continue
+          }
+          const { data: cur } = await admin.from('meeting_recordings').select('zoom_delete_tries').eq('id', d.recording_id).maybeSingle()
+          await admin
+            .from('meeting_recordings')
+            .update({ zoom_delete_tries: Number(cur?.zoom_delete_tries ?? 0) + 1, zoom_delete_error: (e as Error).message.slice(0, 300) })
+            .eq('id', d.recording_id)
+        }
+      }
+      return json({ found: (todo ?? []).length, worked: n, deleted })
     }
     if (action === 'book_meeting') {
       const { data: m } = await admin.from('meetings').select('*, lead:leads(first_name, last_name)').eq('id', String(b.meeting_id)).maybeSingle()
@@ -956,19 +1601,114 @@ Deno.serve(async (req) => {
     return fail('Unknown action')
   }
 
+  // ---- anyone with the link: <app>/join/<meeting-id> → the Zoom meeting (its registration form when it needs one) ----
+  if (action === 'join') {
+    const zid = String(b.zoom_id ?? '').replace(/\D/g, '')
+    const tid = String(b.tenant_id ?? '')
+    if (zid.length < 9 || !/^[0-9a-f-]{36}$/i.test(tid)) return fail('Meeting not found.', 404)
+    const { data: rows } = await admin
+      .from('meetings')
+      .select('title, meeting_date, start_time, end_time, status, link, needs_registration, zoom_registration_url')
+      .eq('tenant_id', tid)
+      .eq('zoom_meeting_id', zid)
+      .neq('status', 'cancelled')
+      .order('meeting_date')
+      .order('start_time')
+    const list = (rows ?? []) as Row[]
+    if (!list.length) return fail('This meeting is no longer on.', 404)
+    // the session on now, else the next one, else the last one
+    const now = Date.now()
+    const at = (r: Row, t: string) => Date.parse(`${r.meeting_date}T${String(r[t]).slice(0, 5)}:00+05:30`)
+    const pick = list.find((r) => at(r, 'end_time') >= now) ?? list[list.length - 1]
+    const url = pick.needs_registration && pick.zoom_registration_url ? String(pick.zoom_registration_url) : String(pick.link ?? '')
+    if (!url.startsWith('http')) return fail('The meeting link isn’t ready yet — please try again in a minute.', 404)
+    return json({ url, title: pick.title ?? null, date: pick.meeting_date, start: String(pick.start_time).slice(0, 5), end: String(pick.end_time).slice(0, 5), ended: at(pick, 'end_time') < now })
+  }
+
   // ---- anyone with the link: <app>/zoom/<meeting-id> ----
   if (action === 'watch') {
-    const zid = String(b.zoom_id ?? '').replace(/\D/g, '')
+    // a share link made from Copy link (recording_share_links): its own expiry and what it shows
+    const token = String(b.zoom_id ?? '')
+    if (/^r[0-9a-f]{15}$/.test(token)) {
+      const tid = String(b.tenant_id ?? '')
+      const { data: link } = await admin.from('recording_share_links').select('*').eq('token', token).eq('tenant_id', tid).maybeSingle()
+      if (!link) return fail('Recording not found.', 404)
+      if (link.expires_at && new Date(link.expires_at).getTime() <= Date.now()) return fail('This link has expired.', 410)
+      const { data: rec } = await admin
+        .from('meeting_recordings')
+        .select('title, recorded_at, duration_sec, video_path, audio_path, summary, transcript, zoom_transcript, notes, meeting_id, event_id, zoom_uuid')
+        .eq('id', link.recording_id)
+        .maybeSingle()
+      if (!rec) return fail('Recording not found.', 404)
+      // Attendees, Q&A, Chat: the recording's own session (a meeting held twice = 2 sessions); names only, no emails
+      const col = rec.meeting_id ? 'meeting_id' : 'event_id'
+      const parent = rec.meeting_id ?? rec.event_id
+      const session = <T extends { zoom_session?: string | null }>(rows: T[]) =>
+        !rec.zoom_uuid || !rows.some((x) => x.zoom_session) ? rows : rows.filter((x) => x.zoom_session === rec.zoom_uuid)
+      const attendees =
+        link.show_attendees && parent
+          ? session(((await admin.from('zoom_attendance').select('name, join_time, leave_time, minutes, zoom_session').eq(col, parent).order('join_time')).data ?? []) as Row[])
+              .map((x) => ({ name: x.name ?? null, join_time: x.join_time ?? null, leave_time: x.leave_time ?? null, minutes: x.minutes ?? 0 }))
+          : null
+      const said =
+        (link.show_qa || link.show_chat) && parent
+          ? session(((await admin.from('zoom_comments').select('kind, name, body, answer, said_at, zoom_session').eq(col, parent).order('said_at')).data ?? []) as Row[])
+          : []
+      const talk = (k: string) => said.filter((x) => x.kind === k).map((x) => ({ name: x.name ?? null, body: x.body, answer: x.answer ?? null, said_at: x.said_at ?? null }))
+      const left = link.expires_at ? Math.floor((new Date(link.expires_at).getTime() - Date.now()) / 1000) : 6 * 3600
+      const ttl = Math.max(60, Math.min(6 * 3600, left))
+      const sign = async (path: string | null) => (path ? (await admin.storage.from(REC_BUCKET).createSignedUrl(path, ttl)).data?.signedUrl ?? null : null)
+      if (link.show_video && !rec.video_path && !rec.audio_path) return fail('The recording isn’t ready yet — please check again a little later.', 404)
+      return json({
+        title: rec.title,
+        recorded_at: rec.recorded_at,
+        duration_sec: rec.duration_sec,
+        expires_at: link.expires_at,
+        show: {
+          video: link.show_video,
+          attendees: !!link.show_attendees,
+          zoom_transcript: !!link.show_zoom_transcript,
+          transcript: link.show_transcript,
+          summary: link.show_summary,
+          qa: !!link.show_qa,
+          chat: !!link.show_chat,
+          notes: link.show_notes,
+        },
+        allow_download: !!link.allow_download,
+        video_url: link.show_video ? await sign(rec.video_path) : null,
+        audio_url: link.show_video && !rec.video_path ? await sign(rec.audio_path) : null,
+        summary: link.show_summary ? rec.summary ?? null : null,
+        notes: link.show_notes ? rec.notes ?? null : null,
+        transcript: link.show_transcript ? rec.transcript ?? null : null,
+        zoom_transcript: link.show_zoom_transcript ? rec.zoom_transcript ?? null : null,
+        attendees,
+        qa: link.show_qa ? talk('qa') : null,
+        chat: link.show_chat ? talk('chat') : null,
+      })
+    }
+    // <meeting-id>, or <meeting-id>-<yyyymmdd> for one session of a recurring meeting, or
+    // <meeting-id>-<yyyymmdd>-<hhmm> for a meeting imported from a Zoom recording (auto-import / manual import)
+    const [rawId, rawDay, rawTime] = String(b.zoom_id ?? '').split('-')
+    const zid = rawId.replace(/\D/g, '')
+    const day = /^\d{8}$/.test(rawDay ?? '') ? `${rawDay.slice(0, 4)}-${rawDay.slice(4, 6)}-${rawDay.slice(6)}` : null
+    const hm = /^\d{4}$/.test(rawTime ?? '') ? `${rawTime.slice(0, 2)}:${rawTime.slice(2)}` : null
     const tid = String(b.tenant_id ?? '')
     if (zid.length < 9 || !/^[0-9a-f-]{36}$/i.test(tid)) return fail('Recording not found.', 404)
     const [{ data: m }, { data: ev }] = await Promise.all([
-      admin.from('meetings').select('id').eq('tenant_id', tid).eq('zoom_meeting_id', zid).limit(1).maybeSingle(),
-      admin.from('events').select('id').eq('tenant_id', tid).eq('zoom_webinar_id', zid).limit(1).maybeSingle(),
+      (day && hm
+        ? admin.from('meetings').select('id').eq('tenant_id', tid).eq('zoom_import', true).eq('agenda', `Zoom meeting ${zid}`).eq('meeting_date', day).gte('start_time', `${hm}:00`).lte('start_time', `${hm}:59`)
+        : day
+          ? admin.from('meetings').select('id').eq('tenant_id', tid).eq('zoom_meeting_id', zid).eq('meeting_date', day)
+          : admin.from('meetings').select('id').eq('tenant_id', tid).eq('zoom_meeting_id', zid))
+        .order('meeting_date', { ascending: false })
+        .limit(1)
+        .maybeSingle(),
+      day && hm ? Promise.resolve({ data: null }) : admin.from('events').select('id').eq('tenant_id', tid).eq('zoom_webinar_id', zid).limit(1).maybeSingle(),
     ])
     if (!m && !ev) return fail('Recording not found.', 404)
     const { data: rec } = await admin
       .from('meeting_recordings')
-      .select('title, recorded_at, duration_sec, video_path, audio_path, summary, transcript')
+      .select('title, recorded_at, duration_sec, video_path, audio_path, summary, transcript, notes')
       .eq('tenant_id', tid)
       .eq(m ? 'meeting_id' : 'event_id', (m ?? ev)!.id)
       .eq('copy_status', 'done')
@@ -977,7 +1717,7 @@ Deno.serve(async (req) => {
       .maybeSingle()
     if (!rec || (!rec.video_path && !rec.audio_path)) return fail('The recording isn’t ready yet — please check again a little later.', 404)
     const sign = async (path: string | null) => (path ? (await admin.storage.from(REC_BUCKET).createSignedUrl(path, 6 * 3600)).data?.signedUrl ?? null : null)
-    return json({ title: rec.title, recorded_at: rec.recorded_at, duration_sec: rec.duration_sec, video_url: await sign(rec.video_path), audio_url: await sign(rec.audio_path), summary: rec.summary ?? null, transcript: rec.transcript ?? null })
+    return json({ title: rec.title, recorded_at: rec.recorded_at, duration_sec: rec.duration_sec, video_url: await sign(rec.video_path), audio_url: await sign(rec.audio_path), summary: rec.summary ?? null, transcript: rec.transcript ?? null, notes: rec.notes ?? null })
   }
 
   // ---- from the app ----
@@ -1003,11 +1743,167 @@ Deno.serve(async (req) => {
     }
   }
 
+  if (action === 'past_list' || action === 'past_import') {
+    // Auto-import recordings → Import past recordings: a watched meeting ID's cloud recordings from the last 60 days on Zoom
+    // (they came before the ID was on the list, so Zoom's webhook skipped them); the picked ones are imported like the webhook does
+    const { data: row } = await ownRow(asCaller, admin, String(b.integration_id), 'zoom', '*')
+    if (!row) return fail('Account not found.', 404)
+    const acc = toAccount(row)
+    const zoomId = String(b.zoom_meeting_id ?? '').replace(/\D/g, '')
+    if (!zoomId) return fail('No meeting ID.')
+    // Manual import: any meeting ID, into the member picked (not added to the auto-import list)
+    const manualMember = b.member_id ? String(b.member_id) : ''
+    if (manualMember) {
+      const { data: mem } = await admin.from('tenant_members').select('id').eq('id', manualMember).eq('tenant_id', acc.tenant_id).maybeSingle()
+      if (!mem) return fail('Team member not found.')
+    } else {
+      const { data: watched } = await admin.from('zoom_watched_meetings').select('id').eq('integration_id', acc.id).eq('zoom_meeting_id', zoomId).limit(1)
+      if (!watched?.length) return fail('Add this meeting ID to Auto-import recordings first.')
+    }
+    // the account's recordings, 30 days at a time (Zoom's limit), only this meeting ID
+    const found: Row[] = []
+    try {
+      const day = (d: Date) => d.toISOString().slice(0, 10)
+      for (let w = 0; w < 2; w++) {
+        const to = new Date(Date.now() - w * 30 * 86_400_000 + 86_400_000)
+        const from = new Date(to.getTime() - 30 * 86_400_000)
+        let next = ''
+        do {
+          const page = await zoom(acc, 'GET', `/users/${hostOf(acc)}/recordings?${new URLSearchParams({ from: day(from), to: day(to), page_size: '300', ...(next ? { next_page_token: next } : {}) })}`)
+          for (const m of ((page.meetings as Row[]) ?? [])) if (String(m.id) === zoomId) found.push(m)
+          next = String(page.next_page_token ?? '')
+        } while (next)
+      }
+    } catch (e) {
+      return fail((e as Error).message)
+    }
+    const uniq = [...new Map(found.map((m) => [String(m.uuid), m])).values()]
+    const { data: have } = uniq.length
+      ? await admin.from('meeting_recordings').select('zoom_uuid').eq('tenant_id', acc.tenant_id).in('zoom_uuid', uniq.map((m) => String(m.uuid)))
+      : { data: [] }
+    const done = new Set(((have ?? []) as { zoom_uuid: string }[]).map((x) => x.zoom_uuid))
+    if (action === 'past_list') {
+      return json({
+        recordings: uniq
+          .map((m) => {
+            const files = ((m.recording_files as Row[]) ?? []) as Row[]
+            return {
+              uuid: String(m.uuid),
+              topic: String(m.topic ?? ''),
+              start_time: String(m.start_time ?? ''),
+              duration: Number(m.duration ?? 0),
+              size: Number(m.total_size ?? 0) || files.reduce((t, f) => t + (Number(f.file_size) || 0), 0),
+              ready: files.some((f) => ['MP4', 'M4A'].includes(String(f.file_type)) && (!f.status || f.status === 'completed')),
+              imported: done.has(String(m.uuid)),
+            }
+          })
+          .sort((a, b2) => b2.start_time.localeCompare(a.start_time)),
+      })
+    }
+    const want = new Set(((b.uuids ?? []) as unknown[]).map(String))
+    const account = String((row.config as Record<string, string> | null)?.account_id || (row.config as Record<string, string> | null)?.zoom_account_id || '')
+    if (!account && !manualMember) return fail('This Zoom account has no Zoom account ID saved: open its settings and press Save, or reconnect it.')
+    let imported = 0
+    const problems: string[] = []
+    for (const m of uniq.filter((x) => want.has(String(x.uuid)) && !done.has(String(x.uuid)))) {
+      const { data, error } = manualMember
+        ? await admin.rpc('zoom_import_recording_for', { p_integration: acc.id, p_member: manualMember, p_rec: { ...m, id: String(m.id) } })
+        : await admin.rpc('zoom_import_recording', { p_account: account, p_rec: { ...m, id: String(m.id) } })
+      if (error) problems.push(error.message)
+      else imported += Number((data as { imported?: number } | null)?.imported ?? 0)
+    }
+    if (!imported && problems.length) return fail(problems[0])
+    return json({ ok: true, imported })
+  }
+
+  if (action === 'link_check') {
+    // Check Zoom for recording: a meeting with a pasted Zoom link (BizDock didn't create it in Zoom). Each Zoom account of the
+    // workspace is asked for that meeting ID's sessions on the meeting's day; a finished recording closest to the meeting's
+    // time is attached (the same match Zoom's webhook uses), then copied, summarised, sent to Drive like any other
+    const { data: seen } = await asCaller.from('meetings').select('id').eq('id', String(b.id)).maybeSingle()
+    if (!seen) return fail('Not found.', 404)
+    const { data: m } = await admin.from('meetings').select('id, tenant_id, meeting_date, link_zoom_id').eq('id', String(b.id)).maybeSingle()
+    if (!m?.link_zoom_id) return fail('This meeting has no Zoom meeting link.')
+    const { data: accs } = await admin.from('integrations').select('id').eq('tenant_id', m.tenant_id).eq('provider', 'zoom').eq('is_enabled', true)
+    if (!accs?.length) return fail('No Zoom account is connected in System Connections.')
+    const day = String(m.meeting_date)
+    let added = 0
+    let processing = 0
+    let sessions = 0
+    let reached = false
+    const problems: string[] = []
+    for (const { id: accId } of accs as { id: string }[]) {
+      const a = await loadAccount(admin, accId)
+      if (!a) continue
+      // the meeting ID's sessions held that day (± a day around midnight), else its latest one
+      const keys = new Set<string>()
+      try {
+        const got = await zoom(a, 'GET', `/past_meetings/${m.link_zoom_id}/instances`)
+        reached = true
+        for (const x of ((got.meetings as Row[]) ?? [])) {
+          if (!x.uuid || !x.start_time) continue
+          const d = istDay(String(x.start_time))
+          const near = Math.abs(Date.parse(`${d}T00:00:00Z`) - Date.parse(`${day}T00:00:00Z`)) <= 86_400_000
+          if (near) keys.add(String(x.uuid))
+        }
+      } catch (e) {
+        // not a meeting of this account (or no meeting:read): try the next one
+        if (!(e instanceof ZoomError && (e.status === 404 || e.status === 400 || e.code === 3001))) problems.push((e as Error).message)
+      }
+      const recs: Row[] = []
+      if (keys.size) {
+        for (const k of keys) {
+          try {
+            recs.push(await zoom(a, 'GET', `/meetings/${uuidPath(k)}/recordings`))
+          } catch (e) {
+            if (!(e instanceof ZoomError && (e.status === 404 || e.code === 3301))) problems.push((e as Error).message)
+          }
+        }
+      } else {
+        try {
+          const rec = await zoom(a, 'GET', `/meetings/${m.link_zoom_id}/recordings`)
+          reached = true
+          recs.push(rec)
+        } catch (e) {
+          if (!(e instanceof ZoomError && (e.status === 404 || e.status === 400 || e.code === 3301 || e.code === 3001))) problems.push((e as Error).message)
+        }
+      }
+      for (const rec of recs) {
+        if (!rec.uuid || !rec.start_time) continue
+        const { data: match } = await admin.rpc('zoom_link_meeting_for', { p_tenant: m.tenant_id, p_zoom_id: String(m.link_zoom_id), p_start: rec.start_time })
+        if (match !== m.id) continue
+        const media = ((rec.recording_files as Row[]) ?? []).filter((f) => f.download_url && (f.file_type === 'MP4' || f.file_type === 'M4A'))
+        if (!media.length) continue
+        if (media.some((f) => f.status && f.status !== 'completed')) {
+          processing++
+          continue
+        }
+        const { data: res, error } = await admin.rpc('zoom_attach_recording', { p_meeting: m.id, p_integration: a.id, p_rec: rec })
+        if (error) problems.push(error.message)
+        else if (res === 'added') added++
+        else if (res === 'already') sessions++
+      }
+    }
+    if (added) return json({ ok: true, added, note: `Recording found on Zoom — it's being copied now; the summary follows in a few minutes.` })
+    if (processing) return json({ ok: true, added: 0, note: 'Zoom is still processing the recording. Please check again in a few minutes.' })
+    if (sessions) return json({ ok: true, added: 0, note: 'This meeting’s Zoom recording is already here.' })
+    if (problems.length) return fail(problems[0])
+    if (!reached) return fail('This Zoom meeting isn’t in any Zoom account connected in System Connections.')
+    return json({ ok: true, added: 0, note: 'No cloud recording on Zoom for this meeting yet (was cloud recording on?).' })
+  }
+
   if (action === 'rec_ai') {
     // the caller must be able to see the recording; it's queued (the worker runs every minute)
     const { data: seen } = await asCaller.from('meeting_recordings').select('id').eq('id', String(b.id)).maybeSingle()
     if (!seen) return fail('Not found.', 404)
-    await admin.from('meeting_recordings').update({ ai_status: 'waiting', ai_tries: 0, ai_error: null, ...(b.copy ? { copy_status: 'waiting', copy_tries: 0, copy_error: null } : {}) }).eq('id', String(b.id))
+    // Write again: the transcript is made again from the audio (Gemini, then checked by Claude), Zoom's own included —
+    // when BizDock keeps the audio or video (or copies it again); a link-only recording keeps its transcript
+    const { data: cur } = await admin.from('meeting_recordings').select('audio_path, video_path').eq('id', String(b.id)).maybeSingle()
+    const hasFile = !!(cur?.audio_path || cur?.video_path || b.copy)
+    await admin
+      .from('meeting_recordings')
+      .update({ ai_status: 'waiting', ai_tries: 0, ai_error: null, ...(hasFile ? { transcript: null } : {}), ...(b.copy ? { copy_status: 'waiting', copy_tries: 0, copy_error: null } : {}) })
+      .eq('id', String(b.id))
     return json({ ok: true })
   }
 

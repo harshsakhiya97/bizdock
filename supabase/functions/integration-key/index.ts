@@ -15,7 +15,7 @@ const json = (body: unknown, status = 200) => new Response(JSON.stringify(body),
 const fail = (message: string, status = 400) => json({ error: message }, status)
 
 /** the config values that are keys / secrets / tokens (same list as private.integration_secret_keys) */
-const SECRET_KEYS = ['api_key', 'access_token', 'key_secret', 'client_secret', 'developer_token', 'refresh_token', 'api_token', 'webhook_secret']
+const SECRET_KEYS = ['api_key', 'access_token', 'key_secret', 'client_secret', 'developer_token', 'refresh_token', 'api_token', 'webhook_secret', 'youtube_api_key', 'meta_ig_token', 'apify_token', 'google_client_secret', 'fb_app_secret', 'pi_key']
 
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: cors })
