@@ -13,6 +13,14 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.72',
+    date: '2026-12-15',
+    title: 'Webinar registration counts past 1,000',
+    fixed: [
+      'Webinar dates with more than 1,000 registrations: the calendar card, the date list and the Participants tab now count and show everyone (they stopped at 1,000).',
+    ],
+  },
+  {
     version: '0.71',
     date: '2026-12-15',
     title: 'Zoom recordings, Drive, Email, TagMango workflows',
