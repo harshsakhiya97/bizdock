@@ -19,7 +19,12 @@
 //   coupons: ₹0 orders (100% coupon) every 6 hours from each student's subscriptions (couponRun), and free services
 //            everyone gets with a purchase (Community) and revoked access (Revoked on the purchase) from the same subscriber list
 //   courses: with the services on every sync pass (/external/courses → tm_courses + tm_course_services)
-//   POST /tagmango/h/<hook key>/<event>           TagMango webhooks (only with a Platform Integrations key; not used for pulling)
+//   POST /tagmango/h/<hook key>/<event>           TagMango webhooks (Platform Integrations): each event, as it happens, starts
+//                                                 the workflows with a TagMango trigger for it (Workflows → TagMango); the person
+//                                                 is found by phone / email, else added as an enquiry. Students and purchases
+//                                                 still come from the 15-minute sync.
+//   POST { action: 'register', id }               from the app: ask TagMango to send its events here (the Platform
+//                                                 Integrations key, TagMango → Automation → Platform Integrations)
 import { createClient, type SupabaseClient } from 'npm:@supabase/supabase-js@2.49.4'
 
 const BASE = 'https://api-prod-new.tagmango.com'
@@ -91,8 +96,15 @@ async function tmCall(row: Row, path: string, body: unknown) {
   return (d.result && typeof d.result === 'object' ? d.result : d) as P
 }
 
-const save = (admin: SupabaseClient, row: Row, patch: Partial<Row['config']>, extra: P = {}) =>
-  admin.from('integrations').update({ config: { ...row.config, ...patch }, ...extra }).eq('id', row.id)
+/** what the person / instant events change on the connection meanwhile: always taken from the saved row (a sync run
+ *  that started earlier must not put back older keys or drop the instant-events sign-up) */
+const KEEP = ['api_key', 'pi_key', 'whitelabel_host', 'hook_key', 'webhooks', 'hooks_at', 'hooks_error', 'last_event_at']
+const save = async (admin: SupabaseClient, row: Row, patch: Partial<Row['config']>, extra: P = {}) => {
+  const { data: fresh } = await admin.from('integrations').select('config').eq('id', row.id).maybeSingle()
+  const now = (fresh?.config ?? {}) as P
+  const kept = Object.fromEntries(KEEP.filter((k) => k in now).map((k) => [k, now[k]]))
+  return admin.from('integrations').update({ config: { ...row.config, ...patch, ...kept }, ...extra }).eq('id', row.id)
+}
 
 /** one run (≤ 45 s): carries on the import / refresh where it stopped */
 async function run(admin: SupabaseClient, row: Row, force = false) {
@@ -442,20 +454,207 @@ async function couponRun(admin: SupabaseClient, row: Row, force = false) {
   return err ? { error: err } : { done: !(c.queue ?? []).length, left: (c.queue ?? []).length }
 }
 
+// ---------------- TagMango webhooks (Platform Integrations) → Workflows ----------------
+const FN_URL = `${Deno.env.get('SUPABASE_URL')}/functions/v1/tagmango`
+/** the events BizDock asks TagMango for */
+const HOOK_EVENTS = [
+  'order.created.all',
+  'order.recurring.created',
+  'order.refund.initiated',
+  'user.signup',
+  'account.free-mango-subscribed',
+  'lead.capture',
+  'course.progress',
+  'course.completed.all',
+  'webinar.attended',
+  'subscription.expired',
+]
+const sv = (v: unknown) => (v == null || v === '' ? null : String(v).trim() || null)
+/** first non-empty of these fields (TagMango's payloads differ a little per event; data.* too) */
+function pickP(p: P, ...keys: string[]) {
+  for (const root of [p, (p.data ?? {}) as P]) {
+    for (const k of keys) {
+      const v = k.split('.').reduce<unknown>((o, x) => (o && typeof o === 'object' ? (o as P)[x] : undefined), root)
+      if (sv(v)) return sv(v)
+    }
+  }
+  return null
+}
+/** India: the 10-digit number; elsewhere "+<code> <number>" */
+function hookPhone(p: P) {
+  const digits = String(pickP(p, 'phone', 'subscriberPhone', 'user.phone', 'fan.phone', 'mobile', 'phoneNumber') ?? '').replace(/\D/g, '')
+  if (!digits) return null
+  const dial = String(pickP(p, 'dialCode', 'countryCode', 'user.dialCode', 'fan.dialCode') ?? '+91').replace(/\D/g, '') || '91'
+  if (dial === '91') return digits.length > 10 ? digits.slice(-10) : digits
+  return `+${dial} ${digits}`
+}
+/** TagMango's event (+ the order's status) → the workflow trigger's event */
+function tmEventOf(ev: string, p: P): string | null {
+  if (ev.startsWith('order.created')) {
+    const st = (pickP(p, 'status', 'orderStatus', 'paymentStatus') ?? (ev === 'order.created.completed' ? 'completed' : '')).toLowerCase()
+    if (/complet|success|paid|captur/.test(st)) return 'order_completed'
+    if (/fail/.test(st)) return 'order_failed'
+    return 'order_initiated'
+  }
+  return (
+    {
+      'order.recurring.created': 'recurring',
+      'order.refund.initiated': 'refund',
+      'user.signup': 'user_signup',
+      'account.free-mango-subscribed': 'free_signup',
+      'lead.capture': 'lead_capture',
+      'course.progress': 'course_progress',
+      'course.completed.all': 'course_completed',
+      'course.completed': 'course_completed',
+      'webinar.attended': 'webinar_attended',
+      'subscription.expired': 'subscription_expired',
+    } as Record<string, string>
+  )[ev] ?? null
+}
+
+/** the person of a TagMango event: same last 10 digits, else same email; else added as an enquiry */
+async function hookLead(admin: SupabaseClient, tenant: string, p: P): Promise<{ id: string | null; created?: boolean; why?: string }> {
+  const phone = hookPhone(p)
+  const email = pickP(p, 'email', 'subscriberEmail', 'user.email', 'fan.email')?.toLowerCase() ?? null
+  if (phone) {
+    const last = phone.replace(/\D/g, '').slice(-10)
+    const { data } = await admin.from('leads').select('id, phone').eq('tenant_id', tenant).ilike('phone', `%${last.slice(-5)}`).limit(50)
+    const hit = ((data ?? []) as { id: string; phone: string }[]).find((l) => String(l.phone ?? '').replace(/\D/g, '').endsWith(last))
+    if (hit) return { id: hit.id }
+  }
+  if (email) {
+    const { data } = await admin.from('leads').select('id').eq('tenant_id', tenant).ilike('email', email).limit(1)
+    if (data?.[0]) return { id: (data[0] as { id: string }).id }
+  }
+  if (!phone) return { id: null, why: 'No phone number in the event.' }
+  const { data: biz } = await admin.from('businesses').select('id').eq('tenant_id', tenant).eq('is_active', true).order('sort_order').limit(1)
+  if (!biz?.length) return { id: null, why: 'No business to add the enquiry to.' }
+  const { data: src } = await admin.from('lead_sources').select('id').eq('tenant_id', tenant).eq('name', 'TagMango').maybeSingle()
+  const name = pickP(p, 'name', 'subscriberName', 'user.name', 'fan.name', 'fullName') ?? email?.split('@')[0] ?? 'TagMango'
+  const [first, ...rest] = name.split(/\s+/)
+  const { data: ins, error } = await admin
+    .from('leads')
+    .insert({
+      tenant_id: tenant,
+      business_id: (biz[0] as { id: string }).id,
+      first_name: first.slice(0, 80),
+      last_name: rest.join(' ').slice(0, 80) || null,
+      phone,
+      email,
+      source_id: (src as { id: string } | null)?.id ?? null,
+      tags: ['TagMango'],
+    })
+    .select('id')
+    .single()
+  if (error) return { id: null, why: `Adding the enquiry: ${error.message}` }
+  await admin.from('lead_activities').insert({ tenant_id: tenant, lead_id: ins.id, kind: 'created', note: 'Added from TagMango (webhook)' })
+  return { id: ins.id as string, created: true }
+}
+
+/** one TagMango event → its workflows; the log row for tagmango_events */
+async function onHook(admin: SupabaseClient, row: Row, ev: string, p: P) {
+  const course = pickP(p, 'mangoName', 'mango.title', 'mango.name', 'courseName', 'course.title', 'course.name', 'productName', 'serviceName', 'title')
+  const mango = pickP(p, 'mangoId', 'mango._id', 'mango.id', 'mango', 'courseId', 'course._id', 'serviceId')
+  const amount = Number(pickP(p, 'amount', 'orderAmount', 'totalAmount', 'price') ?? NaN)
+  const status = pickP(p, 'status', 'orderStatus', 'paymentStatus')
+  const base = {
+    event: ev,
+    name: pickP(p, 'name', 'subscriberName', 'user.name', 'fan.name', 'fullName'),
+    email: pickP(p, 'email', 'subscriberEmail', 'user.email', 'fan.email'),
+    phone: hookPhone(p),
+    course,
+    order_id: pickP(p, 'orderId', 'order._id', 'order.id', '_id'),
+    order_status: status,
+    amount: Number.isFinite(amount) ? amount : null,
+  }
+  const tmEvent = tmEventOf(ev, p)
+  // the same event twice (TagMango retries, or signed up twice): once only
+  const { data: recent } = await admin
+    .from('tagmango_events')
+    .select('payload')
+    .eq('integration_id', row.id)
+    .eq('event', ev)
+    .gte('received_at', new Date(Date.now() - 10 * 60_000).toISOString())
+    .limit(50)
+  if (((recent ?? []) as { payload: P }[]).some((x) => JSON.stringify(x.payload) === JSON.stringify(p))) return { ...base, status: 'skipped', result: 'The same event again (already handled).' }
+  if (!tmEvent) return { ...base, status: 'skipped', result: `Not a TagMango event BizDock uses (${ev}).` }
+  if (!row.is_enabled) return { ...base, status: 'skipped', result: 'TagMango is paused in System Connections.' }
+  try {
+    const who = await hookLead(admin, row.tenant_id, p)
+    if (!who.id) return { ...base, status: 'skipped', result: who.why ?? 'No person in the event.' }
+    // what the workflow's steps can use: {{tm_course}}, {{tm_amount}} …
+    const vars: Record<string, string> = {
+      tm_event: tmEvent,
+      // an order's status for a Switch on "TagMango order": started / paid / failed
+      tm_order: tmEvent === 'order_completed' ? 'paid' : tmEvent === 'order_failed' ? 'failed' : tmEvent === 'order_initiated' ? 'started' : '',
+      tm_course: course ?? '',
+      tm_amount: Number.isFinite(amount) ? String(amount) : '',
+      tm_order_id: base.order_id ?? '',
+      tm_status: status ?? '',
+      tm_progress: pickP(p, 'progress', 'percentage', 'completionPercentage') ?? '',
+      tm_webinar: pickP(p, 'webinarName', 'webinar.title', 'webinar.name') ?? '',
+    }
+    const { data: n, error } = await admin.rpc('tagmango_start_workflows', { p_tenant: row.tenant_id, p_event: tmEvent, p_lead: who.id, p_mango: mango, p_course: course, p_payload: vars })
+    if (error) throw new Error(error.message)
+    await admin.from('integrations').update({ config: { ...row.config, last_event_at: new Date().toISOString() } }).eq('id', row.id)
+    return { ...base, lead_id: who.id, status: 'ok', result: `${tmEvent}${who.created ? ' · added as an enquiry' : ''} · ${n ?? 0} workflow${n === 1 ? '' : 's'} started` }
+  } catch (e) {
+    return { ...base, status: 'error', result: (e as Error).message.slice(0, 500) }
+  }
+}
+
+/** ask TagMango to send its events to this workspace's address (once per event) */
+async function registerHooks(admin: SupabaseClient, row: Row) {
+  const key = String(row.config.pi_key ?? row.config.api_key ?? '').trim()
+  if (!key) throw new Error('Paste the Platform Integrations key first (TagMango → Automation → Platform Integrations).')
+  const hook = String(row.config.hook_key ?? '') || crypto.randomUUID().replace(/-/g, '')
+  const done = (row.config.webhooks ?? {}) as Record<string, string>
+  const out: Record<string, string> = { ...done }
+  const errors: string[] = []
+  for (const ev of HOOK_EVENTS) {
+    if (done[ev] && !done[ev].startsWith('error')) continue
+    const res = await fetch(`${BASE}/api/v1/integration/webhook/webhook`, {
+      method: 'POST',
+      headers: { accept: 'application/json', 'Content-Type': 'application/json', 'x-api-key': key },
+      body: JSON.stringify({ hookUrl: `${FN_URL}/h/${hook}/${ev}`, event: ev }),
+    })
+    const body = (await res.json().catch(() => ({}))) as P
+    if (res.ok) out[ev] = String((body.result as P | undefined)?.data ?? 'ok')
+    else {
+      // TagMango answers 500 (not 401) when it doesn't know the key
+      const msg = res.status === 500 || res.status === 401 ? 'TagMango didn’t accept the key. Copy the Platform Integrations key again (TagMango → Automation → Platform Integrations).' : `${res.status} ${String(body.message ?? '')}`.trim()
+      out[ev] = `error: ${msg}`
+      errors.push(msg)
+    }
+  }
+  const ok = HOOK_EVENTS.filter((e) => out[e] && !out[e].startsWith('error')).length
+  const { data: fresh } = await admin.from('integrations').select('config').eq('id', row.id).single()
+  await admin
+    .from('integrations')
+    .update({ config: { ...((fresh?.config as P) ?? row.config), hook_key: hook, webhooks: out, hooks_at: new Date().toISOString(), hooks_error: errors.length ? [...new Set(errors)].join(' | ').slice(0, 500) : null } })
+    .eq('id', row.id)
+  return { ok, total: HOOK_EVENTS.length, errors: [...new Set(errors)] }
+}
+
+
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: cors })
   if (req.method !== 'POST') return fail('Use POST', 405)
   const admin = createClient(Deno.env.get('SUPABASE_URL')!, Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!, { auth: { persistSession: false } })
   const url = new URL(req.url)
 
-  // ---- TagMango webhooks (kept for Platform Integrations keys) ----
+  // ---- TagMango webhooks (Platform Integrations): start the TagMango workflows ----
   const seg = url.pathname.split('/').filter(Boolean)
   const at = seg.indexOf('h')
   if (at >= 0 && seg[at + 1]) {
-    const { data: row } = await admin.from('integrations').select('id, tenant_id').eq('provider', 'tagmango').eq('config->>hook_key', seg[at + 1]).maybeSingle()
+    const { data: row } = await admin.from('integrations').select('id, tenant_id, config, is_enabled').eq('provider', 'tagmango').eq('config->>hook_key', seg[at + 1]).maybeSingle()
     if (!row) return json({ ok: false }, 404)
     const p = (await req.json().catch(() => ({}))) as P
-    await admin.from('tagmango_events').insert({ tenant_id: row.tenant_id, integration_id: row.id, event: seg[at + 2] ?? 'webhook', status: 'skipped', result: 'Received; students and purchases come from the 15-minute sync.', payload: p })
+    const log = await onHook(admin, row as Row, seg[at + 2] ?? 'webhook', p)
+    await admin.from('tagmango_events').insert({ tenant_id: row.tenant_id, integration_id: row.id, ...log, payload: p })
+    // paid / failed: this person's runs waiting in a Wait for payment step go on now
+    const lead = (log as { lead_id?: string }).lead_id
+    if (lead && log.status === 'ok' && /^order_(completed|failed)/.test(String(log.result ?? ''))) await admin.rpc('tagmango_wake_runs', { p_tenant: row.tenant_id, p_lead: lead })
     return json({ ok: true })
   }
 
@@ -525,6 +724,16 @@ Deno.serve(async (req) => {
       return json({ ok: true, courses: r?.total ?? null })
     } catch (e) {
       await admin.from('integrations').update({ status: 'error', last_error: (e as Error).message }).eq('id', row.id)
+      return fail((e as Error).message)
+    }
+  }
+  if (b.action === 'register') {
+    const row = await mine({ id: String(b.id ?? '') })
+    if (!row) return fail('TagMango isn’t connected.', 404)
+    try {
+      const r = await registerHooks(admin, row)
+      return r.ok ? json(r) : fail(r.errors[0] ?? 'TagMango didn’t accept the events.')
+    } catch (e) {
       return fail((e as Error).message)
     }
   }

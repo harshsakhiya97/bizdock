@@ -9,8 +9,10 @@
 //   POST { action: 'again', state }  → { url }: another try with a new state (the app follows result.retry)
 //   POST { action: 'done', state }   → keep it as it is
 //
-// Secrets: ZOOM_OAUTH_CLIENT_ID, ZOOM_OAUTH_CLIENT_SECRET (the BizDock app's credentials). Tokens never reach the browser.
+// Secrets: ZOOM_OAUTH_CLIENT_ID, ZOOM_OAUTH_CLIENT_SECRET (the BizDock app's credentials), pasted in the admin
+// (System Connections → Zoom app; public.platform_secrets) or set as edge function secrets. Tokens never reach the browser.
 import { createClient } from 'npm:@supabase/supabase-js@2.49.4'
+import { platformSecret } from '../_shared/platform-secret.ts'
 
 const cors = {
   'Access-Control-Allow-Origin': '*',
@@ -18,7 +20,9 @@ const cors = {
   'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
 }
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { ...cors, 'Content-Type': 'application/json' } })
-const redirectUri = () => `${Deno.env.get('SUPABASE_URL')}/functions/v1/zoom-oauth`
+// Zoom only accepts a redirect on a verified domain: bizdock.in/api/zoom-oauth.php hands the visit on to this function.
+// It must match the OAuth Redirect URL in BizDock's Zoom app exactly.
+const redirectUri = () => Deno.env.get('ZOOM_REDIRECT_URL') || 'https://bizdock.in/api/zoom-oauth.php'
 const authorizeUrl = (clientId: string, state: string) =>
   `https://zoom.us/oauth/authorize?${new URLSearchParams({ response_type: 'code', client_id: clientId, redirect_uri: redirectUri(), state })}`
 const newState = () => Array.from(crypto.getRandomValues(new Uint8Array(24)), (x) => x.toString(16).padStart(2, '0')).join('')
@@ -28,8 +32,8 @@ type Result = { ok?: boolean; already?: boolean; message?: string; integration_i
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: cors })
   const admin = createClient(Deno.env.get('SUPABASE_URL')!, Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!, { auth: { persistSession: false } })
-  const clientId = (Deno.env.get('ZOOM_OAUTH_CLIENT_ID') ?? '').trim()
-  const clientSecret = (Deno.env.get('ZOOM_OAUTH_CLIENT_SECRET') ?? '').trim()
+  const clientId = await platformSecret(admin, 'ZOOM_OAUTH_CLIENT_ID')
+  const clientSecret = await platformSecret(admin, 'ZOOM_OAUTH_CLIENT_SECRET')
 
   // ---- from the app ----
   if (req.method === 'POST') {
