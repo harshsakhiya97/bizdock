@@ -13,6 +13,17 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.81',
+    date: '2026-12-15',
+    title: 'Meeting short links, faster app loading',
+    summary: 'Give an online meeting its own short link that stops working once the meeting is over, and the app now loads each section only when it’s opened.',
+    new: [
+      'Meetings → Create short link: <app>/<name> opens the meeting’s Zoom (a repeating meeting: the session on now, else the next one; Zoom’s registration form first when it needs registration). Copy invite uses it.',
+      'The short link stops working once the meeting is over (a repeating one: after its last session), and the name can then be used again. Names can’t clash with webinar links or with another meeting that isn’t over yet.',
+      'The app is split by section: the first page opens faster and deploys upload smaller files (the main file went from 2.2 MB to about 230 KB).',
+    ],
+  },
+  {
     version: '0.80',
     date: '2026-12-15',
     title: 'Short link in Zoom invites for single meetings',
