@@ -4,7 +4,7 @@
 //     (called by pg_cron every minute and straight after a form submission starts a run;
 //      the secret lives in the vault: public.workflow_cron_secret())
 //
-// Steps done now: WhatsApp (approved template through WATI), Bulk WhatsApp (several templates, each a set
+// Steps done now: WhatsApp (approved template through WATI or Interakt), Bulk WhatsApp (several templates, each a set
 // time after the run started, with an optional stop condition), Generate link (<app>/<code> for the lead,
 // kept for later steps as {{generated_link}}), Create Zoom meeting ({{zoom_link}}, optionally as a short link), Get lead
 // details, Wait, Wait for event (until some time before / after a date-time field such as the Zoom meeting's start),
