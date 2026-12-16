@@ -13,6 +13,17 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.74',
+    date: '2026-12-16',
+    title: 'Move people between teams by dragging',
+    new: [
+      'Team Members chart: drag a person onto another team’s card, then choose “Move to this team” or “Add in this team also”.',
+    ],
+    improved: [
+      'Add / edit team member: every team row has a delete icon (the last one is emptied, since a team is needed).',
+    ],
+  },
+  {
     version: '0.73',
     date: '2026-12-15',
     title: 'Workflow start times and fixed-date WhatsApp',
