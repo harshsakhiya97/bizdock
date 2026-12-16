@@ -13,6 +13,12 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.78',
+    date: '2026-12-16',
+    title: 'Variable names fix',
+    fixed: ['Workflow variable names: “Participant’s” no longer shows as “Participant’S”.'],
+  },
+  {
     version: '0.77',
     date: '2026-12-16',
     title: 'Template preview with sample values, Bulk WhatsApp tidy-up',
