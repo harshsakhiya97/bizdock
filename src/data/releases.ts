@@ -13,6 +13,22 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.58',
+    date: '2026-12-16',
+    title: 'Reports under Overview, Tags filter, Students = anyone who bought',
+    new: [
+      'Reports (Overview menu): Revenue Report with month chips, Coach Bootcamp and AshtLaxmi Challenge with batch chips, Upgrades, Free to Paid, Happy Parenting VIP, Diamond Membership, Customer value, Course by course, Expired & Renewals, New vs Repeat, Leads to Students. Classic and New (beta) CEO view.',
+      'Leads and Students: Tags filter (searchable, pick many), with counts for that page only.',
+    ],
+    improved: [
+      'Students now shows everyone who has a course, also free or Rs 0 ones (free courses, 100% coupons, WON sheet). Leads shows only people who have no course yet.',
+      'Reports open fast: the numbers are kept ready and refreshed every 15 minutes.',
+    ],
+    fixed: [
+      'Reports: panel titles have padding; long menu names stay on one line; chart bar labels no longer cut off.',
+    ],
+  },
+  {
     version: '0.56',
     date: '2026-12-07',
     title: 'Collections & EMI loads fast',
