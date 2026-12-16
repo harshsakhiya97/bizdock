@@ -13,6 +13,18 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.76',
+    date: '2026-12-16',
+    title: 'Webinar common link, check-out summary to Reports to',
+    new: [
+      'Workflows: “Webinar common link (same for everyone)” variable — the webinar’s join link that opens the current or next date.',
+    ],
+    improved: [
+      'Workflows: the participant’s own joining link and code are labelled as theirs.',
+      'Check-out task summary goes to the person each member reports to (Team Members / Staff details → Reports to).',
+    ],
+  },
+  {
     version: '0.75',
     date: '2026-12-16',
     title: 'Pay slip in parts, offer & experience letters, team delete',

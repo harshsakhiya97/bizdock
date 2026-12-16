@@ -1258,7 +1258,7 @@ async function webinarVars(admin: SupabaseClient, ev: Row, leadId: string | null
   const { data: reg } = leadId
     ? await admin.from('webinar_registrations').select('join_url, short_link').eq('event_id', String(ev.id)).eq('lead_id', leadId).maybeSingle()
     : { data: null }
-  return { ...webinarVarsOf(ev, reg), webinar_group_link: await groupLink(admin, ev), ...(await nextVars(admin, ev)) }
+  return { ...webinarVarsOf(ev, reg), webinar_group_link: await groupLink(admin, ev), webinar_common_link: await commonLink(admin, ev), ...(await nextVars(admin, ev)) }
 }
 /** "Next webinar" fields: the webinar's next date after this one (made, else by its repeat); empty when there's none */
 async function nextVars(admin: SupabaseClient, ev: Row): Promise<Record<string, string>> {
@@ -1278,6 +1278,14 @@ async function nextVars(admin: SupabaseClient, ev: Row): Promise<Record<string, 
     next_webinar_end: `${n.event_date} ${end}`,
     next_webinar_date_time: whenText(n.event_date, start, end),
   }
+}
+/** {{webinar_common_link}}: the webinar's common join link (<app>/<its link>), the same for everyone: opens the Zoom of the date that's on now, else the next */
+async function commonLink(admin: SupabaseClient, ev: Row) {
+  if (!ev.webinar_id) return ''
+  const { data: w } = await admin.from('webinars').select('slug').eq('id', String(ev.webinar_id)).maybeSingle()
+  if (!w?.slug) return ''
+  const base = await appUrl(admin, String(ev.tenant_id))
+  return base ? `${base}/${w.slug}` : ''
 }
 /** {{webinar_group_link}}: the webinar's WhatsApp group link (<app>/<its link>), which opens the current date's group */
 async function groupLink(admin: SupabaseClient, ev: Row) {
@@ -1375,7 +1383,7 @@ async function registerWebinar(admin: SupabaseClient, run: Run, wf: Row, d: Reco
     await admin.from('webinar_registrations').update({ short_link: s.short }).eq('id', reg.id)
     reg.short_link = s.short
   }
-  const vars: Record<string, string> = { ...webinarVarsOf(ev, reg), webinar_group_link: await groupLink(admin, ev), ...(await nextVars(admin, ev)) }
+  const vars: Record<string, string> = { ...webinarVarsOf(ev, reg), webinar_group_link: await groupLink(admin, ev), webinar_common_link: await commonLink(admin, ev), ...(await nextVars(admin, ev)) }
   return {
     eventId: String(ev.id),
     vars,
