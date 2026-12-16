@@ -75,7 +75,7 @@ export async function ensureFolder(admin: SupabaseClient, tenantId: string, toke
 }
 
 /** a resumable upload's session in Drive → its URL (origin: a browser uploads to it straight) */
-export async function uploadSession(token: string, meta: { name: string; parents: string[]; mimeType?: string }, size: number | null, origin?: string) {
+export async function uploadSession(token: string, meta: { name: string; parents: string[]; mimeType?: string; appProperties?: Record<string, string> }, size: number | null, origin?: string) {
   const r = await fetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&supportsAllDrives=true&fields=id,name,mimeType,size,webViewLink', {
     method: 'POST',
     headers: {
@@ -106,4 +106,31 @@ export async function uploadStatus(url: string, size: number): Promise<{ id?: st
   }
   await r.body?.cancel()
   return { offset: 0, gone: true }
+}
+
+/** BizDock Drive (admin → System Connections): BizDock's own Google Drive login → an access token; a refused login
+ *  marks it to reconnect */
+export async function platformDriveToken(admin: SupabaseClient): Promise<string> {
+  const hit = cache.get('bizdock-drive')
+  if (hit && hit.until > Date.now() + 60_000) return hit.token
+  const { data: t } = await admin.from('platform_drive_token').select('refresh_token').eq('id', 1).maybeSingle()
+  if (!t?.refresh_token) throw new Error('BizDock Drive isn’t connected: admin → System Connections → BizDock Drive → Connect.')
+  const r = await fetch('https://oauth2.googleapis.com/token', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({
+      client_id: await platformSecret(admin, 'GOOGLE_OAUTH_CLIENT_ID'),
+      client_secret: await platformSecret(admin, 'GOOGLE_OAUTH_CLIENT_SECRET'),
+      refresh_token: String(t.refresh_token),
+      grant_type: 'refresh_token',
+    }),
+  })
+  const d = await r.json().catch(() => ({}))
+  if (!r.ok || !d.access_token) {
+    const msg = `BizDock Drive’s Google login stopped working (${d.error_description ?? d.error ?? r.status}): reconnect it in admin → System Connections.`
+    if (d.error === 'invalid_grant') await admin.from('platform_drive').update({ status: 'error', last_error: msg, updated_at: new Date().toISOString() }).eq('id', 1)
+    throw new Error(msg)
+  }
+  cache.set('bizdock-drive', { token: String(d.access_token), until: Date.now() + (Number(d.expires_in) || 3600) * 1000 })
+  return String(d.access_token)
 }

@@ -658,3 +658,16 @@ body:has(.gm-compose) .modal-backdrop { z-index: 160; }
 .gm-to-pop table { border-collapse: collapse; font-size: 13px; }
 .gm-to-pop th { padding: 3px 14px 3px 0; text-align: right; font-weight: 400; color: var(--text-muted); white-space: nowrap; vertical-align: top; }
 .gm-to-pop td { padding: 3px 0; color: var(--text); overflow-wrap: anywhere; }
+
+/* BizDock Drive (System Connections) */
+.bzd-picker { display: flex; flex-direction: column; gap: 8px; border: 1px solid var(--border); border-radius: 12px; padding: 12px; }
+.bzd-path { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+.bzd-path span { display: inline-flex; align-items: center; gap: 4px; }
+.bzd-list { max-height: 300px; overflow: auto; display: flex; flex-direction: column; }
+.bzd-item { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border: 0; background: none; text-align: left; border-radius: 8px; cursor: pointer; color: inherit; font: inherit; }
+.bzd-item:hover { background: var(--surface-2, rgba(0, 0, 0, 0.04)); }
+.bzd-radios { display: flex; flex-direction: column; gap: 8px; }
+.bzd-radio { display: flex; gap: 10px; align-items: flex-start; border: 1px solid var(--border); border-radius: 12px; padding: 10px 12px; cursor: pointer; }
+.bzd-radio.is-on { border-color: var(--brand, #6366f1); }
+.bzd-radio span { display: flex; flex-direction: column; gap: 2px; }
+.bzd-radio small { color: var(--muted, #6b7280); }

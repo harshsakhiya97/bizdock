@@ -13,6 +13,18 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.83',
+    date: '2026-12-16',
+    title: 'BizDock Drive: every recording backed up to BizDock’s Google Drive',
+    summary: 'Every client’s Zoom recordings, Callyzer call recordings and AI call recordings are copied into BizDock’s own Google Drive, one folder per client, by month.',
+    new: [
+      'Admin → System Connections → BizDock Drive: connect BizDock’s Google Drive, pick or create its folder, copy existing recordings too, and see how far the copying is per client.',
+      'Folders: <folder> / <client> / Zoom, Callyzer Recording, AI Call Recording / <month>. Zoom keeps every file Zoom gives (all videos, each person’s audio, transcript, chat), plus BizDock’s AI transcript and summary.',
+      'Remove BizDock’s copy (off by default): once a file is in BizDock Drive and its checksum matches, BizDock’s own meeting video (or video and audio) copy is removed to free space. Call recordings are always kept.',
+    ],
+    improved: ['Zoom recordings reach BizDock Drive first, then the client’s own Drive, and are deleted from Zoom only after both.'],
+  },
+  {
     version: '0.82',
     date: '2026-12-16',
     title: 'Meeting registrations, attendee details and CSV export',

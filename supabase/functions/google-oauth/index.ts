@@ -99,6 +99,59 @@ async function findAccounts(token: string, dev: string): Promise<Omit<Found, 'al
   return [...out.values()].sort((a, b) => (a.name ?? a.id).localeCompare(b.name ?? b.id))
 }
 
+/** BizDock Drive's login comes back: saved as BizDock's own Drive (platform_drive), then the admin's page */
+async function bizdockDrive(admin: SupabaseClient, stateId: string, q: URLSearchParams, clientId: string, clientSecret: string) {
+  const { data: st } = await admin.from('platform_drive_states').select('*').eq('id', stateId).maybeSingle()
+  const end = async (ok: boolean, message: string) => {
+    if (st) await admin.from('platform_drive_states').update({ used_at: new Date().toISOString(), result: { ok, message } }).eq('id', stateId)
+    if (st?.back) return Response.redirect(`${st.back}${st.back.includes('?') ? '&' : '?'}bizdock_drive=${ok ? 'ok' : 'error'}&message=${encodeURIComponent(message)}`, 302)
+    return new Response(`${ok ? 'BizDock Drive connected' : 'BizDock Drive not connected'}: ${message}\nYou can close this window.`, { headers: { 'Content-Type': 'text/plain; charset=utf-8' } })
+  }
+  if (!st || st.used_at) return end(false, 'This link has expired. Start again from admin → System Connections.')
+  if (Date.now() - Date.parse(st.created_at) > 15 * 60_000) return end(false, 'This took too long. Start again.')
+  if (q.get('error')) return end(false, q.get('error') === 'access_denied' ? 'You didn’t allow BizDock on Google.' : `Google said: ${q.get('error_description') ?? q.get('error')}`)
+  const code = q.get('code')
+  if (!code) return end(false, 'Google didn’t send a code. Try again.')
+  if (!/auth\/drive(\s|$)/.test(String(q.get('scope') ?? ''))) return end(false, 'Google Drive access wasn’t allowed: tick the Google Drive box on Google’s page and try again.')
+  const tr = await fetch('https://oauth2.googleapis.com/token', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ code, client_id: clientId, client_secret: clientSecret, redirect_uri: redirectUri(), grant_type: 'authorization_code' }),
+  })
+  const tok = await tr.json().catch(() => ({}))
+  if (!tr.ok || !tok.access_token) return end(false, `Google refused the login: ${tok.error_description ?? tok.error ?? tr.status}`)
+  if (!tok.refresh_token) return end(false, 'Google didn’t give a lasting login. Try again.')
+  let email: string | null = null
+  try {
+    const part = String(tok.id_token ?? '').split('.')[1] ?? ''
+    email = JSON.parse(atob(part.replace(/-/g, '+').replace(/_/g, '/').padEnd(Math.ceil(part.length / 4) * 4, '='))).email ?? null
+  } catch {
+    email = null
+  }
+  const now = new Date().toISOString()
+  const { error: tErr } = await admin.from('platform_drive_token').upsert({ id: 1, refresh_token: tok.refresh_token, updated_at: now })
+  if (tErr) return end(false, tErr.message)
+  // the first time: from now on new recordings are copied (older ones once "Copy existing recordings" is on)
+  const { data: had } = await admin.from('platform_drive').select('id, connected_at, google_email').eq('id', 1).maybeSingle()
+  const sameLogin = had?.google_email && email && had.google_email.toLowerCase() === email.toLowerCase()
+  const { error } = had
+    ? await admin
+        .from('platform_drive')
+        .update({
+          google_email: email,
+          status: 'connected',
+          last_error: null,
+          updated_at: now,
+          ...(had.connected_at ? {} : { connected_at: now }),
+          // another Google login: its own folder is picked again
+          ...(sameLogin ? {} : { root_folder_id: null, root_folder_name: null }),
+        })
+        .eq('id', 1)
+    : await admin.from('platform_drive').insert({ id: 1, google_email: email, status: 'connected', connected_at: now, updated_at: now })
+  if (error) return end(false, error.message)
+  return end(true, `BizDock Drive connected${email ? ` (${email})` : ''}.${sameLogin ? '' : ' Now pick its folder.'}`)
+}
+
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: cors })
   const admin = createClient(Deno.env.get('SUPABASE_URL')!, Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!, { auth: { persistSession: false } }) as SupabaseClient
@@ -252,6 +305,8 @@ Deno.serve(async (req) => {
     if (st) await admin.from('google_oauth_states').update({ result: { ...r, kind: st.kind, back, target: ((st.result ?? {}) as { target?: string | null }).target ?? null }, ...extra }).eq('id', st.id)
     return go(r)
   }
+  // BizDock Drive (admin → System Connections): its own tries (state "bz…")
+  if (!st && stateId.startsWith('bz')) return await bizdockDrive(admin, stateId, q, clientId, clientSecret)
   if (!st) return go({ ok: false, message: 'This link has expired. Start again from BizDock → System Connections.' })
   if (st.used_at || (st.result as Result | null)?.pick) return go((st.result ?? {}) as Result)
   if (Date.now() - Date.parse(st.created_at) > 15 * 60_000) return finish({ ok: false, message: 'This took too long. Start again from BizDock.' })

@@ -29,7 +29,7 @@
 // Keys never reach the browser. Times are India time.
 import { createClient, type SupabaseClient } from 'npm:@supabase/supabase-js@2.49.4'
 import { platformSecret } from '../_shared/platform-secret.ts'
-import { ensureFolder, googleToken, uploadSession, uploadStatus } from '../_shared/google.ts'
+import { drive, ensureFolder, googleToken, platformDriveToken, uploadSession, uploadStatus } from '../_shared/google.ts'
 
 // deno-lint-ignore no-explicit-any
 type Db = SupabaseClient<any, any, any>
@@ -1411,6 +1411,368 @@ async function driveCopy(admin: SupabaseClient, fileId: string, deadline: number
   }
 }
 
+// ---------------- BizDock Drive (BizDock's own Google Drive: a copy of every client's recordings) ----------------
+// <root>/<client>/<Zoom | Callyzer Recording | AI Call Recording>/<yyyy-mm>/[<meeting>/]<file>. The run (bz_work, every 2
+// minutes): list new meeting recordings' files (every file Zoom has, else BizDock's copy), copy files (new before old),
+// check each copy against BizDock's own (checksum), and — when the admin turned it on — remove BizDock's copy.
+type BzRun = { token: string; root: string; folders: Map<string, string>; tenants: Map<string, string> }
+
+/** a client's folder in BizDock Drive (by the client's id: a renamed workspace keeps its folder) */
+async function bzTenantFolder(admin: SupabaseClient, run: BzRun, tenantId: string): Promise<string> {
+  const memo = run.tenants.get(tenantId)
+  if (memo) return memo
+  const { data: row } = await admin.from('platform_drive_tenants').select('folder_id').eq('tenant_id', tenantId).maybeSingle()
+  if (row?.folder_id) {
+    const f = await drive(run.token, `/files/${row.folder_id}?fields=id,trashed,parents`).catch(() => null)
+    if (f?.id && !f.trashed && (f.parents ?? []).includes(run.root)) {
+      run.tenants.set(tenantId, row.folder_id)
+      return row.folder_id
+    }
+  }
+  const { data: t } = await admin.from('tenants').select('name').eq('id', tenantId).maybeSingle()
+  const name = String(t?.name ?? tenantId).replace(/[\\/]+/g, '-').trim().slice(0, 150) || tenantId
+  const esc = name.replace(/\\/g, '\\\\').replace(/'/g, "\\'")
+  const found = await drive(run.token, `/files?${new URLSearchParams({ q: `name='${esc}' and '${run.root}' in parents and mimeType='application/vnd.google-apps.folder' and trashed=false`, fields: 'files(id)', pageSize: '1' })}`)
+  const id = found.files?.[0]?.id ?? (await drive(run.token, '/files?fields=id', { method: 'POST', body: JSON.stringify({ name, mimeType: 'application/vnd.google-apps.folder', parents: [run.root] }) })).id
+  await admin.from('platform_drive_tenants').upsert({ tenant_id: tenantId, folder_id: id, name })
+  run.tenants.set(tenantId, id)
+  return id
+}
+
+/** the folder of a file: <client>/<parts…> (made when missing) */
+async function bzFolder(admin: SupabaseClient, run: BzRun, tenantId: string, parts: string[]): Promise<string> {
+  const key = `${tenantId}/${parts.join('/')}`
+  const memo = run.folders.get(key)
+  if (memo) return memo
+  const base = await bzTenantFolder(admin, run, tenantId)
+  const id = await ensureFolder(admin, tenantId, run.token, parts, 'bizdock', base)
+  run.folders.set(key, id)
+  return id
+}
+
+/** a meeting recording's folder name: the meeting's title in BizDock · date, time (India) */
+async function meetingFolderName(admin: SupabaseClient, r: Row) {
+  const parent = (
+    r.meeting_id
+      ? (await admin.from('meetings').select('title, lead:leads(first_name, last_name)').eq('id', String(r.meeting_id)).maybeSingle()).data
+      : (await admin.from('events').select('title').eq('id', String(r.event_id)).maybeSingle()).data
+  ) as { title?: string | null; lead?: { first_name?: string; last_name?: string } | null } | null
+  const who = [parent?.lead?.first_name, parent?.lead?.last_name].filter(Boolean).join(' ')
+  const title = String(parent?.title || (who ? `Meeting with ${who}` : '') || r.title || 'Zoom meeting').replace(/[\\/]+/g, '-').slice(0, 140)
+  const at = new Date(Date.parse(String(r.recorded_at ?? r.created_at)) + 330 * 60_000)
+  const day = `${String(at.getUTCDate()).padStart(2, '0')} ${monthName[at.getUTCMonth()]} ${at.getUTCFullYear()}`
+  const h = at.getUTCHours()
+  const hm = `${String(h % 12 || 12).padStart(2, '0')}.${String(at.getUTCMinutes()).padStart(2, '0')} ${h < 12 ? 'AM' : 'PM'}`
+  return { name: `${title} · ${day}, ${hm}`, month: at.toISOString().slice(0, 7) }
+}
+
+/** a meeting recording → its files in the list: every file Zoom has (straight from Zoom), else BizDock's own copy */
+async function bzList(admin: SupabaseClient, recId: string, migrateOld: boolean, connectedAt: string | null) {
+  const { data: r } = await admin.from('meeting_recordings').select('*').eq('id', recId).maybeSingle()
+  if (!r) return
+  const { name: meetingFolder, month } = await meetingFolderName(admin, r)
+  const folder = ['Zoom', month, meetingFolder]
+  const old = !!connectedAt && Date.parse(String(r.created_at)) < Date.parse(connectedAt)
+  // BizDock's own copies are these Zoom files (the copy step's picks): for checking and Remove BizDock's copy
+  const zf = ((r.zoom_files ?? []) as Row[]).filter((f) => f.id)
+  const mp4 = zf.filter((f) => f.file_type === 'MP4')
+  const ourVideo = VIDEO_PREF.map((t) => mp4.find((f) => f.recording_type === t)).find(Boolean) ?? mp4[0]
+  const ourAudio = zf.find((f) => f.file_type === 'M4A')
+  const files: Row[] = []
+  let gone = r.zoom_deleted_at != null || !r.zoom_uuid
+  if (!gone) {
+    const parent = r.meeting_id
+      ? (await admin.from('meetings').select('zoom_account_id').eq('id', r.meeting_id).maybeSingle()).data
+      : (await admin.from('events').select('zoom_account_id').eq('id', r.event_id).maybeSingle()).data
+    const a = await loadAccount(admin, r.zoom_account_id ?? parent?.zoom_account_id)
+    if (!a) gone = true
+    else {
+      try {
+        const rec = await zoom(a, 'GET', `/meetings/${uuidPath(String(r.zoom_uuid))}/recordings`)
+        const list = ((rec.recording_files as Row[]) ?? []).filter((f) => f.download_url && (!f.status || f.status === 'completed'))
+        const people = ((rec.participant_audio_files as Row[]) ?? []).filter((f) => f.download_url && (!f.status || f.status === 'completed'))
+        const st = new Date(String(rec.start_time ?? r.recorded_at ?? r.created_at))
+        const p2 = (n: number) => String(n).padStart(2, '0')
+        const base = `GMT${st.getUTCFullYear()}${p2(st.getUTCMonth() + 1)}${p2(st.getUTCDate())}-${p2(st.getUTCHours())}${p2(st.getUTCMinutes())}${p2(st.getUTCSeconds())}_Recording`
+        const seen = new Map<string, number>()
+        const add = (f: Row, name: string) => {
+          const n = (seen.get(name) ?? 0) + 1
+          seen.set(name, n)
+          const ext = name.slice(name.lastIndexOf('.') + 1)
+          const unique = n > 1 ? name.replace(/(\.[^.]+)$/, `_${n}$1`) : name
+          const isVideo = ourVideo && r.video_path && String(f.id) === String(ourVideo.id)
+          const isAudio = ourAudio && r.audio_path && String(f.id) === String(ourAudio.id)
+          files.push({
+            source_key: String(f.id ?? `${f.file_type}-${files.length}`),
+            name: unique,
+            mime: MIME[ext] ?? null,
+            size: Number(f.file_size) || null,
+            source_url: String(f.download_url),
+            local_path: isVideo ? `${REC_BUCKET}/${r.video_path}` : isAudio ? `${REC_BUCKET}/${r.audio_path}` : null,
+            local_kind: isVideo ? 'video' : isAudio ? 'audio' : null,
+          })
+        }
+        for (const f of list) {
+          const ext = String(f.file_extension ?? f.file_type ?? 'bin').toLowerCase()
+          const type = String(f.recording_type ?? '')
+          const name =
+            type === 'audio_only' ? `${base}.m4a`
+            : type === 'audio_transcript' ? `${base}.transcript.vtt`
+            : type === 'chat_file' ? `${base}.chat.txt`
+            : type === 'closed_caption' ? `${base}.cc.vtt`
+            : type === 'timeline' ? `${base}.timeline.json`
+            : `${base}_${(NICE[type] ?? type ?? String(f.file_type ?? 'file')).toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '')}.${ext}`
+          add(f, name)
+        }
+        people.forEach((f, i) => add(f, `${base}_separate${i + 1}${f.file_name ? `_${String(f.file_name).replace(/[\\/:*?"<>|]+/g, '').slice(0, 60)}` : ''}.m4a`))
+        if (!list.length) gone = true
+      } catch (e) {
+        if (e instanceof ZoomError && (e.status === 404 || e.code === 3301)) gone = true
+        else {
+          await admin.from('meeting_recordings').update({ bz_error: (e as Error).message.slice(0, 300) }).eq('id', r.id)
+          return
+        }
+      }
+    }
+  }
+  if (gone) {
+    files.length = 0
+    if (r.video_path) files.push({ source_key: 'bizdock-video', name: 'Video.mp4', mime: 'video/mp4', size: Number(r.video_size) || null, source_url: `bucket:${REC_BUCKET}/${r.video_path}`, local_path: `${REC_BUCKET}/${r.video_path}`, local_kind: 'video' })
+    if (r.audio_path) files.push({ source_key: 'bizdock-audio', name: 'Audio.m4a', mime: 'audio/mp4', size: Number(r.audio_size) || null, source_url: `bucket:${REC_BUCKET}/${r.audio_path}`, local_path: `${REC_BUCKET}/${r.audio_path}`, local_kind: 'audio' })
+  }
+  // BizDock's transcript and summary go along too
+  if (r.transcript) files.push({ source_key: 'bizdock-transcript', name: 'AI Transcript.txt', mime: 'text/plain', size: null, source_url: 'text:transcript', local_path: null, local_kind: null })
+  if (r.summary) files.push({ source_key: 'bizdock-summary', name: 'AI Summary.txt', mime: 'text/plain', size: null, source_url: 'text:summary', local_path: null, local_kind: null })
+  if (!files.some((f) => !String(f.source_url).startsWith('text:'))) {
+    await admin.from('meeting_recordings').update({ bz_status: 'error', bz_error: 'No recording files on Zoom or in BizDock.' }).eq('id', r.id)
+    return
+  }
+  const { error } = await admin
+    .from('backup_files')
+    .upsert(
+      files.map((f) => ({ ...f, tenant_id: r.tenant_id, kind: 'zoom', source_table: 'meeting_recordings', source_id: r.id, folder, old })),
+      { onConflict: 'source_table,source_id,source_key', ignoreDuplicates: true },
+    )
+  if (error) {
+    await admin.from('meeting_recordings').update({ bz_error: error.message.slice(0, 300) }).eq('id', r.id)
+    return
+  }
+  await admin.from('meeting_recordings').update({ bz_status: 'listed', bz_error: null }).eq('id', r.id)
+  void migrateOld
+}
+
+/** every file of a meeting recording copied (or given up) → its state */
+async function bzRecordingState(admin: SupabaseClient, recId: string) {
+  const { data: rows } = await admin.from('backup_files').select('status, tries, drive_file_id, folder').eq('source_table', 'meeting_recordings').eq('source_id', recId)
+  const list = (rows ?? []) as { status: string; tries: number }[]
+  if (!list.length || list.some((x) => x.status !== 'done' && x.tries < 5)) return
+  const failed = list.filter((x) => x.status !== 'done').length
+  await admin
+    .from('meeting_recordings')
+    .update(failed ? { bz_status: 'error', bz_error: `${failed} file${failed === 1 ? '' : 's'} couldn’t be copied to BizDock Drive.` } : { bz_status: 'done', bz_error: null, bz_at: new Date().toISOString() })
+    .eq('id', recId)
+}
+
+/** BizDock's own copy of a file vs. what Drive has: the same checksum (or, for a file our storage kept in parts, the same
+ *  size and the same first and last 4 MB) → checked */
+async function bzVerify(admin: SupabaseClient, run: BzRun, f: Row, driveId: string, driveMd5: string | null, driveSize: number) {
+  if (!f.local_path) return
+  const slash = String(f.local_path).indexOf('/')
+  const bucket = String(f.local_path).slice(0, slash)
+  const path = String(f.local_path).slice(slash + 1)
+  const url = `${SUPA_URL}/storage/v1/object/${bucket}/${path}`
+  const head = await fetch(url, { method: 'HEAD', headers: { Authorization: `Bearer ${SERVICE_KEY}`, apikey: SERVICE_KEY } })
+  if (!head.ok) {
+    await admin.from('backup_files').update({ verify_note: `BizDock's copy not found (${head.status})` }).eq('id', f.id)
+    return
+  }
+  const etag = String(head.headers.get('etag') ?? '').replace(/^W\//, '').replace(/"/g, '').toLowerCase()
+  const size = Number(head.headers.get('content-length')) || 0
+  let ok = false
+  let note = ''
+  if (/^[0-9a-f]{32}$/.test(etag) && driveMd5) {
+    ok = etag === driveMd5.toLowerCase()
+    note = ok ? 'checksum matches' : `checksum differs (BizDock ${etag}, Drive ${driveMd5})`
+  } else if (size && size === driveSize) {
+    // stored in parts: no plain checksum → the first and the last 4 MB must be the same bytes
+    const piece = 4 * 1024 * 1024
+    const ranges = size <= piece * 2 ? [`bytes=0-${size - 1}`] : [`bytes=0-${piece - 1}`, `bytes=${size - piece}-${size - 1}`]
+    const sha = async (res: Response) => new Uint8Array(await crypto.subtle.digest('SHA-256', await res.arrayBuffer())).join(',')
+    ok = true
+    for (const range of ranges) {
+      const [a, b] = await Promise.all([
+        fetch(url, { headers: { Range: range, Authorization: `Bearer ${SERVICE_KEY}`, apikey: SERVICE_KEY } }),
+        fetch(`https://www.googleapis.com/drive/v3/files/${driveId}?alt=media`, { headers: { Range: range, Authorization: `Bearer ${run.token}` } }),
+      ])
+      if (!a.ok || !b.ok || (await sha(a)) !== (await sha(b))) {
+        ok = false
+        break
+      }
+    }
+    note = ok ? 'size and first / last 4 MB match' : 'the bytes differ'
+  } else note = `size differs (BizDock ${size}, Drive ${driveSize})`
+  await admin.from('backup_files').update({ verified_at: ok ? new Date().toISOString() : null, verify_note: note }).eq('id', f.id)
+}
+
+/** one file → BizDock Drive: a resumable upload streamed from Zoom / BizDock's storage / the call's link */
+async function bzCopy(admin: SupabaseClient, run: BzRun, fileId: string, deadline: number) {
+  const { data: f } = await admin.from('backup_files').select('*').eq('id', fileId).maybeSingle()
+  if (!f || !['waiting', 'copying'].includes(f.status)) return
+  const now = () => new Date().toISOString()
+  const failed = async (msg: string) => {
+    const tries = Number(f.tries) + 1
+    await admin.from('backup_files').update({ tries, error: msg.slice(0, 300), status: tries >= 5 ? 'error' : f.status, updated_at: now() }).eq('id', f.id)
+    if (tries >= 5 && f.source_table === 'meeting_recordings') await bzRecordingState(admin, f.source_id)
+  }
+  const finish = async (driveId: string) => {
+    const meta = await drive(run.token, `/files/${driveId}?fields=id,md5Checksum,size`).catch(() => ({}))
+    const size = Number(meta.size) || Number(f.size) || 0
+    await admin
+      .from('backup_files')
+      .update({ status: 'done', drive_file_id: driveId, drive_md5: meta.md5Checksum ?? null, drive_size: size || null, bytes_done: size, upload_url: null, error: null, updated_at: now() })
+      .eq('id', f.id)
+    await bzVerify(admin, run, f, driveId, meta.md5Checksum ?? null, size).catch(async (e) => {
+      await admin.from('backup_files').update({ verify_note: `couldn't check: ${(e as Error).message}`.slice(0, 300) }).eq('id', f.id)
+    })
+    if (f.source_table === 'meeting_recordings') await bzRecordingState(admin, f.source_id)
+  }
+  try {
+    const folder = await bzFolder(admin, run, f.tenant_id, f.folder as string[])
+    if (f.source_table === 'meeting_recordings') await admin.from('meeting_recordings').update({ bz_folder_id: folder }).eq('id', f.source_id).is('bz_folder_id', null)
+    // copied before (the run stopped before it was noted): not again
+    if (!f.upload_url) {
+      const have = await drive(run.token, `/files?${new URLSearchParams({ q: `appProperties has { key='bz' and value='${f.id}' } and trashed=false`, fields: 'files(id)', pageSize: '1' })}`).catch(() => ({}))
+      if (have?.files?.[0]?.id) return await finish(have.files[0].id)
+    }
+    const meta = { name: String(f.name), parents: [folder], ...(f.mime ? { mimeType: String(f.mime) } : {}), appProperties: { bz: String(f.id) } }
+    const src = String(f.source_url)
+
+    // BizDock's transcript / summary
+    if (src.startsWith('text:')) {
+      const { data: r } = await admin.from('meeting_recordings').select('transcript, summary').eq('id', f.source_id).maybeSingle()
+      const text = String(src === 'text:summary' ? (r?.summary ?? '') : (r?.transcript ?? ''))
+      const body = new TextEncoder().encode(text)
+      const u = await uploadSession(run.token, { ...meta, mimeType: 'text/plain' }, body.length || null)
+      const up = await fetch(u, { method: 'PUT', headers: { 'Content-Type': 'text/plain' }, body })
+      const d = await up.json().catch(() => ({}))
+      if (!up.ok || !d.id) throw new Error(d?.error?.message ?? `Google Drive error ${up.status}`)
+      return await finish(d.id)
+    }
+
+    const fetchSource = async (from: number) => {
+      const headers: Record<string, string> = from > 0 ? { Range: `bytes=${from}-` } : {}
+      if (src.startsWith('bucket:')) {
+        return await fetch(`${SUPA_URL}/storage/v1/object/${src.slice(7)}`, { headers: { ...headers, Authorization: `Bearer ${SERVICE_KEY}`, apikey: SERVICE_KEY } })
+      }
+      if (f.kind === 'zoom') {
+        // a Zoom download link: with the meeting's Zoom account
+        const { data: r } = await admin.from('meeting_recordings').select('zoom_account_id, meeting_id, event_id').eq('id', f.source_id).maybeSingle()
+        const parent = r?.meeting_id
+          ? (await admin.from('meetings').select('zoom_account_id').eq('id', r.meeting_id).maybeSingle()).data
+          : (await admin.from('events').select('zoom_account_id').eq('id', String(r?.event_id ?? '')).maybeSingle()).data
+        const a = await loadAccount(admin, r?.zoom_account_id ?? parent?.zoom_account_id)
+        if (!a) throw new Error('its Zoom account was removed or switched off')
+        return await fetch(`${src}${src.includes('?') ? '&' : '?'}access_token=${await tokenFor(a)}`, { headers })
+      }
+      return await fetch(src, { headers })
+    }
+
+    let size = Number(f.size) || 0
+    let url = f.upload_url as string | null
+    let from = 0
+    if (url && size) {
+      const st = await uploadStatus(url, size)
+      if (st.id) return await finish(st.id)
+      if (st.gone) url = null
+      else from = st.offset
+    }
+    let res = await fetchSource(from)
+    // Zoom says the file is gone: BizDock's own copy of it, when there is one
+    if (!res.ok && f.kind === 'zoom' && f.local_path && (res.status === 404 || res.status === 401)) {
+      await res.body?.cancel()
+      await admin.from('backup_files').update({ source_url: `bucket:${f.local_path}`, upload_url: null, bytes_done: 0 }).eq('id', f.id)
+      f.source_url = `bucket:${f.local_path}`
+      return await bzCopy(admin, run, fileId, deadline)
+    }
+    if (!res.ok || !res.body) throw new Error(`download answered ${res.status}`)
+    if (from > 0 && res.status !== 206) {
+      await res.body.cancel()
+      from = 0
+      url = null
+      res = await fetchSource(0)
+      if (!res.ok || !res.body) throw new Error(`download answered ${res.status}`)
+    }
+    if (!size) size = Number(res.headers.get('content-length')) || 0
+    if (!size || (from === 0 && size < 8 * 1024 * 1024)) {
+      // small (or unknown size): read whole, one upload with its real length
+      const buf = new Uint8Array(await res.arrayBuffer())
+      const u = await uploadSession(run.token, meta, buf.length || null)
+      const up = await fetch(u, { method: 'PUT', body: buf })
+      const d = await up.json().catch(() => ({}))
+      if (!up.ok || !d.id) throw new Error(d?.error?.message ?? `Google Drive error ${up.status}`)
+      await admin.from('backup_files').update({ size: buf.length }).eq('id', f.id)
+      return await finish(d.id)
+    }
+    if (!url) {
+      url = await uploadSession(run.token, meta, size)
+      from = 0
+    }
+    await admin.from('backup_files').update({ status: 'copying', upload_url: url, size, bytes_done: from, updated_at: now() }).eq('id', f.id)
+    const stop = new AbortController()
+    const timer = setTimeout(() => stop.abort(), Math.max(10_000, deadline - Date.now() - 20_000))
+    try {
+      const up = await fetch(url, {
+        method: 'PUT',
+        headers: { 'Content-Length': String(size - from), 'Content-Range': `bytes ${from}-${size - 1}/${size}`, ...(f.mime ? { 'Content-Type': String(f.mime) } : {}) },
+        body: res.body,
+        signal: stop.signal,
+        duplex: 'half',
+      } as RequestInit)
+      const d = await up.json().catch(() => ({}))
+      if (!up.ok || !d.id) throw new Error(d?.error?.message ?? `Google Drive answered ${up.status}`)
+      return await finish(d.id)
+    } catch (e) {
+      if (stop.signal.aborted) {
+        // out of time: the next run carries on from what Google has
+        const st = await uploadStatus(url, size)
+        await admin.from('backup_files').update({ bytes_done: st.offset, updated_at: now() }).eq('id', f.id)
+        return
+      }
+      throw e
+    } finally {
+      clearTimeout(timer)
+    }
+  } catch (e) {
+    await failed((e as Error).message)
+  }
+}
+
+/** Remove BizDock's copy (admin setting): files checked in BizDock Drive → BizDock's storage copy goes */
+async function bzCleanup(admin: SupabaseClient, deadline: number) {
+  const { data: list } = await admin.rpc('bz_cleanup_candidates', { p_limit: 50 })
+  let removed = 0
+  for (const c of (list ?? []) as { id: string; local_path: string; local_kind: string; recording_id: string }[]) {
+    if (Date.now() > deadline) break
+    const slash = c.local_path.indexOf('/')
+    const bucket = c.local_path.slice(0, slash)
+    const path = c.local_path.slice(slash + 1)
+    // only BizDock's recordings bucket, and only the copy the recording still points to
+    if (bucket !== REC_BUCKET) continue
+    const col = c.local_kind === 'video' ? 'video_path' : 'audio_path'
+    const { data: r } = await admin.from('meeting_recordings').select(`id, ${col}`).eq('id', c.recording_id).maybeSingle()
+    if (!r || (r as Row)[col] !== path) {
+      await admin.from('backup_files').update({ cleaned_at: new Date().toISOString(), verify_note: 'BizDock’s copy was already gone' }).eq('id', c.id)
+      continue
+    }
+    const { error } = await admin.storage.from(bucket).remove([path])
+    if (error) continue
+    await admin.from('meeting_recordings').update({ [col]: null }).eq('id', c.recording_id)
+    await admin.from('backup_files').update({ cleaned_at: new Date().toISOString() }).eq('id', c.id)
+    removed++
+  }
+  return removed
+}
+
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: cors })
   if (req.method !== 'POST') return fail('Use POST', 405)
@@ -1495,6 +1857,42 @@ Deno.serve(async (req) => {
         n++
       }
       return json({ worked: n })
+    }
+    if (action === 'bz_work') {
+      // BizDock Drive: list new recordings' files, copy (3 at a time, new before old), then Remove BizDock's copy
+      const deadline = Date.now() + 270_000
+      const { data: pd } = await admin.from('platform_drive').select('status, root_folder_id, migrate_old, connected_at').eq('id', 1).maybeSingle()
+      if (!pd || pd.status !== 'connected' || !pd.root_folder_id) return json({ skipped: 'BizDock Drive not connected' })
+      let token: string
+      try {
+        token = await platformDriveToken(admin)
+      } catch (e) {
+        return fail((e as Error).message)
+      }
+      const run: BzRun = { token, root: String(pd.root_folder_id), folders: new Map(), tenants: new Map() }
+      const { data: todo } = await admin.rpc('bz_list_candidates', { p_limit: 10 })
+      let listed = 0
+      for (const t of (todo ?? []) as { recording_id: string }[]) {
+        if (Date.now() > deadline - 200_000) break
+        await bzList(admin, t.recording_id, !!pd.migrate_old, pd.connected_at ?? null)
+        listed++
+      }
+      let copied = 0
+      const worker = async () => {
+        while (Date.now() < deadline - 60_000) {
+          const { data: id } = await admin.rpc('bz_claim')
+          if (!id) break
+          try {
+            await bzCopy(admin, run, String(id), deadline)
+          } finally {
+            await admin.from('backup_files').update({ lease_until: null }).eq('id', String(id))
+          }
+          copied++
+        }
+      }
+      await Promise.all([worker(), worker(), worker()])
+      const removed = await bzCleanup(admin, deadline)
+      return json({ listed, copied, removed })
     }
     if (action === 'drive') {
       // recordings → the client's Google Drive: look at new ones, then upload files for up to ~4.5 minutes

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
-import { CircleAlert, Mail, Megaphone, Pause, Play, PlugZap, RefreshCw, Settings, Share2, Trash2, Video } from 'lucide-react'
+import { CircleAlert, HardDrive, Mail, Megaphone, Pause, Play, PlugZap, RefreshCw, Settings, Share2, Trash2, Video } from 'lucide-react'
 import { Act, Acts } from '@/components/Acts'
 import { Modal } from '@/components/Modal'
 import { ConfirmModal, PageHead } from '@/components/ui'
@@ -13,6 +13,8 @@ import { MetaAppDrawer } from './MetaAppDrawer'
 import { metaAppStatus, type MetaKeyStatus } from './metaApp'
 import { googleAppStatus, googleConnections, type GoogleConnection, type GoogleKeyStatus } from './googleApp'
 import { zoomAppStatus, zoomConnections, type SecretStatus, type ZoomConnection } from './zoomApp'
+import { BizDockDriveDrawer } from './BizDockDriveDrawer'
+import { bizdockDriveProgress, bizdockDriveStatus, gb, type BizDockDrive, type BizDockDriveProgress } from './bizdockDrive'
 
 /** what BizDock's Google app is used for (one line each; add a line when another Google service is connected) */
 const GOOGLE_USES: [string, string][] = [
@@ -56,6 +58,30 @@ export function ConnectionsPage() {
     metaAppStatus().then(setMKeys, () => undefined)
   }, [])
   useEffect(loadMeta, [loadMeta])
+
+  // BizDock Drive: BizDock's own Google Drive, a copy of every client's recordings
+  const [bzd, setBzd] = useState<BizDockDrive | null>(null)
+  const [bzdProgress, setBzdProgress] = useState<BizDockDriveProgress[]>([])
+  const [bzdOpen, setBzdOpen] = useState(false)
+  const loadBzd = useCallback(() => {
+    bizdockDriveStatus().then(setBzd, () => undefined)
+    bizdockDriveProgress().then(setBzdProgress, () => undefined)
+  }, [])
+  useEffect(loadBzd, [loadBzd])
+  // the Connect popup comes back to this page: tell the page that opened it, and close
+  useEffect(() => {
+    const q = new URLSearchParams(window.location.search)
+    const back = q.get('bizdock_drive')
+    if (!back) return
+    const message = q.get('message') ?? ''
+    if (window.opener && window.opener !== window) {
+      window.opener.postMessage({ bizdockDrive: back, message }, window.location.origin)
+      window.close()
+      return
+    }
+    setNotice(back === 'ok' ? { ok: message } : { error: message })
+    window.history.replaceState(null, '', window.location.pathname)
+  }, [])
 
   const load = useCallback(() => {
     listAccounts().then(setRows, (e: Error) => setNotice({ error: e.message }))
@@ -298,7 +324,69 @@ export function ConnectionsPage() {
             </button>
           </div>
         </section>
+
+        <section className="card int-card">
+          <div className="int-top">
+            <div className="int-icon" style={{ ['--c' as string]: '#0f9d58' }}>
+              <HardDrive size={20} />
+            </div>
+            <div className="int-title">
+              <b>BizDock Drive</b>
+              <span
+                className={cn(
+                  'badge',
+                  bzd?.status === 'connected' && bzd.root_folder_id ? 'badge-success' : bzd?.status === 'error' || (bzd?.status === 'connected' && !bzd.root_folder_id) ? 'badge-danger' : 'badge-muted',
+                )}
+              >
+                {bzd?.status === 'connected' ? (bzd.root_folder_id ? 'Connected' : 'Pick a folder') : bzd?.status === 'error' ? 'Needs reconnecting' : 'Not connected'}
+              </span>
+            </div>
+          </div>
+          <p className="int-desc">BizDock’s own Google Drive: a copy of every client’s recordings, one folder per client.</p>
+          <div className="int-used">
+            <span>Used for</span> every client, always:
+            <ul className="int-used-list">
+              <li>
+                <b>Zoom</b> · every file of every recording, before the client’s own Drive
+              </li>
+              <li>
+                <b>Callyzer Recording</b> · call recordings
+              </li>
+              <li>
+                <b>AI Call Recording</b> · AI calls’ recordings
+              </li>
+            </ul>
+          </div>
+          {bzdProgress.length > 0 && (
+            <button type="button" className="int-summary" onClick={() => setBzdOpen(true)}>
+              <span>
+                <b>{bzdProgress.reduce((n, x) => n + x.done, 0).toLocaleString('en-IN')}</b> of {bzdProgress.reduce((n, x) => n + x.files, 0).toLocaleString('en-IN')} files copied ·{' '}
+                {gb(bzdProgress.reduce((n, x) => n + x.bytes_done, 0))}
+                {bzdProgress.some((x) => x.failed > 0) && <span className="int-summary-err"> · {bzdProgress.reduce((n, x) => n + x.failed, 0)} failed</span>}
+              </span>
+              <span className="int-summary-link">View</span>
+            </button>
+          )}
+          <div className="int-foot">
+            <span className="muted small">
+              {bzd?.status === 'connected' ? `${bzd.google_email ?? ''}${bzd.root_folder_name ? ` · ${bzd.root_folder_name}` : ''}` : 'Connect once with your Google Drive'}
+            </span>
+            <button type="button" className="btn btn-sm btn-primary" onClick={() => setBzdOpen(true)}>
+              <PlugZap size={14} /> {bzd?.status === 'connected' ? 'Settings' : 'Connect'}
+            </button>
+          </div>
+        </section>
       </div>
+
+      <BizDockDriveDrawer
+        open={bzdOpen}
+        status={bzd}
+        onClose={() => setBzdOpen(false)}
+        onChanged={(msg) => {
+          if (msg) setNotice(/couldn|didn|expired|refused|wasn/i.test(msg) ? { error: msg } : { ok: msg })
+          loadBzd()
+        }}
+      />
 
       <MetaAppDrawer
         open={mOpen}
