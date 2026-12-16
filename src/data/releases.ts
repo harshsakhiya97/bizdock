@@ -13,6 +13,25 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.75',
+    date: '2026-12-16',
+    title: 'Pay slip in parts, offer & experience letters, team delete',
+    new: [
+      'HR settings → Salary split: Basic, HRA, Conveyance and Statutory Bonus as % of the gross, with Employee PF, ESIC and Professional Tax taken off (TDS per person).',
+      'Pay slip in the company letterhead: logo, gold line, Monthly CTC / Gross, earnings and deductions, net in words, stamp and signature.',
+      'HR settings: company stamp, a line under the company name and the email at the foot; offer letter and experience letter wording with fill-ins.',
+      'Staff details: Offer letter and Experience letter, printed from the saved details.',
+      'Staff details: new fields (ESIC IP No., Monthly CTC, TDS, Mr. / Ms., Joining date, Relieving date) and a Team & reporting tab (reports to, businesses, teams).',
+      'Staff details: Add team member, with the same two tabs.',
+      'Team Members: Delete team in a team’s settings (only when nobody is in it; the team is hidden, its KRAs and history kept).',
+    ],
+    improved: [
+      'HR settings: cards reordered (Leaves & salary first; Office timings with Salary split under it).',
+      'Team Members panel: Name / Email, Mobile / Employee ID, Businesses / Reports to; joining date moved to Staff details.',
+      'Salary: Edit, Status and Slip buttons in one even row.',
+    ],
+  },
+  {
     version: '0.74',
     date: '2026-12-16',
     title: 'Move people between teams by dragging',
