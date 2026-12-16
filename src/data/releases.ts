@@ -13,6 +13,20 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.82',
+    date: '2026-12-16',
+    title: 'Meeting registrations, attendee details and CSV export',
+    summary: 'Meetings with Zoom registration get a Registrations tab with each person’s own short joining link, the Attendees tab shows phone and answers, and both export to CSV.',
+    new: [
+      'Meetings with “Needs registration”: a Registrations tab first, listing who registered on Zoom’s form (Registered, Name with email · phone, a column per question). New ones come in every 5 minutes; Refresh reads Zoom now. They are only listed: no leads are created.',
+      'Each registrant’s own Zoom joining link as a short link on our domain (…/pride/XXXXXX), with Copy in the Link column.',
+      'Attendees tab: email · phone under the name and a column per registration question (matched by email), then Joined, Left and Minutes.',
+      'Export CSV on both tabs (registrations with the joining link; attendees with joined, left and minutes), for people with Leads → Export CSV.',
+      'The meeting panel is wider (760 px) when you open a meeting.',
+      'System Connections → Zoom → Prompt & steps: the correct Zoom scope names for Q&A and polls.',
+    ],
+  },
+  {
     version: '0.81',
     date: '2026-12-15',
     title: 'Meeting short links, faster app loading',
