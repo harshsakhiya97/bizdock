@@ -13,6 +13,15 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.77',
+    date: '2026-12-16',
+    title: 'Template preview with sample values, Bulk WhatsApp tidy-up',
+    improved: [
+      'WhatsApp template preview: picked variables show sample values (Rahul, 29 Oct 2026 7pm-8:30pm, a short link…); empty ones stay {{n}}.',
+      'Bulk WhatsApp: each message’s buttons in one even row, variables count shows how many are still empty, preview and variables open as a card under the message.',
+    ],
+  },
+  {
     version: '0.76',
     date: '2026-12-16',
     title: 'Webinar common link, check-out summary to Reports to',
