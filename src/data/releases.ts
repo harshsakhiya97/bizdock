@@ -13,6 +13,16 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.59',
+    date: '2026-12-16',
+    title: 'Dashboard: Classic or New CEO view',
+    new: [
+      'Dashboard: a Classic / New CEO switch at the top. Classic is the dashboard so far.',
+      'New CEO view: sales for Yesterday, This week, This month, Last month or This year, the last 12 months, the big numbers, what stands out, what to do now, where the money came from, memberships and links to every report.',
+    ],
+    fixed: ['Imported OSP webinar leads: the lead date is now their webinar date.'],
+  },
+  {
     version: '0.58',
     date: '2026-12-16',
     title: 'Reports under Overview, Tags filter, Students = anyone who bought',
