@@ -11,6 +11,7 @@ import { TenantDetailPage } from '@/tenants/TenantDetailPage'
 import { TenantsPage } from '@/tenants/TenantsPage'
 import { EmailPage } from '@/mail/EmailPage'
 import { ConnectionsPage } from '@/connections/ConnectionsPage'
+import { DrivePage } from '@/drive/DrivePage'
 
 export default function App() {
   return (
@@ -25,6 +26,7 @@ export default function App() {
               <Route path="/clients/:id" element={<TenantDetailPage />} />
               <Route path="/email/*" element={<EmailPage />} />
               <Route path="/connections" element={<ConnectionsPage />} />
+              <Route path="/drive" element={<DrivePage />} />
               <Route path="/profile" element={<ProfilePage />} />
               <Route path="/whats-new" element={<WhatsNewPage />} />
               <Route path="/whats-new/git" element={<GitGraphPage />} />

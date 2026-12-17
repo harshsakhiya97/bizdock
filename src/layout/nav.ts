@@ -1,4 +1,4 @@
-import { Building2, LayoutGrid, Mail, PlugZap, Sparkles, User, type LucideIcon } from 'lucide-react'
+import { Building2, HardDrive, LayoutGrid, Mail, PlugZap, Sparkles, User, type LucideIcon } from 'lucide-react'
 
 /** `count`: a live number shown on the item (mail = unread conversations) */
 export type NavItem = { to: string; label: string; icon: LucideIcon; count?: 'mail' }
@@ -10,6 +10,7 @@ export const navSections: { title: string; items: NavItem[] }[] = [
     items: [
       { to: '/clients', label: 'Clients', icon: Building2 },
       { to: '/email', label: 'Email', icon: Mail, count: 'mail' },
+      { to: '/drive', label: 'Drive', icon: HardDrive },
     ],
   },
   { title: 'Settings', items: [{ to: '/connections', label: 'System Connections', icon: PlugZap }] },
@@ -25,6 +26,7 @@ export const pageMeta: Record<string, Meta> = {
   '/profile': { title: 'My Profile', crumb: 'Overview', icon: User },
   '/email': { title: 'Email', crumb: 'Inbox', icon: Mail },
   '/connections': { title: 'System Connections', crumb: 'Overview', icon: PlugZap },
+  '/drive': { title: 'Drive', crumb: 'BizDock Drive', icon: HardDrive },
   '/whats-new': { title: "What's New", crumb: 'Version history', icon: Sparkles },
   '/whats-new/git': { title: "What's New", crumb: 'Git graph', icon: Sparkles },
 }

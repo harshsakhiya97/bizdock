@@ -186,8 +186,8 @@ export function BizDockDriveDrawer({ open, status, onClose, onChanged }: { open:
             <Label>Folder</Label>
             {!picking ? (
               <div className="row" style={{ justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
-                <span>
-                  <Folder size={14} /> <b>{status?.root_folder_name ?? 'Not picked yet'}</b>
+                <span className="row" style={{ gap: 6, alignItems: 'center' }}>
+                  <Folder size={16} /> <b>{status?.root_folder_name ?? 'Not picked yet'}</b>
                 </span>
                 <button type="button" className="btn btn-outline btn-sm" onClick={() => setPicking(true)}>
                   {status?.root_folder_id ? 'Change folder' : 'Pick folder'}

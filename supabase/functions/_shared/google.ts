@@ -56,20 +56,40 @@ export async function ensureFolder(admin: SupabaseClient, tenantId: string, toke
     const name = raw.replace(/[\\/]+/g, '-').trim().slice(0, 200) || 'Untitled'
     path = `${path}/${name}`
     const { data: known } = await admin.from('drive_folders').select('folder_id').eq('tenant_id', tenantId).eq('path', path).maybeSingle()
-    if (known?.folder_id) {
+    let stale: string | null = null
+    if (known?.folder_id && !String(known.folder_id).startsWith('pending:')) {
       // still there (not deleted / trashed)?
       const f = await drive(token, `/files/${known.folder_id}?fields=id,trashed`).catch(() => null)
       if (f?.id && !f.trashed) {
         parent = known.folder_id
         continue
       }
+      stale = known.folder_id
     }
-    // a folder with this name already there (any capitals: "Bizdock" made by hand counts as "BizDock")
-    const found = await drive(token, `/files?${new URLSearchParams({ q: `name contains '${q(name)}' and '${parent}' in parents and mimeType='${FOLDER}' and trashed=false`, fields: 'files(id,name)', pageSize: '100' })}`)
-    const same = ((found.files ?? []) as { id: string; name: string }[]).find((f) => f.name.trim().toLowerCase() === name.toLowerCase())
-    const id = same?.id ?? (await drive(token, '/files?fields=id', { method: 'POST', body: JSON.stringify({ name, mimeType: FOLDER, parents: [parent] }) })).id
-    await admin.from('drive_folders').upsert({ tenant_id: tenantId, path, folder_id: id })
-    parent = id
+    // only one run makes a folder: the others wait for it (several copies run at once)
+    let claim = String((await admin.rpc('drive_folder_claim', { p_tenant: tenantId, p_path: path, p_stale: stale })).data ?? 'create')
+    for (let i = 0; claim === 'wait' && i < 30; i++) {
+      await new Promise((r) => setTimeout(r, 1000))
+      const { data: now } = await admin.from('drive_folders').select('folder_id').eq('tenant_id', tenantId).eq('path', path).maybeSingle()
+      if (now?.folder_id && !String(now.folder_id).startsWith('pending:')) claim = String(now.folder_id)
+    }
+    if (claim === 'wait') throw new Error(`Folder “${name}” is still being made: tried again next run.`)
+    if (claim !== 'create') {
+      parent = claim
+      continue
+    }
+    try {
+      // a folder with this name already there (any capitals: "Bizdock" made by hand counts as "BizDock"); the oldest one
+      const found = await drive(token, `/files?${new URLSearchParams({ q: `name contains '${q(name)}' and '${parent}' in parents and mimeType='${FOLDER}' and trashed=false`, fields: 'files(id,name,createdTime)', orderBy: 'createdTime', pageSize: '100' })}`)
+      const same = ((found.files ?? []) as { id: string; name: string }[]).find((f) => f.name.trim().toLowerCase() === name.toLowerCase())
+      const id = same?.id ?? (await drive(token, '/files?fields=id', { method: 'POST', body: JSON.stringify({ name, mimeType: FOLDER, parents: [parent] }) })).id
+      await admin.from('drive_folders').upsert({ tenant_id: tenantId, path, folder_id: id })
+      parent = id
+    } catch (e) {
+      // let the next try make it
+      await admin.from('drive_folders').delete().eq('tenant_id', tenantId).eq('path', path).like('folder_id', 'pending:%')
+      throw e
+    }
   }
   return parent
 }

@@ -309,3 +309,32 @@ export function PageFoot({
     </div>
   )
 }
+
+/** a list in pages of 20 (rows per page can be changed), with PageFoot under it */
+export function Paged<T>({ rows, reset, children }: { rows: T[]; reset?: unknown; children: (rows: T[]) => ReactNode }) {
+  const [page, setPage] = useState(1)
+  const [perPage, setPerPage] = useState(20)
+  const key = `${rows.length}|${typeof reset === 'object' ? JSON.stringify(reset) : String(reset ?? '')}`
+  const [seen, setSeen] = useState(key)
+  if (key !== seen) {
+    setSeen(key)
+    setPage(1)
+  }
+  const pages = Math.max(1, Math.ceil(rows.length / perPage))
+  const current = Math.min(page, pages)
+  return (
+    <>
+      {children(rows.slice((current - 1) * perPage, current * perPage))}
+      <PageFoot
+        total={rows.length}
+        page={current}
+        perPage={perPage}
+        onPage={setPage}
+        onPerPage={(n) => {
+          setPerPage(n)
+          setPage(1)
+        }}
+      />
+    </>
+  )
+}

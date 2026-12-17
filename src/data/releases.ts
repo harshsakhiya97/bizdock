@@ -13,6 +13,22 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.84',
+    date: '2026-12-17',
+    title: 'Drive folder sizes, admin Drive page and fixes',
+    summary: 'Drive shows each folder’s full size (stored and kept up to date), BizDock’s own Drive can be browsed from the admin, and BizDock Drive no longer makes duplicate folders.',
+    new: [
+      'Drive: every folder’s full size is counted in the background and stored, so it shows straight away with “counted … ago”, and is counted again after an upload, move, rename or trash, or when it is over an hour old.',
+      'Admin → Drive: browse BizDock Drive like a client’s Drive page (folders, upload, new folder, rename, star, move, trash and restore, download, sizes). Only BizDock’s owners can open it.',
+      'Admin → System Connections → BizDock Drive: New folder when picking the folder.',
+    ],
+    improved: [
+      'Sizes under 1 GB show in MB or KB.',
+      'The reports refresh runs every 10 minutes and never twice at once, so the database no longer gets stuck.',
+    ],
+    fixed: ['BizDock Drive could make two folders with the same name when several copies ran at once; it now waits for the first, and the existing duplicates were merged.'],
+  },
+  {
     version: '0.83',
     date: '2026-12-16',
     title: 'BizDock Drive: every recording backed up to BizDock’s Google Drive',

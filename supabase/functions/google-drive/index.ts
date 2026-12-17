@@ -5,7 +5,13 @@
 //   POST { action: 'accounts', tenant_id }                       the connected Drives → { accounts: [{ id, label, email, status }] }
 //   POST { action: 'list', tenant_id, view: 'my' | 'shared' | 'recent' | 'starred' | 'trash', folder_id?, q?, folders_only? }
 //        → { files, path: [{ id, name }] (the folder's breadcrumbs), email }
-//   POST { action: 'sizes', tenant_id, ids: [..] }              each folder's size (all files inside, any depth) → { sizes: { id: { bytes, files, folders, partial } } }
+//   POST { action: 'sizes', tenant_id, ids: [..] }              each folder's size (all files inside, any depth) → { sizes: { id: { bytes, files, folders, partial, counted_at, counting } } }
+//        Kept (drive_folder_sizes): shown at once; a new or changed folder is counted here for up to ~15 s, the rest in the
+//        background; a count over 1 hour old is done again in the background (the old one shown meanwhile)
+//   POST { action: 'size_work' } + header x-cron-secret         the background: carries on counts (cron, every 2 minutes)
+//
+// platform: true (admin → Drive, BizDock's owners only): BizDock Drive itself (admin → System Connections → BizDock
+// Drive) instead of a workspace's Drive; the same actions, no tenant_id
 //   POST { action: 'about', tenant_id }                          → { email, used, limit }
 //   POST { action: 'folder', tenant_id, parent_id?, name }       new folder → { id }
 //   POST { action: 'upload', tenant_id, parent_id?, name, mime?, size, origin }  → { url }: the browser PUTs the file to url
@@ -17,7 +23,7 @@
 //
 // Who: Drive page permissions (drive: view / add / edit / delete) or System Connections.
 import { createClient, type SupabaseClient } from 'npm:@supabase/supabase-js@2.49.4'
-import { FOLDER, drive, googleToken, uploadSession } from '../_shared/google.ts'
+import { FOLDER, drive, googleToken, platformDriveToken, uploadSession } from '../_shared/google.ts'
 
 const cors = {
   'Access-Control-Allow-Origin': '*',
@@ -29,12 +35,118 @@ const json = (body: unknown, status = 200) => new Response(JSON.stringify(body),
 const FIELDS = 'id,name,mimeType,size,modifiedTime,viewedByMeTime,trashedTime,explicitlyTrashed,iconLink,thumbnailLink,webViewLink,starred,trashed,ownedByMe,owners(displayName,emailAddress),shared,parents'
 const NEED: Record<string, string> = { accounts: 'view', list: 'view', about: 'view', download: 'view', sizes: 'view', folder: 'add', upload: 'add', rename: 'edit', move: 'edit', star: 'edit', restore: 'edit', trash: 'delete' }
 const q = (s: string) => s.replace(/\\/g, '\\\\').replace(/'/g, "\\'")
+
+// ---- folder sizes (Drive has none: every file inside is added up; kept in drive_folder_sizes) ----
+/** a count in progress: folders still to look through (40 at a time, Drive's page of the current batch) and the totals so
+ *  far; files / folders: only what is straight inside the folder (its first batch) */
+type Scan = { todo: string[]; batch: string[]; page: string; top: boolean; bytes: number; files: number; folders: number }
+const freshScan = (folder: string): Scan => ({ todo: [folder], batch: [], page: '', top: true, bytes: 0, files: 0, folders: 0 })
+/** counts on until done (true) or the time is up (false: carry on next time) */
+async function advance(token: string, s: Scan, stopAt: number): Promise<boolean> {
+  while (s.batch.length || s.todo.length) {
+    if (Date.now() > stopAt) return false
+    if (!s.batch.length) {
+      s.batch = s.todo.splice(0, 40)
+      s.page = ''
+    }
+    const qs = new URLSearchParams({
+      q: `(${s.batch.map((p) => `'${p}' in parents`).join(' or ')}) and trashed=false`,
+      fields: 'nextPageToken,files(id,mimeType,size,quotaBytesUsed)',
+      pageSize: '1000',
+      supportsAllDrives: 'true',
+      includeItemsFromAllDrives: 'true',
+      ...(s.page ? { pageToken: s.page } : {}),
+    })
+    const d = await drive(token, `/files?${qs}`)
+    for (const f of (d.files ?? []) as { id: string; mimeType: string; size?: string; quotaBytesUsed?: string }[]) {
+      if (f.mimeType === FOLDER) {
+        s.todo.push(f.id)
+        if (s.top) s.folders++
+      } else {
+        s.bytes += Number(f.size ?? f.quotaBytesUsed ?? 0) || 0
+        if (s.top) s.files++
+      }
+    }
+    s.page = d.nextPageToken ?? ''
+    if (!s.page) {
+      s.batch = []
+      s.top = false
+    }
+  }
+  return true
+}
+type SizeRow = { integration_id: string; folder_id: string; bytes: number; files: number; folders: number; complete: boolean; counted_at: string | null; scan: Scan | null }
+/** a folder's count carried on (when no one else is counting it right now) and saved */
+async function countOn(admin: SupabaseClient, token: string, row: SizeRow, stopAt: number): Promise<SizeRow> {
+  const { data: mine } = await admin.rpc('drive_size_claim', { p_integration: row.integration_id, p_folder: row.folder_id, p_secs: Math.ceil((stopAt - Date.now()) / 1000) + 30 })
+  if (!mine) return row
+  const scan = row.scan ?? freshScan(row.folder_id)
+  try {
+    const done = await advance(token, scan, stopAt)
+    const now = new Date().toISOString()
+    const patch = done
+      ? { bytes: scan.bytes, files: scan.files, folders: scan.folders, complete: true, counted_at: now, scan: null, lease_until: null, updated_at: now }
+      : { scan, lease_until: null, updated_at: now }
+    await admin.from('drive_folder_sizes').update(patch).eq('integration_id', row.integration_id).eq('folder_id', row.folder_id)
+    return { ...row, ...patch } as SizeRow
+  } catch (e) {
+    await admin.from('drive_folder_sizes').update({ lease_until: null }).eq('integration_id', row.integration_id).eq('folder_id', row.folder_id)
+    throw e
+  }
+}
+const shownSize = (r: SizeRow) =>
+  r.complete
+    ? { bytes: Number(r.bytes), files: r.files, folders: r.folders, partial: false, counted_at: r.counted_at, counting: !!r.scan }
+    : { bytes: r.scan?.bytes ?? 0, files: r.scan?.files ?? 0, folders: r.scan?.folders ?? 0, partial: true, counted_at: null, counting: true }
+/** BizDock's Drive page changed these folders: they and the folders above them are counted again */
+async function sizesChanged(admin: SupabaseClient, token: string, integrationId: string, folders: string[]) {
+  const ids = new Set<string>()
+  for (const start of folders.filter(Boolean)) {
+    let at = start
+    for (let i = 0; i < 15 && at && !ids.has(at); i++) {
+      ids.add(at)
+      const f = await drive(token, `/files/${at}?supportsAllDrives=true&fields=id,parents`).catch(() => null)
+      at = f?.parents?.[0] ?? ''
+    }
+  }
+  if (ids.size) await admin.rpc('drive_sizes_dirty', { p_integration: integrationId, p_ids: [...ids] })
+}
 const id = (s: unknown) => String(s ?? '').replace(/[^\w-]/g, '')
+/** BizDock Drive's place among the connections (its folder sizes are kept under it) */
+const BIZDOCK_DRIVE = '00000000-0000-0000-0000-00000000b0d0'
 
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: cors })
   if (req.method !== 'POST') return json({ error: 'Use POST' }, 405)
   const admin = createClient(Deno.env.get('SUPABASE_URL')!, Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!, { auth: { persistSession: false } }) as SupabaseClient
+  // ---- the background (cron): folder sizes still being counted ----
+  const cronHeader = req.headers.get('x-cron-secret')
+  if (cronHeader) {
+    const { data: secret } = await admin.rpc('workflow_cron_secret')
+    if (!secret || cronHeader !== secret) return json({ error: 'Not allowed' }, 401)
+    const stopAt = Date.now() + 110_000
+    const { data: rows } = await admin
+      .from('drive_folder_sizes')
+      .select('integration_id, folder_id, bytes, files, folders, complete, counted_at, scan, lease_until')
+      .not('scan', 'is', null)
+      .or(`lease_until.is.null,lease_until.lt.${new Date().toISOString()}`)
+      .order('opened_at', { ascending: false })
+      .limit(30)
+    let done = 0
+    const tokens = new Map<string, string>()
+    for (const r of (rows ?? []) as SizeRow[]) {
+      if (Date.now() > stopAt) break
+      try {
+        if (!tokens.has(r.integration_id))
+          tokens.set(r.integration_id, r.integration_id === BIZDOCK_DRIVE ? await platformDriveToken(admin) : await googleToken(admin, r.integration_id))
+        const after = await countOn(admin, tokens.get(r.integration_id)!, r, stopAt)
+        if (!after.scan) done++
+      } catch {
+        // a Drive that stopped working: left for later
+      }
+    }
+    return json({ looked: (rows ?? []).length, done })
+  }
   const asCaller = createClient(Deno.env.get('SUPABASE_URL')!, Deno.env.get('SUPABASE_ANON_KEY')!, {
     global: { headers: { Authorization: req.headers.get('Authorization') ?? '' } },
   })
@@ -44,35 +156,49 @@ Deno.serve(async (req) => {
   const action = String(b.action ?? '')
   const tenantId = String(b.tenant_id ?? '')
   if (!NEED[action]) return json({ error: 'Unknown action' }, 400)
-  // the business's Drives: by Drive permission (and, when the Drive is limited to some members, only them);
-  // the caller's own (personal) Drives: always theirs, nobody else's
-  const { data: may } = await asCaller.rpc('can_use_drive', { p_tenant: tenantId, p_action: NEED[action] })
-  const { data: mine } = await admin.from('tenant_members').select('id').eq('tenant_id', tenantId).eq('user_id', me.user.id).maybeSingle()
-  const myId = (mine as { id: string } | null)?.id ?? ''
-  if (!myId) return json({ error: 'You aren’t a member of this workspace.' }, 403)
-
-  const { data: conns } = await admin
-    .from('integrations')
-    .select('id, label, status, is_enabled, config, connected_at, owner_member_id, access_members')
-    .eq('tenant_id', tenantId)
-    .eq('provider', 'google_drive')
-    .order('connected_at')
   type Conn = { id: string; label: string | null; status: string; is_enabled: boolean; config: Record<string, string> | null; owner_member_id: string | null; access_members: string[] | null }
-  const all = (conns ?? []) as Conn[]
-  const drives = all.filter((c) => c.is_enabled && (c.owner_member_id ? c.owner_member_id === myId : !!may && (!c.access_members?.length || c.access_members.includes(myId))))
-  if (action === 'accounts')
-    return json({
-      accounts: drives.map((c) => ({ id: c.id, label: c.label || c.config?.google_email || 'Google Drive', email: c.config?.google_email ?? '', status: c.status, personal: !!c.owner_member_id })),
-    })
-  const conn = drives.find((c) => c.id === String(b.drive_id ?? '')) ?? drives[0]
-  if (!conn) {
-    if (!may && !all.some((c) => c.owner_member_id === myId)) return json({ error: 'You don’t have access to do this in Drive.' }, 403)
-    return json({ error: 'Google Drive isn’t connected: System Connections → Google Drive, or My Profile → My connections.', not_connected: true }, 400)
+  const platform = b.platform === true
+  let conn: Conn
+  if (platform) {
+    // admin → Drive: BizDock Drive, for BizDock's owners only
+    const { data: owner } = await admin.from('platform_owners').select('user_id').eq('user_id', me.user.id).maybeSingle()
+    if (!owner) return json({ error: 'Only BizDock’s owners can open BizDock Drive.' }, 403)
+    const { data: pd } = await admin.from('platform_drive').select('google_email, status').eq('id', 1).maybeSingle()
+    const on = pd && pd.status !== 'off' && pd.google_email
+    if (action === 'accounts') return json({ accounts: on ? [{ id: BIZDOCK_DRIVE, label: 'BizDock Drive', email: pd!.google_email, status: pd!.status }] : [] })
+    if (!on) return json({ error: 'BizDock Drive isn’t connected: System Connections → BizDock Drive.', not_connected: true }, 400)
+    conn = { id: BIZDOCK_DRIVE, label: 'BizDock Drive', status: pd!.status, is_enabled: true, config: { google_email: String(pd!.google_email) }, owner_member_id: null, access_members: null }
+  } else {
+    // the business's Drives: by Drive permission (and, when the Drive is limited to some members, only them);
+    // the caller's own (personal) Drives: always theirs, nobody else's
+    const { data: may } = await asCaller.rpc('can_use_drive', { p_tenant: tenantId, p_action: NEED[action] })
+    const { data: mine } = await admin.from('tenant_members').select('id').eq('tenant_id', tenantId).eq('user_id', me.user.id).maybeSingle()
+    const myId = (mine as { id: string } | null)?.id ?? ''
+    if (!myId) return json({ error: 'You aren’t a member of this workspace.' }, 403)
+
+    const { data: conns } = await admin
+      .from('integrations')
+      .select('id, label, status, is_enabled, config, connected_at, owner_member_id, access_members')
+      .eq('tenant_id', tenantId)
+      .eq('provider', 'google_drive')
+      .order('connected_at')
+    const all = (conns ?? []) as Conn[]
+    const drives = all.filter((c) => c.is_enabled && (c.owner_member_id ? c.owner_member_id === myId : !!may && (!c.access_members?.length || c.access_members.includes(myId))))
+    if (action === 'accounts')
+      return json({
+        accounts: drives.map((c) => ({ id: c.id, label: c.label || c.config?.google_email || 'Google Drive', email: c.config?.google_email ?? '', status: c.status, personal: !!c.owner_member_id })),
+      })
+    const found = drives.find((c) => c.id === String(b.drive_id ?? '')) ?? drives[0]
+    if (!found) {
+      if (!may && !all.some((c) => c.owner_member_id === myId)) return json({ error: 'You don’t have access to do this in Drive.' }, 403)
+      return json({ error: 'Google Drive isn’t connected: System Connections → Google Drive, or My Profile → My connections.', not_connected: true }, 400)
+    }
+    conn = found
   }
   const email = String((conn.config as Record<string, string> | null)?.google_email ?? '')
 
   try {
-    const token = await googleToken(admin, conn.id)
+    const token = platform ? await platformDriveToken(admin) : await googleToken(admin, conn.id)
     const all = 'supportsAllDrives=true&includeItemsFromAllDrives=true'
 
     if (action === 'list') {
@@ -124,7 +250,7 @@ Deno.serve(async (req) => {
       // Zoom recordings BizDock is saving into this Drive right now: the folders being filled (the meeting's folder and the
       // folders above it) and, inside the open folder, the files still on their way
       const incoming: { folders: string[]; files: { name: string; size: number; done: number; status: string }[] } = { folders: [], files: [] }
-      if (view === 'my' || folder) {
+      if ((view === 'my' || folder) && !platform) {
         const { data: busy } = await admin
           .from('meeting_recordings')
           .select('id, drive_folder_id')
@@ -166,48 +292,38 @@ Deno.serve(async (req) => {
     }
 
     if (action === 'sizes') {
-      // a folder's size: every file inside it, any depth (Drive doesn't keep folder sizes); big ones stop at ~15 s → partial.
-      // files / folders: only what is straight inside it (not in its subfolders)
-      const ids = (Array.isArray(b.ids) ? b.ids : []).map(id).filter(Boolean).slice(0, 50)
-      const stop = Date.now() + 15_000
-      const one = async (root: string) => {
-        let bytes = 0
-        let files = 0
-        let folders = 0
-        let todo = [root]
-        let top = true
-        while (todo.length) {
-          if (Date.now() > stop) return { bytes, files, folders, partial: true }
-          const batch = todo.splice(0, 40)
-          let page = ''
-          do {
-            const qs = new URLSearchParams({
-              q: `(${batch.map((p) => `'${p}' in parents`).join(' or ')}) and trashed=false`,
-              fields: 'nextPageToken,files(id,mimeType,size,quotaBytesUsed)',
-              pageSize: '1000',
-              supportsAllDrives: 'true',
-              includeItemsFromAllDrives: 'true',
-              ...(page ? { pageToken: page } : {}),
-            })
-            const d = await drive(token, `/files?${qs}`)
-            for (const f of (d.files ?? []) as { id: string; mimeType: string; size?: string; quotaBytesUsed?: string }[]) {
-              if (f.mimeType === FOLDER) {
-                todo.push(f.id)
-                if (top) folders++
-              } else {
-                bytes += Number(f.size ?? f.quotaBytesUsed ?? 0) || 0
-                if (top) files++
-              }
-            }
-            page = d.nextPageToken ?? ''
-          } while (page && Date.now() < stop)
-          if (page) return { bytes, files, folders, partial: true }
-          top = false
-        }
-        return { bytes, files, folders, partial: false }
+      // kept sizes at once; a new folder (or one BizDock's page changed) counted here for up to ~15 s, the rest in the
+      // background; one over 1 hour old: the kept size now, counted again in the background
+      const ids = [...new Set((Array.isArray(b.ids) ? b.ids : []).map(id).filter(Boolean))].slice(0, 50)
+      const now = new Date().toISOString()
+      // the page just finished an upload into these (the browser sends files straight to Google): counted again
+      const changed = (Array.isArray(b.changed) ? b.changed : []).map(id).filter(Boolean).slice(0, 5)
+      if (changed.length) await sizesChanged(admin, token, conn.id, changed).catch(() => undefined)
+      const { data: had } = await admin.from('drive_folder_sizes').select('integration_id, folder_id, bytes, files, folders, complete, counted_at, scan').eq('integration_id', conn.id).in('folder_id', ids)
+      const byId = new Map(((had ?? []) as SizeRow[]).map((r) => [r.folder_id, r]))
+      const fresh = ids.filter((f) => !byId.has(f))
+      if (fresh.length) {
+        const rows = fresh.map((f) => ({ integration_id: conn.id, folder_id: f, scan: freshScan(f), opened_at: now }))
+        await admin.from('drive_folder_sizes').upsert(rows, { onConflict: 'integration_id,folder_id', ignoreDuplicates: true })
+        for (const r of rows) byId.set(r.folder_id, { ...r, bytes: 0, files: 0, folders: 0, complete: false, counted_at: null } as SizeRow)
       }
-      const out: Record<string, { bytes: number; files: number; folders: number; partial: boolean }> = {}
-      await Promise.all(ids.map(async (f) => (out[f] = await one(f).catch(() => ({ bytes: 0, files: 0, folders: 0, partial: true })))))
+      const seen = ids.filter((f) => !fresh.includes(f))
+      if (seen.length) await admin.from('drive_folder_sizes').update({ opened_at: now }).eq('integration_id', conn.id).in('folder_id', seen)
+      const old = ids.filter((f) => {
+        const r = byId.get(f)!
+        return r.complete && !r.scan && Date.parse(String(r.counted_at ?? 0)) < Date.now() - 3_600_000
+      })
+      if (old.length) await admin.rpc('drive_sizes_dirty', { p_integration: conn.id, p_ids: old })
+      const stopAt = Date.now() + 15_000
+      const out: Record<string, ReturnType<typeof shownSize>> = {}
+      await Promise.all(
+        ids.map(async (f) => {
+          let r = byId.get(f)!
+          // counted here: new, unfinished, or changed by BizDock's page (not merely old: that one waits for the background)
+          if (r.scan && !old.includes(f)) r = await countOn(admin, token, r, stopAt).catch(() => r)
+          out[f] = { ...shownSize(r), counting: !!r.scan || old.includes(f) }
+        }),
+      )
       return json({ sizes: out })
     }
 
@@ -215,6 +331,7 @@ Deno.serve(async (req) => {
       const name = String(b.name ?? '').trim().slice(0, 200)
       if (!name) return json({ error: 'Give the folder a name.' }, 400)
       const d = await drive(token, `/files?supportsAllDrives=true&fields=id`, { method: 'POST', body: JSON.stringify({ name, mimeType: FOLDER, parents: [id(b.parent_id) || 'root'] }) })
+      await sizesChanged(admin, token, conn.id, [id(b.parent_id)]).catch(() => undefined)
       return json({ id: d.id })
     }
 
@@ -228,6 +345,7 @@ Deno.serve(async (req) => {
         Number(b.size) || null,
         /^https?:\/\/[\w.-]+(:\d+)?$/.test(origin) ? origin : undefined,
       )
+      await sizesChanged(admin, token, conn.id, [id(b.parent_id)]).catch(() => undefined)
       return json({ url })
     }
 
@@ -245,9 +363,11 @@ Deno.serve(async (req) => {
       if (ids.includes(to)) return json({ error: 'A folder can’t go inside itself.' }, 400)
       let moved = 0
       const failed: string[] = []
+      const touched = new Set<string>([to])
       for (const fid of ids) {
         try {
           const f = await drive(token, `/files/${fid}?supportsAllDrives=true&fields=parents`)
+          for (const p of (f.parents ?? []) as string[]) touched.add(p)
           const from = ((f.parents ?? []) as string[]).filter((p) => p !== to).join(',')
           if (!from && (f.parents ?? []).includes(to)) continue
           const qs = new URLSearchParams({ supportsAllDrives: 'true', fields: 'id', addParents: to, ...(from ? { removeParents: from } : {}) })
@@ -257,6 +377,7 @@ Deno.serve(async (req) => {
           failed.push((e as Error).message)
         }
       }
+      if (moved) await sizesChanged(admin, token, conn.id, [...touched].filter((x) => x !== 'root')).catch(() => undefined)
       if (!moved && failed.length) return json({ error: failed[0] }, 400)
       return json({ moved, failed: failed.length })
     }
@@ -265,7 +386,9 @@ Deno.serve(async (req) => {
       return json({ ok: true })
     }
     if (action === 'trash' || action === 'restore') {
+      const was = await drive(token, `/files/${id(b.id)}?supportsAllDrives=true&fields=parents`).catch(() => null)
       await drive(token, `/files/${id(b.id)}?supportsAllDrives=true&fields=id`, { method: 'PATCH', body: JSON.stringify({ trashed: action === 'trash' }) })
+      await sizesChanged(admin, token, conn.id, ((was?.parents ?? []) as string[]).filter((x) => x !== 'root')).catch(() => undefined)
       return json({ ok: true })
     }
 

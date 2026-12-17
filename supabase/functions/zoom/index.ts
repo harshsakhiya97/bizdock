@@ -1422,17 +1422,32 @@ async function bzTenantFolder(admin: SupabaseClient, run: BzRun, tenantId: strin
   const memo = run.tenants.get(tenantId)
   if (memo) return memo
   const { data: row } = await admin.from('platform_drive_tenants').select('folder_id').eq('tenant_id', tenantId).maybeSingle()
-  if (row?.folder_id) {
+  let stale: string | null = null
+  if (row?.folder_id && !String(row.folder_id).startsWith('pending:')) {
     const f = await drive(run.token, `/files/${row.folder_id}?fields=id,trashed,parents`).catch(() => null)
     if (f?.id && !f.trashed && (f.parents ?? []).includes(run.root)) {
       run.tenants.set(tenantId, row.folder_id)
       return row.folder_id
     }
+    stale = row.folder_id
+  }
+  // only one run makes a client's folder: the others wait for it
+  let claim = String((await admin.rpc('bz_tenant_folder_claim', { p_tenant: tenantId, p_stale: stale })).data ?? 'create')
+  for (let i = 0; claim === 'wait' && i < 30; i++) {
+    await new Promise((r) => setTimeout(r, 1000))
+    const { data: now } = await admin.from('platform_drive_tenants').select('folder_id').eq('tenant_id', tenantId).maybeSingle()
+    if (now?.folder_id && !String(now.folder_id).startsWith('pending:')) claim = String(now.folder_id)
+  }
+  if (claim === 'wait') throw new Error('The client’s folder is still being made: tried again next run.')
+  if (claim !== 'create') {
+    run.tenants.set(tenantId, claim)
+    return claim
   }
   const { data: t } = await admin.from('tenants').select('name').eq('id', tenantId).maybeSingle()
   const name = String(t?.name ?? tenantId).replace(/[\\/]+/g, '-').trim().slice(0, 150) || tenantId
   const esc = name.replace(/\\/g, '\\\\').replace(/'/g, "\\'")
-  const found = await drive(run.token, `/files?${new URLSearchParams({ q: `name='${esc}' and '${run.root}' in parents and mimeType='application/vnd.google-apps.folder' and trashed=false`, fields: 'files(id)', pageSize: '1' })}`)
+  // a folder with this name already there: the oldest one
+  const found = await drive(run.token, `/files?${new URLSearchParams({ q: `name='${esc}' and '${run.root}' in parents and mimeType='application/vnd.google-apps.folder' and trashed=false`, fields: 'files(id)', orderBy: 'createdTime', pageSize: '1' })}`)
   const id = found.files?.[0]?.id ?? (await drive(run.token, '/files?fields=id', { method: 'POST', body: JSON.stringify({ name, mimeType: 'application/vnd.google-apps.folder', parents: [run.root] }) })).id
   await admin.from('platform_drive_tenants').upsert({ tenant_id: tenantId, folder_id: id, name })
   run.tenants.set(tenantId, id)
@@ -1747,6 +1762,82 @@ async function bzCopy(admin: SupabaseClient, run: BzRun, fileId: string, deadlin
   }
 }
 
+/** folders made twice (several copy runs made the same folder at once) → one per name: the twin's contents moved into
+ *  the kept folder (the one BizDock uses, else the oldest), then the empty twin to Drive's trash. Only inside BizDock
+ *  Drive's folder; safe to run again (stops before the time runs out, carries on next time). */
+async function bzDedupe(admin: SupabaseClient, run: BzRun, deadline: number) {
+  const known = new Set<string>()
+  const { data: f1 } = await admin.from('drive_folders').select('folder_id').like('path', 'bizdock:%')
+  for (const x of (f1 ?? []) as { folder_id: string }[]) known.add(x.folder_id)
+  const { data: t1 } = await admin.from('platform_drive_tenants').select('folder_id')
+  for (const x of (t1 ?? []) as { folder_id: string }[]) known.add(x.folder_id)
+  const remap = new Map<string, string>()
+  let moved = 0
+  let trashed = 0
+  let finished = true
+  const listAll = async (parent: string, foldersOnly: boolean) => {
+    const out: { id: string; name: string; createdTime: string }[] = []
+    let next = ''
+    do {
+      const d = await drive(
+        run.token,
+        `/files?${new URLSearchParams({
+          q: `'${parent}' in parents and trashed=false${foldersOnly ? " and mimeType='application/vnd.google-apps.folder'" : ''}`,
+          fields: 'nextPageToken, files(id,name,createdTime)',
+          pageSize: '1000',
+          ...(next ? { pageToken: next } : {}),
+        })}`,
+      )
+      out.push(...((d.files ?? []) as { id: string; name: string; createdTime: string }[]))
+      next = String(d.nextPageToken ?? '')
+    } while (next)
+    return out
+  }
+  const visit = async (parent: string): Promise<void> => {
+    if (Date.now() > deadline) {
+      finished = false
+      return
+    }
+    const groups = new Map<string, { id: string; name: string; createdTime: string }[]>()
+    for (const k of await listAll(parent, true)) {
+      const key = k.name.trim().toLowerCase()
+      groups.set(key, [...(groups.get(key) ?? []), k])
+    }
+    const keep: string[] = []
+    for (const g of groups.values()) {
+      g.sort((a, b) => Number(known.has(b.id)) - Number(known.has(a.id)) || String(a.createdTime).localeCompare(String(b.createdTime)))
+      const canon = g[0]
+      keep.push(canon.id)
+      for (const dup of g.slice(1)) {
+        const inside = await listAll(dup.id, false)
+        for (let i = 0; i < inside.length; i += 8) {
+          if (Date.now() > deadline) {
+            finished = false
+            return
+          }
+          await Promise.all(
+            inside.slice(i, i + 8).map((x) =>
+              drive(run.token, `/files/${x.id}?${new URLSearchParams({ addParents: canon.id, removeParents: dup.id, fields: 'id' })}`, { method: 'PATCH', body: '{}' }).then(() => moved++),
+            ),
+          )
+        }
+        remap.set(dup.id, canon.id)
+        // BizDock goes on with the kept folder (saved right away: a run can be cut off)
+        await admin.from('drive_folders').update({ folder_id: canon.id }).eq('folder_id', dup.id)
+        await admin.from('meeting_recordings').update({ bz_folder_id: canon.id }).eq('bz_folder_id', dup.id)
+        await admin.from('platform_drive_tenants').update({ folder_id: canon.id }).eq('folder_id', dup.id)
+        if (!(await listAll(dup.id, false)).length) {
+          await drive(run.token, `/files/${dup.id}?fields=id`, { method: 'PATCH', body: JSON.stringify({ trashed: true }) })
+          trashed++
+        }
+      }
+    }
+    for (const id of keep) await visit(id)
+  }
+  await visit(run.root)
+  return { merged: remap.size, moved, trashed, finished }
+}
+
 /** Remove BizDock's copy (admin setting): files checked in BizDock Drive → BizDock's storage copy goes */
 async function bzCleanup(admin: SupabaseClient, deadline: number) {
   const { data: list } = await admin.rpc('bz_cleanup_candidates', { p_limit: 50 })
@@ -1857,6 +1948,14 @@ Deno.serve(async (req) => {
         n++
       }
       return json({ worked: n })
+    }
+    if (action === 'bz_dedupe') {
+      // BizDock Drive: merge folders made twice (see bzDedupe)
+      const { data: pd } = await admin.from('platform_drive').select('status, root_folder_id').eq('id', 1).maybeSingle()
+      if (!pd || pd.status !== 'connected' || !pd.root_folder_id) return json({ skipped: 'BizDock Drive not connected' })
+      const run: BzRun = { token: await platformDriveToken(admin), root: String(pd.root_folder_id), folders: new Map(), tenants: new Map() }
+      // under 2 minutes, so the answer comes back (the gateway gives up after 150 s); run it again until finished
+      return json(await bzDedupe(admin, run, Date.now() + 110_000))
     }
     if (action === 'bz_work') {
       // BizDock Drive: list new recordings' files, copy (3 at a time, new before old), then Remove BizDock's copy
