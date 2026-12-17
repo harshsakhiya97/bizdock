@@ -11,7 +11,7 @@
 // so delivered / read / replies come from the WATI webhook; a lead's copy goes on its WhatsApp tab.
 import { createClient, type SupabaseClient } from 'npm:@supabase/supabase-js@2.49.4'
 import { interaktSend } from '../_shared/interakt.ts'
-import { waAccount, waHookUrl } from '../_shared/wa_account.ts'
+import { waAccount } from '../_shared/wa_account.ts'
 import { hellorixSend } from '../_shared/hellorix_wa.ts'
 
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } })
@@ -90,13 +90,13 @@ async function sendCampaign(admin: SupabaseClient, c: Campaign, started: number)
   return n
 }
 
-type Wati = { base: string; token: string; account: string; interakt?: Record<string, string>; hellorix?: Record<string, string>; hook?: string }
+type Wati = { base: string; token: string; account: string; interakt?: Record<string, string>; hellorix?: Record<string, string> }
 /** the campaign's WhatsApp account (none saved = the default account) */
 async function connect(admin: SupabaseClient, tenantId: string, accountId?: string | null): Promise<Wati> {
   const acc = await waAccount(admin, tenantId, accountId)
   const cfg = acc.cfg
   if (cfg.vendor === 'interakt') return { base: '', token: '', account: acc.id, interakt: cfg }
-  if (cfg.vendor === 'hellorix') return { base: '', token: '', account: acc.id, hellorix: cfg, hook: await waHookUrl(admin, tenantId, acc.id) }
+  if (cfg.vendor === 'hellorix') return { base: '', token: '', account: acc.id, hellorix: cfg }
   if (cfg.vendor !== 'wati') throw new Error('Only WATI, Interakt and HelloRix can send campaigns for now.')
   const base = (cfg.api_endpoint ?? '').trim().replace(/\/+$/, '').replace(/\/api\/v\d.*$/, '')
   const token = (cfg.access_token ?? '').trim().replace(/^Bearer\s+/i, '')
@@ -122,8 +122,8 @@ async function sendOne(admin: SupabaseClient, wati: Wati, c: Campaign, r: Recipi
   }
   try {
     if (wati.hellorix) {
-      // HelloRix: {{1}}, {{2}}… from the recipient's values; its webhooks report delivered / read / replies
-      const sent = await hellorixSend(wati.hellorix, r.phone, c.template, values, { language: c.template_language ?? undefined, webhookUrl: wati.hook, reference: `campaign:${c.id}` })
+      // HelloRix: {{1}}, {{2}}… from the recipient's values; delivered / read / replies come by its webhook (HelloRix → Settings → Webhooks)
+      const sent = await hellorixSend(wati.hellorix, r.phone, c.template, values, { language: c.template_language ?? undefined, reference: `campaign:${c.id}` })
       const { data: log } = await admin.from('whatsapp_logs').insert({ ...logRow, body: sent.text || body || null, status: 'sent', wati_id: sent.id }).select('id').single()
       await admin.from('wa_campaign_recipients').update({ status: 'sent', log_id: log?.id ?? null, sent_at: new Date().toISOString() }).eq('id', r.id)
       if (r.lead_id) await admin.from('lead_messages').insert({ tenant_id: c.tenant_id, lead_id: r.lead_id, channel: 'whatsapp', title: c.template, body: sent.text || body, via: 'campaign' })

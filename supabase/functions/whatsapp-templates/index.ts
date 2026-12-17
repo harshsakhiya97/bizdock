@@ -15,7 +15,7 @@
 // Providers: WATI, Interakt and HelloRix (HelloRix: templates only, made in HelloRix; Dovesoft / AiSensy / Meta answer "not supported yet").
 import { createClient } from 'npm:@supabase/supabase-js@2.49.4'
 import { interaktCreate, interaktList, interaktSend, interaktText } from '../_shared/interakt.ts'
-import { waAccount, waHookUrl, type WaAccount } from '../_shared/wa_account.ts'
+import { waAccount, type WaAccount } from '../_shared/wa_account.ts'
 import { hellorixList, hellorixSend } from '../_shared/hellorix_wa.ts'
 
 const cors = {
@@ -127,7 +127,7 @@ Deno.serve(async (req) => {
           if (to.length === 10) to = `91${to}`
           const log = { tenant_id: tenantId, account_id: row.id, direction: 'out', phone: to, lead_id: leadId, template, params, source: 'app', sent_by: member?.id ?? null }
           try {
-            const r = await hellorixSend(cfg, to, template, params, { webhookUrl: await waHookUrl(admin, tenantId, row.id), reference: leadId ?? undefined })
+            const r = await hellorixSend(cfg, to, template, params, { reference: leadId ?? undefined })
             await admin.from('whatsapp_logs').insert({ ...log, body: r.text || String(body.body ?? '') || null, status: 'sent', wati_id: r.id })
             if (leadId) await admin.from('lead_messages').insert({ tenant_id: tenantId, lead_id: leadId, channel: 'whatsapp', title: template, body: r.text, via: 'app' })
             return json({ ok: true })

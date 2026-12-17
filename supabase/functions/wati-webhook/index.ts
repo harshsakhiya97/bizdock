@@ -6,7 +6,7 @@
 //   sentMessageDELIVERED / sentMessageREAD / templateMessageFailed … → delivered / read time or failure on the log
 //     (these carry no number: matched on WATI's ids, else the number inside the wamid and that number's latest send)
 //
-// HelloRix's WhatsApp events (passed as webhook_url with each send) are read too, turned into WATI's shape (fromHellorix).
+// HelloRix's WhatsApp events (HelloRix → Settings → Webhooks, the WhatsApp events ticked) are read too, turned into WATI's shape (fromHellorix).
 // Interakt's webhook (same URL, Interakt → Settings → Developer Setting) is read too: its events
 //   message_received / message_api_delivered / message_api_read / message_api_failed (and the campaign_* ones)
 // are turned into WATI's shape first (fromInterakt), so everything below treats both the same.
