@@ -160,7 +160,7 @@ Deno.serve(async (req) => {
   if (!me.user) return json({ error: 'Please log in again.' }, 401)
 
   // the caller must be able to see the expense (row-level security decides)
-  const { data: exp } = await asCaller.from('expenses').select('id, tenant_id, invoice_path').eq('id', String(b.expense_id ?? '')).maybeSingle()
+  const { data: exp } = await asCaller.from('expenses').select('id, tenant_id, invoice_path, invoice_bucket').eq('id', String(b.expense_id ?? '')).maybeSingle()
   if (!exp) return json({ error: 'Expense not found.' }, 404)
   if (!exp.invoice_path) return json({ error: 'Upload the invoice first.' })
 
@@ -169,7 +169,7 @@ Deno.serve(async (req) => {
     return json({ error: msg })
   }
 
-  const { data: file, error: dlErr } = await admin.storage.from('expense-invoices').download(exp.invoice_path)
+  const { data: file, error: dlErr } = await admin.storage.from(exp.invoice_bucket || 'expense-invoices').download(exp.invoice_path)
   if (dlErr || !file) return fail('Could not open the invoice file.')
   const bytes = new Uint8Array(await file.arrayBuffer())
   if (bytes.length > 18 * 1024 * 1024) return fail('The invoice file is too big for the AI reader (max 18 MB).')
