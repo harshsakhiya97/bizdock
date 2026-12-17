@@ -12,10 +12,11 @@
 // Who may do what is checked with the CALLER's token (public.wa_can): list = any member of the workspace,
 // send = WhatsApp chats / campaigns or System Connections, create / delete = WhatsApp templates or System Connections.
 // The provider keys are then read on the server and never reach the browser.
-// Providers: WATI and Interakt (Dovesoft / AiSensy / Meta answer "not supported yet").
+// Providers: WATI, Interakt and HelloRix (HelloRix: templates only, made in HelloRix; Dovesoft / AiSensy / Meta answer "not supported yet").
 import { createClient } from 'npm:@supabase/supabase-js@2.49.4'
 import { interaktCreate, interaktList, interaktSend, interaktText } from '../_shared/interakt.ts'
-import { waAccount, type WaAccount } from '../_shared/wa_account.ts'
+import { waAccount, waHookUrl, type WaAccount } from '../_shared/wa_account.ts'
+import { hellorixList, hellorixSend } from '../_shared/hellorix_wa.ts'
 
 const cors = {
   'Access-Control-Allow-Origin': '*',
@@ -86,6 +87,7 @@ Deno.serve(async (req) => {
     const log = { tenant_id: tenantId, account_id: row.id, direction: 'out', phone: to, lead_id: leadId, template: null, body: text, source: 'app', sent_by: member?.id ?? null }
     try {
       let id: string | null = null
+      if (cfg.vendor === 'hellorix') return fail('HelloRix sends approved templates only: pick a template to reply.')
       if (cfg.vendor === 'interakt') id = (await interaktText(cfg, to, text)).id
       else if (cfg.vendor === 'wati') {
         const base = (cfg.api_endpoint ?? '').trim().replace(/\/+$/, '').replace(/\/api\/v\d.*$/, '')
@@ -101,6 +103,43 @@ Deno.serve(async (req) => {
       return json({ ok: true })
     } catch (e) {
       await admin.from('whatsapp_logs').insert({ ...log, status: 'failed', error: (e as Error).message.slice(0, 300) })
+      return fail((e as Error).message ?? 'Something went wrong', 502)
+    }
+  }
+  if (cfg.vendor === 'hellorix') {
+    try {
+      switch (body.action) {
+        case 'credits':
+          return fail('See the balance in HelloRix.')
+        case 'list':
+          return json({ templates: await hellorixList(cfg) })
+        case 'create':
+          return fail('Make this template in HelloRix (WhatsApp → Templates). It shows here once made.')
+        case 'delete':
+          return fail('Delete this template in HelloRix. It disappears here on the next refresh.')
+        case 'send': {
+          const template = String(body.template ?? '').trim()
+          if (!template) return fail('Pick a template.')
+          const params = Object.fromEntries(Object.entries((body.params ?? {}) as Record<string, unknown>).map(([k, v]) => [k, String(v ?? '').trim()]))
+          const { data: member } = await admin.from('tenant_members').select('id').eq('tenant_id', tenantId).eq('user_id', me.user.id).maybeSingle()
+          const leadId = typeof body.lead_id === 'string' && body.lead_id ? body.lead_id : null
+          let to = String(body.phone ?? '').replace(/\D/g, '')
+          if (to.length === 10) to = `91${to}`
+          const log = { tenant_id: tenantId, account_id: row.id, direction: 'out', phone: to, lead_id: leadId, template, params, source: 'app', sent_by: member?.id ?? null }
+          try {
+            const r = await hellorixSend(cfg, to, template, params, { webhookUrl: await waHookUrl(admin, tenantId, row.id), reference: leadId ?? undefined })
+            await admin.from('whatsapp_logs').insert({ ...log, body: r.text || String(body.body ?? '') || null, status: 'sent', wati_id: r.id })
+            if (leadId) await admin.from('lead_messages').insert({ tenant_id: tenantId, lead_id: leadId, channel: 'whatsapp', title: template, body: r.text, via: 'app' })
+            return json({ ok: true })
+          } catch (e) {
+            await admin.from('whatsapp_logs').insert({ ...log, body: null, status: 'failed', error: (e as Error).message.slice(0, 300) })
+            throw e
+          }
+        }
+        default:
+          return fail('Unknown action')
+      }
+    } catch (e) {
       return fail((e as Error).message ?? 'Something went wrong', 502)
     }
   }

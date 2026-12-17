@@ -6,6 +6,7 @@
 //   sentMessageDELIVERED / sentMessageREAD / templateMessageFailed … → delivered / read time or failure on the log
 //     (these carry no number: matched on WATI's ids, else the number inside the wamid and that number's latest send)
 //
+// HelloRix's WhatsApp events (passed as webhook_url with each send) are read too, turned into WATI's shape (fromHellorix).
 // Interakt's webhook (same URL, Interakt → Settings → Developer Setting) is read too: its events
 //   message_received / message_api_delivered / message_api_read / message_api_failed (and the campaign_* ones)
 // are turned into WATI's shape first (fromInterakt), so everything below treats both the same.
@@ -71,6 +72,28 @@ const fromInterakt = (b: Row): Row | null => {
   if (/_read$/i.test(type)) return { eventType: 'sentMessageREAD', waId, id, timestamp: utc(m.seen_at_utc) }
   if (/_delivered$/i.test(type)) return { eventType: 'sentMessageDELIVERED', waId, id, timestamp: utc(m.delivered_at_utc) }
   if (/_failed$/i.test(type)) return { eventType: 'templateMessageFailed', waId, id, failedDetail: String(m.channel_failure_reason ?? '') || 'WhatsApp couldn’t deliver it', timestamp: utc(b.timestamp) }
+  return null
+}
+/**
+ * a HelloRix WhatsApp event in WATI's shape (https://hellorix.ai/developers/whatsapp-api → Webhooks):
+ * { event: 'whatsapp.message.sent|delivered|read|failed|replied|button_clicked', occurred_at, data: { send_id, message_id, to, … } }.
+ * Our log of the send keeps HelloRix's send id (data.send_id); the customer's number is data.to.
+ */
+const isHellorix = (b: Row) => typeof b.event === 'string' && /^whatsapp\.message\./.test(String(b.event)) && typeof b.data === 'object' && b.data !== null
+const fromHellorix = (b: Row): Row | null => {
+  const kind = String(b.event).replace(/^whatsapp\.message\./, '')
+  const d = (b.data ?? {}) as Row
+  const waId = String(d.to ?? '')
+  const base = { waId, id: String(d.send_id ?? ''), whatsappMessageId: String(d.message_id ?? '') }
+  const at = (v: unknown) => String(v ?? b.occurred_at ?? '')
+  if (kind === 'sent') return { ...base, eventType: 'templateMessageSent', timestamp: at(d.sent_at) }
+  if (kind === 'delivered') return { ...base, eventType: 'sentMessageDELIVERED', timestamp: at(d.delivered_at) }
+  if (kind === 'read') return { ...base, eventType: 'sentMessageREAD', timestamp: at(d.read_at) }
+  if (kind === 'failed') return { ...base, eventType: 'templateMessageFailed', failedDetail: String(d.error ?? d.reason ?? '') || 'WhatsApp couldn’t deliver it', timestamp: at(null) }
+  if (kind === 'replied' || kind === 'button_clicked') {
+    const text = kind === 'button_clicked' ? `[Button] ${String(d.button ?? '')}` : String(d.reply_text ?? '').trim() || (d.reply_type ? `[${String(d.reply_type)}]` : '')
+    return { eventType: 'message', waId, text, id: String(d.reply_message_id ?? '') || `${String(d.message_id ?? '')}:${kind}:${String(b.id ?? '')}`, timestamp: at(null) }
+  }
   return null
 }
 const isInterakt = (b: Row) => typeof b.type === 'string' && typeof b.data === 'object' && b.data !== null && 'message' in (b.data as Row)
@@ -272,7 +295,11 @@ Deno.serve(async (req) => {
     return ok({ ok: false, error: 'Send JSON' })
   }
 
-  if (isInterakt(b)) {
+  if (isHellorix(b)) {
+    const w = fromHellorix(b)
+    if (!w) return ok({ ok: true, ignored: String(b.event) })
+    b = w
+  } else if (isInterakt(b)) {
     const w = fromInterakt(b)
     if (!w) {
       const h = await hookOf(admin, key)

@@ -13,6 +13,18 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.87',
+    date: '2026-12-17',
+    title: 'WhatsApp through HelloRix',
+    summary: 'HelloRix can now be connected as a WhatsApp account, next to WATI and Interakt.',
+    new: [
+      'System Connections → WhatsApp → Connect → HelloRix: its API key and the Business API number to send from.',
+      'HelloRix accounts list their templates (made and approved in HelloRix) and send them from Chats, Bulk campaigns, workflow steps and webinar messages.',
+      'Sent, delivered, read and failed, and replies and button taps, come back by themselves (each send tells HelloRix the account’s webhook): no setup in HelloRix.',
+      'A HelloRix account sends approved templates only: no free-text replies, and New template points to HelloRix.',
+    ],
+  },
+  {
     version: '0.86',
     date: '2026-12-17',
     title: 'WhatsApp: several accounts',

@@ -19,3 +19,14 @@ export async function waAccount(admin: SupabaseClient, tenantId: string, account
   if (!row.is_enabled) throw new Error(`WhatsApp${row.label ? ` (${row.label})` : ''} is paused in System Connections.`)
   return { id: row.id, label: row.label, is_enabled: row.is_enabled, cfg: (row.config ?? {}) as Record<string, string> }
 }
+
+/** the account's BizDock webhook address (made on first ask): HelloRix is told it with each send */
+export async function waHookUrl(admin: SupabaseClient, tenantId: string, accountId: string) {
+  const base = `${Deno.env.get('SUPABASE_URL')}/functions/v1/wati-webhook?key=`
+  const { data: old } = await admin.from('whatsapp_hooks').select('key').eq('integration_id', accountId).maybeSingle()
+  if (old?.key) return base + old.key
+  const { data: mine } = await admin.from('wa_account_hooks').select('key').eq('integration_id', accountId).maybeSingle()
+  if (mine?.key) return base + mine.key
+  const { data: made } = await admin.from('wa_account_hooks').upsert({ integration_id: accountId, tenant_id: tenantId }, { onConflict: 'integration_id' }).select('key').single()
+  return made?.key ? base + made.key : undefined
+}

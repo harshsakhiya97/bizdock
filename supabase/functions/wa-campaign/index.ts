@@ -11,14 +11,15 @@
 // so delivered / read / replies come from the WATI webhook; a lead's copy goes on its WhatsApp tab.
 import { createClient, type SupabaseClient } from 'npm:@supabase/supabase-js@2.49.4'
 import { interaktSend } from '../_shared/interakt.ts'
-import { waAccount } from '../_shared/wa_account.ts'
+import { waAccount, waHookUrl } from '../_shared/wa_account.ts'
+import { hellorixSend } from '../_shared/hellorix_wa.ts'
 
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } })
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 const RUN_MS = 50_000
 const GAP_MS = 1_000
 
-type Campaign = { id: string; tenant_id: string; account_id: string | null; name: string; template: string; template_body: string | null; status: string }
+type Campaign = { id: string; tenant_id: string; account_id: string | null; name: string; template: string; template_language?: string | null; template_body: string | null; status: string }
 type Recipient = { id: string; phone: string; lead_id: string | null; params: Record<string, string> }
 
 Deno.serve(async (req) => {
@@ -89,13 +90,14 @@ async function sendCampaign(admin: SupabaseClient, c: Campaign, started: number)
   return n
 }
 
-type Wati = { base: string; token: string; account: string; interakt?: Record<string, string> }
+type Wati = { base: string; token: string; account: string; interakt?: Record<string, string>; hellorix?: Record<string, string>; hook?: string }
 /** the campaign's WhatsApp account (none saved = the default account) */
 async function connect(admin: SupabaseClient, tenantId: string, accountId?: string | null): Promise<Wati> {
   const acc = await waAccount(admin, tenantId, accountId)
   const cfg = acc.cfg
   if (cfg.vendor === 'interakt') return { base: '', token: '', account: acc.id, interakt: cfg }
-  if (cfg.vendor !== 'wati') throw new Error('Only WATI and Interakt can send campaigns for now.')
+  if (cfg.vendor === 'hellorix') return { base: '', token: '', account: acc.id, hellorix: cfg, hook: await waHookUrl(admin, tenantId, acc.id) }
+  if (cfg.vendor !== 'wati') throw new Error('Only WATI, Interakt and HelloRix can send campaigns for now.')
   const base = (cfg.api_endpoint ?? '').trim().replace(/\/+$/, '').replace(/\/api\/v\d.*$/, '')
   const token = (cfg.access_token ?? '').trim().replace(/^Bearer\s+/i, '')
   if (!/^https:\/\/[^/]+\/\w+/.test(base) || !token) throw new Error('The WATI API endpoint or access token is missing (System Connections).')
@@ -119,6 +121,14 @@ async function sendOne(admin: SupabaseClient, wati: Wati, c: Campaign, r: Recipi
     campaign_id: c.id,
   }
   try {
+    if (wati.hellorix) {
+      // HelloRix: {{1}}, {{2}}… from the recipient's values; its webhooks report delivered / read / replies
+      const sent = await hellorixSend(wati.hellorix, r.phone, c.template, values, { language: c.template_language ?? undefined, webhookUrl: wati.hook, reference: `campaign:${c.id}` })
+      const { data: log } = await admin.from('whatsapp_logs').insert({ ...logRow, body: sent.text || body || null, status: 'sent', wati_id: sent.id }).select('id').single()
+      await admin.from('wa_campaign_recipients').update({ status: 'sent', log_id: log?.id ?? null, sent_at: new Date().toISOString() }).eq('id', r.id)
+      if (r.lead_id) await admin.from('lead_messages').insert({ tenant_id: c.tenant_id, lead_id: r.lead_id, channel: 'whatsapp', title: c.template, body: sent.text || body, via: 'campaign' })
+      return
+    }
     if (wati.interakt) {
       // Interakt: {{1}}, {{2}}… from the recipient's values
       const sent = await interaktSend(wati.interakt, r.phone, c.template, values, `campaign:${c.id}`)
@@ -165,7 +175,7 @@ async function backfill(admin: SupabaseClient, tenantId: string, after: string) 
   const started = Date.now()
   const wati = await connect(admin, tenantId)
   // Interakt reports delivery by its own webhooks, not a message list
-  if (wati.interakt) return { updated: 0, note: 'Interakt: not available' }
+  if (wati.interakt || wati.hellorix) return { updated: 0, note: 'Interakt / HelloRix: not available' }
   const { data: rows } = await admin
     .from('whatsapp_logs')
     .select('id, phone, template, sent_at, wati_ids')

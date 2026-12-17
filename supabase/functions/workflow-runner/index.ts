@@ -14,7 +14,8 @@
 // (event_id). Email and Call are skipped (logged) — they come later.
 import { createClient, type SupabaseClient } from 'npm:@supabase/supabase-js@2.49.4'
 import { interaktSend } from '../_shared/interakt.ts'
-import { waAccount } from '../_shared/wa_account.ts'
+import { waAccount, waHookUrl } from '../_shared/wa_account.ts'
+import { hellorixSend } from '../_shared/hellorix_wa.ts'
 
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } })
 
@@ -1639,6 +1640,17 @@ async function sendTemplate(
   // on the caller's row too, so a failed send is logged on this account
   logRow.account_id = acc.id
   // Interakt: the template's {{1}}, {{2}}… from the step's values (same as WhatsApp campaigns)
+  // HelloRix: the template's {{1}}, {{2}}… from the step's values; its webhooks report delivered / read / replies
+  if (cfg.vendor === 'hellorix') {
+    const values = Object.fromEntries(Object.entries((d.params ?? {}) as Record<string, string>).map(([k, v]) => [k, fill(String(v ?? ''), ctx.vars).trim() || '-']))
+    const sent = await hellorixSend(cfg, to, template, values, { language: d.template_language ? String(d.template_language) : undefined, webhookUrl: await waHookUrl(admin, ctx.tenantId, acc.id), reference: run.workflow_id ? `workflow:${run.workflow_id}` : undefined })
+    const text = sent.text || fill(String(d.template_body ?? ''), { ...ctx.vars, ...values })
+    if (!run.is_test) await admin.from('whatsapp_logs').insert({ ...logRow, body: text, params: values, status: 'sent', wati_id: sent.id })
+    if (run.lead_id && (!d.to || d.to === 'lead')) {
+      await admin.from('lead_messages').insert({ tenant_id: run.tenant_id, lead_id: run.lead_id, channel: 'whatsapp', title: template, body: text, via: 'workflow' })
+    }
+    return `Sent "${template}" to +${to} (HelloRix)`
+  }
   if (cfg.vendor === 'interakt') {
     const values = Object.fromEntries(Object.entries((d.params ?? {}) as Record<string, string>).map(([k, v]) => [k, fill(String(v ?? ''), ctx.vars).trim() || '-']))
     const sent = await interaktSend(cfg, to, template, values, `workflow:${run.workflow_id}`)
@@ -1648,7 +1660,7 @@ async function sendTemplate(
     }
     return `Sent "${template}" to +${to} (Interakt)`
   }
-  if (cfg.vendor !== 'wati') throw new Error('This WhatsApp connection can\'t send from workflows (only WATI or Interakt).')
+  if (cfg.vendor !== 'wati') throw new Error('This WhatsApp connection can\'t send from workflows (only WATI, Interakt or HelloRix).')
   const base = (cfg.api_endpoint ?? '').trim().replace(/\/+$/, '').replace(/\/api\/v\d.*$/, '')
   const token = (cfg.access_token ?? '').trim().replace(/^Bearer\s+/i, '')
   if (!/^https:\/\/[^/]+\/\w+/.test(base) || !token) throw new Error('The WATI API endpoint or access token is missing (System Connections).')
