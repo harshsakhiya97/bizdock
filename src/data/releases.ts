@@ -26,6 +26,7 @@ export const releases: Release[] = [
     improved: [
       'System Connections → View accounts (Zoom, WhatsApp, Razorpay, Google Drive): the same buttons everywhere: Change key (outlined) and Disconnect; no on / off checkbox on Razorpay and Drive accounts.',
       'WhatsApp account settings: Default account (Yes / No), same as Zoom.',
+      'System Connections cards (WhatsApp, Zoom, Razorpay, Google Drive, Facebook Ads, Google Ads): “N accounts connected”, then each account on its own line with a default tag (the first 4; the rest in View accounts).',
       'WhatsApp number: not asked when adding a WATI or HelloRix account (read from the provider after connecting); editable in Change key. Interakt: optional.',
     ],
   },
