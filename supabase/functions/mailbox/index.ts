@@ -13,7 +13,9 @@
 //        send_at?: ISO time → kept in admin_mail_outbox and sent by the cron when due (Schedule send)
 //   POST { action: 'read', thread_id }                        marks the conversation read (here and on the server)
 //
-// Who: platform owners (admin). The cron admin-mail calls { action: 'sync' } with x-cron-secret every 2 minutes.
+// Who: platform owners (admin) for BizDock's own mailboxes; with tenant_id, a workspace's Email page for that workspace's
+// mailboxes (tenant_id on admin_mail_accounts): Email (email.view) reads and sends, System Connections (settings.edit) adds
+// and changes them. The cron admin-mail calls { action: 'sync' } with x-cron-secret every 2 minutes (every mailbox).
 import { createClient, type SupabaseClient } from 'npm:@supabase/supabase-js@2.49.4'
 import { ImapFlow } from 'npm:imapflow@1.7.8'
 import nodemailer from 'npm:nodemailer@6.10.1'
@@ -319,9 +321,11 @@ async function saveIncoming(admin: SupabaseClient, a: Account, folder: 'inbox' |
   return true
 }
 
-async function syncAll(admin: SupabaseClient, onlyId?: string) {
+/** onlyTenant: undefined = every mailbox (cron), null = BizDock's own, a workspace id = that workspace's */
+async function syncAll(admin: SupabaseClient, onlyId?: string, onlyTenant?: string | null) {
   let q = admin.from('admin_mail_accounts').select('*').eq('is_enabled', true)
   if (onlyId) q = q.eq('id', onlyId)
+  if (onlyTenant !== undefined) q = onlyTenant ? q.eq('tenant_id', onlyTenant) : q.is('tenant_id', null)
   const { data } = await q
   const out: { id: string; email: string; added?: number; error?: string }[] = []
   for (const a of (data ?? []) as Account[]) {
@@ -620,8 +624,27 @@ Deno.serve(async (req) => {
   })
   const { data: me } = await asCaller.auth.getUser()
   if (!me.user) return fail('Please log in again.', 401)
-  const { data: owner } = await admin.from('platform_owners').select('user_id').eq('user_id', me.user.id).maybeSingle()
-  if (!owner) return fail('Only BizDock admins can use Email.', 403)
+  // a workspace's Email page (tenant_id), else BizDock admin
+  const tenantId = b.tenant_id ? String(b.tenant_id) : null
+  const manage = action === 'save' || action === 'test'
+  if (tenantId) {
+    const { data: may } = await asCaller.rpc('mail_can', { p_tenant: tenantId, p_what: manage ? 'manage' : 'use' })
+    if (!may) return fail(manage ? 'You need “System Connections” access to add or change mailboxes.' : 'You don’t have access to Email.', 403)
+  } else {
+    const { data: owner } = await admin.from('platform_owners').select('user_id').eq('user_id', me.user.id).maybeSingle()
+    if (!owner) return fail('Only BizDock admins can use Email.', 403)
+  }
+  /** a mailbox of this workspace (or, in the admin, one of BizDock's own) */
+  const mine = async (accountId: unknown) => {
+    if (!accountId) return false
+    const { data } = await admin.from('admin_mail_accounts').select('tenant_id').eq('id', String(accountId)).maybeSingle()
+    return !!data && ((data.tenant_id as string | null) ?? null) === tenantId
+  }
+  const mineMessage = async (messageId: unknown) => {
+    if (!messageId) return true
+    const { data } = await admin.from('admin_mail_messages').select('account_id').eq('id', String(messageId)).maybeSingle()
+    return !!data && (await mine(data.account_id))
+  }
 
   try {
     if (action === 'save') {
@@ -641,6 +664,7 @@ Deno.serve(async (req) => {
         signature: String(b.signature ?? '').trim() || null,
       }
       if (!fields.imap_host || !fields.smtp_host) return fail('Enter the incoming (IMAP) and outgoing (SMTP) server.')
+      if (id && !(await mine(id))) return fail('Mailbox not found.', 404)
       let password = String(b.password ?? '')
       if (!password && id) {
         const { data } = await admin.from('admin_mail_secrets').select('password').eq('account_id', id).maybeSingle()
@@ -659,7 +683,7 @@ Deno.serve(async (req) => {
         if (error) throw new Error(error.message)
         row = data
       } else {
-        const { data, error } = await admin.from('admin_mail_accounts').insert({ ...fields, created_by: me.user.id }).select('*').single()
+        const { data, error } = await admin.from('admin_mail_accounts').insert({ ...fields, tenant_id: tenantId, created_by: me.user.id }).select('*').single()
         if (error) throw new Error(error.message.includes('duplicate') ? 'This mailbox is already added.' : error.message)
         row = data
       }
@@ -672,6 +696,7 @@ Deno.serve(async (req) => {
       return json({ account: row, added: first?.added ?? 0, sync_error: first?.error ?? null })
     }
     if (action === 'test') {
+      if (!(await mine(b.id))) return fail('Mailbox not found.', 404)
       const { data: acc } = await admin.from('admin_mail_accounts').select('*').eq('id', String(b.id ?? '')).maybeSingle()
       if (!acc) return fail('Mailbox not found.', 404)
       await testConn(await connOf(admin, acc as Account))
@@ -679,11 +704,15 @@ Deno.serve(async (req) => {
       return json({ ok: true })
     }
     if (action === 'sync') {
+      if (b.account_id && !(await mine(b.account_id))) return fail('Mailbox not found.', 404)
       await sendDue(admin)
-      return json({ accounts: await syncAll(admin, b.account_id ? String(b.account_id) : undefined) })
+      return json({ accounts: await syncAll(admin, b.account_id ? String(b.account_id) : undefined, tenantId) })
     }
+    if (action === 'send' && (!(await mine(b.account_id)) || !(await mineMessage(b.reply_to)) || !(await mineMessage(b.forward_of)))) return fail('Pick the mailbox to send from.')
     if (action === 'send') return json(b.send_at ? await schedule(admin, me.user.id, b) : await send(admin, me.user.id, b))
     if (action === 'read') {
+      const { data: th } = await admin.from('admin_mail_threads').select('account_id').eq('id', String(b.thread_id ?? '')).maybeSingle()
+      if (!th || !(await mine(th.account_id))) return fail('Conversation not found.', 404)
       await markRead(admin, String(b.thread_id ?? ''))
       return json({ ok: true })
     }

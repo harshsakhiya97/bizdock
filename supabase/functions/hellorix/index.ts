@@ -57,7 +57,7 @@ async function hx(key: string, method: string, path: string, body?: unknown, hea
       signal: AbortSignal.timeout(30000),
     })
   } catch {
-    throw new Error('Could not reach HelloRix. Try again in a minute.')
+    throw new Error('Could not reach the AI calling service. Try again in a minute.')
   }
   const text = await r.text()
   let d: Record<string, unknown>
@@ -71,22 +71,22 @@ async function hx(key: string, method: string, path: string, body?: unknown, hea
 const FRIENDLY: Record<string, string> = {
   invalid_phone: 'This number is not valid.',
   quiet_hours: 'Calls are not allowed at this time (quiet hours).',
-  recipient_not_allowlisted: 'This number is not allowed for calling on the HelloRix account.',
-  no_voice_line: 'No calling number is connected on HelloRix.',
-  objective_not_found: 'The template was not found on HelloRix.',
-  objective_not_published: 'The template is not published on HelloRix.',
+  recipient_not_allowlisted: 'This number is not allowed for calling on the AI calling account.',
+  no_voice_line: 'No calling number is connected for AI Calling.',
+  objective_not_found: 'The template was not found.',
+  objective_not_published: 'The template is not published yet.',
   missing_parameters: 'The template needs a value that was not given.',
-  service_unavailable: 'HelloRix is busy. Try again in a minute.',
-  insufficient_balance: 'The HelloRix balance is empty: recharge it on hellorix.ai to keep calling.',
-  objective_in_use: 'This template is used by a running HelloRix campaign and can’t be changed now.',
+  service_unavailable: 'AI Calling is busy. Try again in a minute.',
+  insufficient_balance: 'The AI Calling balance is empty: recharge the wallet to keep calling.',
+  objective_in_use: 'This template is used by a running campaign and can’t be changed now.',
   prompt_with_script_fields: 'A full prompt can’t be mixed with the guided fields.',
 }
 function friendly(d: Record<string, unknown>, status: number) {
   const code = String(d?.error ?? '')
   if (code === 'call_refused') return `Call refused: ${String(d.message ?? 'not allowed right now')}.`
-  if (status === 401) return 'HelloRix refused the API key: check it in System Connections → AI Calling.'
-  if (status === 403) return 'The HelloRix key needs the campaigns.run and campaigns.view permissions.'
-  return FRIENDLY[code] ?? String(d?.message ?? `HelloRix error ${status}`)
+  if (status === 401) return 'The AI Calling API key was refused: check it in System Connections → AI Calling.'
+  if (status === 403) return 'The AI Calling key needs the campaigns.run and campaigns.view permissions.'
+  return FRIENDLY[code] ?? String(d?.message ?? `AI Calling error ${status}`)
 }
 const listOf = (d: Record<string, unknown>, k: string) => ((d[k] ?? d.data ?? []) as Record<string, unknown>[])
 
@@ -97,7 +97,7 @@ async function connOf(db: SupabaseClient, tenantId: string): Promise<Conn | null
 }
 const keyOf = (c: Conn | null) => {
   const k = String(c?.config?.api_key ?? '').trim()
-  if (!k) throw new Error('AI Calling is not connected: add the HelloRix API key in System Connections → AI Calling.')
+  if (!k) throw new Error('AI Calling is not connected: add the API key in System Connections → AI Calling.')
   return k
 }
 

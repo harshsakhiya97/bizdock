@@ -186,6 +186,8 @@ export async function aiAsk(route: Route, q: Ask, check?: (o: Out) => void): Pro
   let last: AiFail | null = null
   for (let i = 0; i < route.levels.length; i++) {
     const l = route.levels[i]
+    // a level that isn't connected is skipped, so the real reason the one before failed is what's shown
+    if (!l.key && last) continue
     try {
       if (!l.key) throw new AiFail('not_connected', `${l.name} is not connected.`)
       const o = l.provider === 'gemini' ? await gemini(l, q) : await claude(l, q)

@@ -195,6 +195,39 @@ async function gather(admin: SupabaseClient, leadId: string) {
         L.push(`  · ₹${p.amount} ${p.status}${p.paid_on ? ` on ${p.paid_on}` : p.due_on ? ` due ${p.due_on}` : ''}`)
     }
   }
+  // course workspaces: courses bought, payments that failed (tries), subscriptions and their part payments
+  const [pur, tries, subs] = await Promise.all([
+    admin.from('purchases').select('name, purchase_date, total_amount, status, notes, access_kind').eq('lead_id', leadId).order('purchase_date', { ascending: false }).limit(40),
+    admin.from('course_checkouts').select('status, amount, currency, attempted_at, products(name)').eq('lead_id', leadId).order('attempted_at', { ascending: false }).limit(20),
+    admin
+      .from('subscriptions')
+      .select('start_date, end_date, amount, source, cancelled_at, next_due_on, next_due_amount, note, subscription_plans(name), subscription_payments(amount, paid_on)')
+      .eq('lead_id', leadId)
+      .order('start_date', { ascending: false })
+      .limit(10),
+  ])
+  const pr = (pur.data ?? []) as Record<string, string | number | null>[]
+  if (pr.length) {
+    L.push('', 'COURSES BOUGHT (newest first)')
+    for (const x of pr)
+      L.push(`- ${x.purchase_date} · ${m(cut(x.name, 160))} · ₹${x.total_amount ?? 0}${x.status !== 'active' ? ` · ${x.status}` : ''}${Number(x.total_amount) === 0 && x.notes ? ` · ${m(cut(x.notes, 120))}` : ''}${x.access_kind && x.access_kind !== 'course' ? ` · counted as ${x.access_kind}` : ''}`)
+  }
+  const tr = (tries.data ?? []) as Record<string, unknown>[]
+  if (tr.length) {
+    L.push('', 'PAYMENT TRIES THAT FAILED (TagMango checkout; newest first)')
+    for (const x of tr) L.push(`- ${ist(x.attempted_at as string)} · ${(x.products as { name?: string } | null)?.name ?? 'a course'} · ${x.currency ?? 'INR'} ${x.amount ?? ''} · ${x.status}`)
+  }
+  const sb = (subs.data ?? []) as Record<string, unknown>[]
+  if (sb.length) {
+    L.push('', 'SUBSCRIPTIONS (paid in parts)')
+    for (const x of sb) {
+      const paid = x.source === 'tagmango' ? Number(x.amount) : ((x.subscription_payments ?? []) as { amount: number }[]).reduce((a, p) => a + Number(p.amount), 0)
+      L.push(
+        `- ${(x.subscription_plans as { name?: string } | null)?.name ?? 'plan'} · ${x.start_date} to ${x.end_date}${x.cancelled_at ? ' · cancelled' : ''} · amount ₹${x.amount} · paid ₹${paid} · pending ₹${Math.max(0, Number(x.amount) - paid)}${x.next_due_on ? ` · next due ${x.next_due_on}${x.next_due_amount ? ` ₹${x.next_due_amount}` : ''}` : ''}${x.note ? ` · note: ${m(cut(x.note, 200))}` : ''}`,
+      )
+      for (const p of ((x.subscription_payments ?? []) as { amount: number; paid_on: string | null }[]).slice(0, 12)) L.push(`  · ₹${p.amount} paid${p.paid_on ? ` on ${p.paid_on}` : ''}`)
+    }
+  }
   const w = (wa.data ?? []) as Record<string, string | null>[]
   if (w.length) {
     L.push('', 'WHATSAPP (newest first)')
