@@ -13,6 +13,17 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.85',
+    date: '2026-12-17',
+    title: 'Ad account popups: one layout, sections and recharge badges',
+    summary: 'Facebook Ads accounts now look like Google Ads, each login opens and closes, and every Facebook ad account says whether it needs a recharge.',
+    new: [
+      'System Connections → Facebook Ads → View accounts: same layout as Google Ads, one group per Facebook login with Change key and Disconnect, one line per ad account (ID, type, funds, last numbers).',
+      'Facebook Ads and Google Ads: each login is a section that opens and closes; its heading shows the counts.',
+      'Each Facebook ad account shows Recharge needed (under ₹1,000 left), Balance OK, Card billing · no recharge, or Check in Ads Manager; the login heading and the Facebook Ads card show how many ticked accounts need a recharge.',
+    ],
+  },
+  {
     version: '0.84',
     date: '2026-12-17',
     title: 'Drive folder sizes, admin Drive page and fixes',
