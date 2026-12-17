@@ -32,6 +32,8 @@ const json = (body: unknown, status = 200) => new Response(JSON.stringify(body),
 const redirectUri = () => Deno.env.get('GOOGLE_REDIRECT_URL') || 'https://bizdock.in/api/google-oauth.php'
 const SCOPE = 'https://www.googleapis.com/auth/adwords openid email'
 const DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive openid email'
+// Email → Sign in with Gmail: read, send, mark read, archive and label the workspace's Gmail
+const GMAIL_SCOPE = 'https://www.googleapis.com/auth/gmail.modify openid email'
 const newState = () => Array.from(crypto.getRandomValues(new Uint8Array(24)), (x) => x.toString(16).padStart(2, '0')).join('')
 const digits = (s: unknown) => String(s ?? '').replace(/\D/g, '')
 
@@ -172,16 +174,16 @@ Deno.serve(async (req) => {
 
     if (b.action === 'start') {
       const tenantId = String(b.tenant_id ?? '')
-      const kind = b.kind === 'drive' ? 'drive' : 'ads'
+      const kind = b.kind === 'drive' ? 'drive' : b.kind === 'gmail' ? 'gmail' : 'ads'
       // personal: the member's own Drive (My Profile → My connections), private to them; else the business's (System Connections)
       const personal = kind === 'drive' && !!b.personal
-      const what = personal ? 'your own Google Drive' : kind === 'drive' ? 'Google Drive' : 'Google Ads'
+      const what = personal ? 'your own Google Drive' : kind === 'drive' ? 'Google Drive' : kind === 'gmail' ? 'Gmail' : 'Google Ads'
       const { data: may } = personal
         ? await asCaller.rpc('can_connect_personal', { p_tenant: tenantId, p_module: 'drive' })
         : await asCaller.rpc('can_manage_integrations', { p_tenant: tenantId })
       if (!may) return json({ error: personal ? 'You aren’t allowed to connect your own Google Drive (Access Control → Drive).' : `You need “Settings & integrations” access to connect ${what}.` }, 403)
       const { data: t } = await admin.from('tenants').select('connections').eq('id', tenantId).maybeSingle()
-      if (!(t?.connections as Record<string, { allowed?: boolean }> | null)?.[personal ? 'my_google_drive' : kind === 'drive' ? 'google_drive' : 'google_ads']?.allowed)
+      if (!(t?.connections as Record<string, { allowed?: boolean }> | null)?.[personal ? 'my_google_drive' : kind === 'drive' ? 'google_drive' : kind === 'gmail' ? 'email' : 'google_ads']?.allowed)
         return json({ error: `Connecting ${what} isn’t enabled for your workspace. Ask BizDock to turn it on.` }, 400)
       const { data: m } = await admin.from('tenant_members').select('id').eq('tenant_id', tenantId).eq('user_id', me.user.id).maybeSingle()
       // the app's page the popup ends on (https, or http for localhost)
@@ -196,7 +198,7 @@ Deno.serve(async (req) => {
         client_id: clientId,
         redirect_uri: redirectUri(),
         response_type: 'code',
-        scope: kind === 'drive' ? DRIVE_SCOPE : SCOPE,
+        scope: kind === 'drive' ? DRIVE_SCOPE : kind === 'gmail' ? GMAIL_SCOPE : SCOPE,
         access_type: 'offline',
         // always a renewable login (Google gives the refresh token only with consent)
         prompt: 'consent select_account',
@@ -314,7 +316,10 @@ Deno.serve(async (req) => {
   const code = q.get('code')
   if (!code) return finish({ ok: false, message: 'Google didn’t send a code. Try again.' })
   const isDrive = st.kind === 'drive'
-  if (isDrive ? !/auth\/drive(\s|$)/.test(String(q.get('scope') ?? '')) : !String(q.get('scope') ?? '').includes('adwords'))
+  const isGmail = st.kind === 'gmail'
+  if (isGmail && !String(q.get('scope') ?? '').includes('gmail.modify'))
+    return finish({ ok: false, message: 'Gmail access wasn’t allowed: tick the Gmail box on Google’s page and try again.' })
+  if (!isGmail && (isDrive ? !/auth\/drive(\s|$)/.test(String(q.get('scope') ?? '')) : !String(q.get('scope') ?? '').includes('adwords')))
     return finish({
       ok: false,
       message: isDrive
@@ -338,6 +343,40 @@ Deno.serve(async (req) => {
       email = JSON.parse(atob(part.replace(/-/g, '+').replace(/_/g, '/').padEnd(Math.ceil(part.length / 4) * 4, '='))).email ?? null
     } catch {
       email = null
+    }
+    if (isGmail) {
+      // System Connections → Email → Sign in with Gmail: one mailbox per Google login (Reconnect renews it)
+      const { target } = (st.result ?? {}) as { target?: string }
+      const { data: rows } = await admin.from('integrations').select('id, config').eq('tenant_id', st.tenant_id).eq('provider', 'email').is('owner_member_id', null)
+      const list = (rows ?? []) as { id: string; config: Record<string, string> | null }[]
+      const row = list.find((x) => x.id === target) ?? list.find((x) => email && x.config?.kind === 'gmail' && x.config?.email === email)
+      let name: string | null = null
+      try {
+        const part = String(tok.id_token ?? '').split('.')[1] ?? ''
+        name = JSON.parse(atob(part.replace(/-/g, '+').replace(/_/g, '/').padEnd(Math.ceil(part.length / 4) * 4, '='))).name ?? null
+      } catch {
+        name = null
+      }
+      const config = { ...(row?.config ?? {}), kind: 'gmail', email: String(email ?? ''), display_name: row?.config?.display_name || name || '' }
+      let integrationId: string
+      if (row) {
+        const { error } = await admin.from('integrations').update({ config, label: email ?? null, status: 'connected', last_error: null, is_enabled: true }).eq('id', row.id)
+        if (error) return finish({ ok: false, message: error.message })
+        integrationId = row.id
+      } else {
+        const { data: ins, error } = await admin
+          .from('integrations')
+          .insert({ tenant_id: st.tenant_id, provider: 'email', label: email ?? 'Gmail', config, status: 'connected', is_enabled: true, connected_by: st.member_id })
+          .select('id')
+          .single()
+        if (error) return finish({ ok: false, message: error.message })
+        integrationId = ins.id
+      }
+      const { error: tErr } = await admin
+        .from('google_oauth_tokens')
+        .upsert({ integration_id: integrationId, refresh_token: tok.refresh_token, google_email: email, updated_at: new Date().toISOString() })
+      if (tErr) return finish({ ok: false, message: tErr.message })
+      return finish({ ok: true, message: `Gmail connected${email ? ` (${email})` : ''}. Your mail comes in over the next few minutes.`, integration_id: integrationId }, { used_at: new Date().toISOString() })
     }
     if (isDrive) {
       // a workspace can connect several Drives: the one being reconnected, else the same Google login already here, else a new one
