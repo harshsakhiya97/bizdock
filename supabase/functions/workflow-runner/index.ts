@@ -4,7 +4,7 @@
 //     (called by pg_cron every minute and straight after a form submission starts a run;
 //      the secret lives in the vault: public.workflow_cron_secret())
 //
-// Steps done now: WhatsApp (approved template through WATI), Bulk WhatsApp (several templates, each a set
+// Steps done now: WhatsApp (approved template through WATI or Interakt), Bulk WhatsApp (several templates, each a set
 // time after the run started, with an optional stop condition), Generate link (<app>/<code> for the lead,
 // kept for later steps as {{generated_link}}), Create Zoom meeting ({{zoom_link}}, optionally as a short link), Get lead
 // details, Wait, Wait for event (until some time before / after a date-time field such as the Zoom meeting's start),
@@ -13,6 +13,8 @@
 // analytics (attendance, Q&A, chat, polls → the webinar's lead category by minutes attended). Before / After webinar runs carry their date
 // (event_id). Email and Call are skipped (logged) — they come later.
 import { createClient, type SupabaseClient } from 'npm:@supabase/supabase-js@2.49.4'
+import { interaktSend } from '../_shared/interakt.ts'
+import { waAccount } from '../_shared/wa_account.ts'
 
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } })
 
@@ -35,7 +37,7 @@ type Run = {
   event_id: string | null
   created_at: string
   /** progress inside a step that runs over time */
-  state: { bulk?: { node: string; i: number } | null; vars?: Record<string, string>; hops?: number; lead_found?: boolean; event_id?: string; tries?: number; ai_call?: { node: string; id: string | null; since: number; try?: number; started?: number } | null; after_ai?: { node: string; call: string; since: number } | null; sub?: string | null; start?: string | null; begun?: boolean; family?: string | null; forked?: boolean; forks?: string[] } | null
+  state: { bulk?: { node: string; i: number } | null; vars?: Record<string, string>; hops?: number; lead_found?: boolean; event_id?: string; tries?: number; ai_call?: { node: string; id: string | null; since: number; try?: number; started?: number } | null; tm_wait?: { node: string; since: string; until: string } | null; after_ai?: { node: string; call: string; since: number } | null; sub?: string | null; start?: string | null; begun?: boolean; family?: string | null; forked?: boolean; forks?: string[] } | null
 }
 type LogLine = { at: string; node_id: string; kind: string; status: 'ok' | 'skipped' | 'failed' | 'waiting' | 'stopped'; detail: string }
 
@@ -189,7 +191,7 @@ async function advance(admin: SupabaseClient, run: Run) {
   }
   let at = run.node_id
   // waiting inside a Bulk WhatsApp step: carry on with that step
-  let resume = (byId.get(at)?.type === 'bulk_whatsapp' && state.bulk?.node === at) || (byId.get(at)?.type === 'ai_call' && (state.ai_call?.node === at || state.after_ai?.node === at))
+  let resume = (byId.get(at)?.type === 'wait_tm_payment' && state.tm_wait?.node === at) || (byId.get(at)?.type === 'bulk_whatsapp' && state.bulk?.node === at) || (byId.get(at)?.type === 'ai_call' && (state.ai_call?.node === at || state.after_ai?.node === at))
   // a Switch / Yes-No step picks the next step itself
   let jump: Node | null | undefined
   // a branch run starts at its own step
@@ -221,9 +223,11 @@ async function advance(admin: SupabaseClient, run: Run) {
       }
     } else if (n.type === 'bulk_whatsapp') {
       // what the times count from (the run's start, the event, the lead's meeting or a date-time field), before or after it
+      // "Fixed date and time": each message has its own moment (r.at), the same for everyone; no base time
+      const fixed = d.anchor === 'fixed'
       let start: number
       try {
-        start = await bulkBase(admin, run, wf as Record<string, unknown>, d, ctx)
+        start = fixed ? 0 : await bulkBase(admin, run, wf as Record<string, unknown>, d, ctx)
       } catch (e) {
         note(n, 'failed', (e as Error).message)
         return save({ status: 'failed', node_id: at, error: (e as Error).message })
@@ -232,13 +236,15 @@ async function advance(admin: SupabaseClient, run: Run) {
       const sign = (r: Record<string, unknown>) => (d.anchor && d.anchor !== 'start' && (r.dir ?? d.direction) === 'before' ? -1 : 1)
       // messages in time order; each one is due this long before / after that moment
       const rows = ((d.rows ?? []) as Record<string, unknown>[])
-        .map((r, idx) => ({ r, idx, min: sign(r) * (Number(r.amount) || 0) * ((UNIT_MS[String(r.unit)] ?? UNIT_MS.minutes) / 60_000) }))
+        .map((r, idx) => ({ r, idx, min: fixed ? Date.parse(String(r.at ?? '')) / 60_000 : sign(r) * (Number(r.amount) || 0) * ((UNIT_MS[String(r.unit)] ?? UNIT_MS.minutes) / 60_000) }))
+        .filter((x) => Number.isFinite(x.min))
         .sort((a, b) => a.min - b.min || a.idx - b.idx)
       const entering = !(state.bulk && state.bulk.node === n.id)
       let k = entering ? 0 : state.bulk!.i
       // "Skip messages already past": on reaching the step, the ones whose time has gone (e.g. "1 day before" for someone
       // who registered an hour before the webinar) aren't sent
-      if (entering && d.skip_past) {
+      // fixed dates always skip the dates already gone (someone who joins later gets only what is still ahead)
+      if (entering && (d.skip_past || fixed)) {
         const from = k
         while (k < rows.length && start + rows[k].min * 60_000 < Date.now() - 60_000) k++
         if (k > from) note(n, 'skipped', `${k - from} message${k - from > 1 ? 's' : ''} already past when the step started: not sent.`)
@@ -258,7 +264,8 @@ async function advance(admin: SupabaseClient, run: Run) {
           return save({ status: 'waiting', node_id: n.id, next_at: new Date(due).toISOString() })
         }
         try {
-          const detail = await sendWhatsApp(admin, run, wf.name as string, rows[k].r, ctx)
+          // the Bulk WhatsApp step's account (picked once for all its messages)
+          const detail = await sendWhatsApp(admin, run, wf.name as string, { ...rows[k].r, wa_account: rows[k].r.wa_account ?? d.wa_account }, ctx)
           note(n, 'ok', `${k + 1}/${rows.length}: ${detail}`)
         } catch (e) {
           // one message failing doesn't stop the rest
@@ -586,6 +593,40 @@ async function advance(admin: SupabaseClient, run: Run) {
       const next = await go('received', 'Received', `Received (call ${attempt} of ${tries}) · ${got.ai_call_outcome}${call?.summary ? ` · ${String(call.summary).slice(0, 160)}` : ''}`)
       if (!next) return save({ status: 'done', node_id: n.id, error: null })
       jump = next
+    } else if (n.type === 'wait_tm_payment') {
+      // Wait for payment (TagMango): Paid / Failed as soon as TagMango says so about this person's order (the tagmango
+      // function wakes the run), else Not paid in time
+      if (state.tm_wait?.node !== n.id) {
+        const ms = Math.max(1, Number(d.amount) || 2) * (UNIT_MS[String(d.unit)] ?? UNIT_MS.hours)
+        state.tm_wait = { node: n.id, since: new Date().toISOString(), until: new Date(Date.now() + ms).toISOString() }
+        note(n, 'waiting', `Waiting for the payment until ${state.tm_wait.until}`)
+        return save({ status: 'waiting', node_id: n.id, next_at: state.tm_wait.until })
+      }
+      const w = state.tm_wait
+      let outcome: 'paid' | 'failed' | 'timeout' | null = null
+      if (run.lead_id) {
+        const { data: evs } = await admin
+          .from('tagmango_events')
+          .select('result')
+          .eq('tenant_id', run.tenant_id)
+          .eq('lead_id', run.lead_id)
+          .eq('status', 'ok')
+          .gt('received_at', w.since)
+          .order('received_at', { ascending: true })
+          .limit(50)
+        for (const e of (evs ?? []) as { result: string | null }[]) {
+          if (String(e.result ?? '').startsWith('order_completed') || String(e.result ?? '').startsWith('recurring')) outcome = 'paid'
+          else if (String(e.result ?? '').startsWith('order_failed')) outcome = outcome ?? 'failed'
+        }
+      }
+      if (!outcome && Date.now() < Date.parse(w.until)) return save({ status: 'waiting', node_id: n.id, next_at: w.until })
+      outcome = outcome ?? 'timeout'
+      state.tm_wait = null
+      const label = outcome === 'paid' ? 'Paid' : outcome === 'failed' ? 'Failed' : 'Not paid in time'
+      const edge = outOf(n.id, outcome)[0] ?? null
+      note(n, 'ok', edge ? label : `${label}; that path has no next step, so the workflow ends here.`)
+      if (!edge) return save({ status: 'done', node_id: n.id, error: null })
+      jump = await viaHandle(n, outcome)
     } else if (n.type === 'wait') {
       const ms = Math.max(1, Number(d.amount) || 1) * (UNIT_MS[String(d.unit)] ?? UNIT_MS.days)
       const until = new Date(Date.now() + ms)
@@ -1187,7 +1228,7 @@ async function sendNotices(admin: SupabaseClient) {
         const logRow = { tenant_id: run.tenant_id, direction: 'out', phone: to, lead_id: run.lead_id, template, source: 'app', sent_by: n.created_by ?? null }
         try {
           if (!to) throw new Error('The lead has no valid phone number.')
-          await sendTemplate(admin, run, { params: n.params ?? {}, template_body: n.template_body ?? '' }, ctx, to, template, n.kind === 'cancel' ? 'Webinar cancelled' : 'Webinar rescheduled', logRow)
+          await sendTemplate(admin, run, { params: n.params ?? {}, template_body: n.template_body ?? '', wa_account: n.account_id ?? null }, ctx, to, template, n.kind === 'cancel' ? 'Webinar cancelled' : 'Webinar rescheduled', logRow)
         } catch (e) {
           await admin.from('whatsapp_logs').insert({ ...logRow, status: 'failed', error: (e as Error).message.slice(0, 300) })
           throw e
@@ -1219,7 +1260,7 @@ async function webinarVars(admin: SupabaseClient, ev: Row, leadId: string | null
   const { data: reg } = leadId
     ? await admin.from('webinar_registrations').select('join_url, short_link').eq('event_id', String(ev.id)).eq('lead_id', leadId).maybeSingle()
     : { data: null }
-  return { ...webinarVarsOf(ev, reg), webinar_group_link: await groupLink(admin, ev), ...(await nextVars(admin, ev)) }
+  return { ...webinarVarsOf(ev, reg), webinar_group_link: await groupLink(admin, ev), webinar_common_link: await commonLink(admin, ev), ...(await nextVars(admin, ev)) }
 }
 /** "Next webinar" fields: the webinar's next date after this one (made, else by its repeat); empty when there's none */
 async function nextVars(admin: SupabaseClient, ev: Row): Promise<Record<string, string>> {
@@ -1239,6 +1280,14 @@ async function nextVars(admin: SupabaseClient, ev: Row): Promise<Record<string, 
     next_webinar_end: `${n.event_date} ${end}`,
     next_webinar_date_time: whenText(n.event_date, start, end),
   }
+}
+/** {{webinar_common_link}}: the webinar's common join link (<app>/<its link>), the same for everyone: opens the Zoom of the date that's on now, else the next */
+async function commonLink(admin: SupabaseClient, ev: Row) {
+  if (!ev.webinar_id) return ''
+  const { data: w } = await admin.from('webinars').select('slug').eq('id', String(ev.webinar_id)).maybeSingle()
+  if (!w?.slug) return ''
+  const base = await appUrl(admin, String(ev.tenant_id))
+  return base ? `${base}/${w.slug}` : ''
 }
 /** {{webinar_group_link}}: the webinar's WhatsApp group link (<app>/<its link>), which opens the current date's group */
 async function groupLink(admin: SupabaseClient, ev: Row) {
@@ -1336,7 +1385,7 @@ async function registerWebinar(admin: SupabaseClient, run: Run, wf: Row, d: Reco
     await admin.from('webinar_registrations').update({ short_link: s.short }).eq('id', reg.id)
     reg.short_link = s.short
   }
-  const vars: Record<string, string> = { ...webinarVarsOf(ev, reg), webinar_group_link: await groupLink(admin, ev), ...(await nextVars(admin, ev)) }
+  const vars: Record<string, string> = { ...webinarVarsOf(ev, reg), webinar_group_link: await groupLink(admin, ev), webinar_common_link: await commonLink(admin, ev), ...(await nextVars(admin, ev)) }
   return {
     eventId: String(ev.id),
     vars,
@@ -1457,7 +1506,14 @@ async function bulkBase(admin: SupabaseClient, run: Run, wf: Record<string, unkn
       raw = sent[key] ?? Object.entries(sent).find(([k]) => varKey(k) === key)?.[1]
     }
     const t = parseWhen(raw)
-    if (t == null) throw new Error(`"${key}" has no readable date-time to count the times from${raw ? ` (got "${String(raw).slice(0, 40)}")` : ''}.`)
+    if (t == null) {
+      // a webinar date-time with nothing behind it: say why and what to pick instead
+      if (!raw && key.includes('webinar_'))
+        throw new Error(
+          `"${key}" is empty for this run: it has no webinar date (a "Before / After a webinar" trigger or a "Register for webinar" step gives it). Pick "Fixed date and time" or "The start" in Times count from, or start it from the webinar.`,
+        )
+      throw new Error(`"${key}" has no readable date-time to count the times from${raw ? ` (got "${String(raw).slice(0, 40)}")` : ''}.`)
+    }
     return t
   }
   return new Date(run.created_at).getTime()
@@ -1577,12 +1633,22 @@ async function sendTemplate(
   workflowName: string,
   logRow: Record<string, unknown>,
 ) {
-  // the workspace's WATI connection
-  const { data: integ } = await admin.from('integrations').select('config, is_enabled').eq('tenant_id', ctx.tenantId).eq('provider', 'whatsapp').maybeSingle()
-  if (!integ) throw new Error('WhatsApp is not connected (System Connections).')
-  if (!integ.is_enabled) throw new Error('WhatsApp is paused in System Connections.')
-  const cfg = (integ.config ?? {}) as Record<string, string>
-  if (cfg.vendor !== 'wati') throw new Error('Only WATI can send from workflows for now.')
+  // the WhatsApp account picked on the step (WATI or Interakt); none = the workspace's default account
+  const acc = await waAccount(admin, ctx.tenantId, d.wa_account)
+  const cfg = acc.cfg
+  // on the caller's row too, so a failed send is logged on this account
+  logRow.account_id = acc.id
+  // Interakt: the template's {{1}}, {{2}}… from the step's values (same as WhatsApp campaigns)
+  if (cfg.vendor === 'interakt') {
+    const values = Object.fromEntries(Object.entries((d.params ?? {}) as Record<string, string>).map(([k, v]) => [k, fill(String(v ?? ''), ctx.vars).trim() || '-']))
+    const sent = await interaktSend(cfg, to, template, values, `workflow:${run.workflow_id}`)
+    if (!run.is_test) await admin.from('whatsapp_logs').insert({ ...logRow, body: sent.text, params: values, status: 'sent', wati_id: sent.id })
+    if (run.lead_id && (!d.to || d.to === 'lead')) {
+      await admin.from('lead_messages').insert({ tenant_id: run.tenant_id, lead_id: run.lead_id, channel: 'whatsapp', title: template, body: sent.text, via: 'workflow' })
+    }
+    return `Sent "${template}" to +${to} (Interakt)`
+  }
+  if (cfg.vendor !== 'wati') throw new Error('This WhatsApp connection can\'t send from workflows (only WATI or Interakt).')
   const base = (cfg.api_endpoint ?? '').trim().replace(/\/+$/, '').replace(/\/api\/v\d.*$/, '')
   const token = (cfg.access_token ?? '').trim().replace(/^Bearer\s+/i, '')
   if (!/^https:\/\/[^/]+\/\w+/.test(base) || !token) throw new Error('The WATI API endpoint or access token is missing (System Connections).')
@@ -1628,3 +1694,4 @@ async function sendTemplate(
   }
   return `Sent "${template}" to +${to}`
 }
+

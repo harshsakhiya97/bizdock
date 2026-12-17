@@ -13,6 +13,19 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.86',
+    date: '2026-12-17',
+    title: 'WhatsApp: several accounts',
+    summary: 'Connect as many WhatsApp numbers as you use (WATI or Interakt), pick a default, and choose the account in templates, chats, campaigns, workflows and webinar messages.',
+    new: [
+      'System Connections → WhatsApp → Connect: pick WATI or Interakt (HelloRix in progress), then enter its keys in the side panel. Add as many accounts as you use.',
+      'WhatsApp → View accounts: each account’s number, provider, WATI balance (with Add balance), a default radio, pause, Settings and Disconnect (asks first). Each account has its own webhook URL; the old one keeps working.',
+      'Account dropdown (searchable) in Templates (list and New template), Individual chat (filter, and each chat shows its number), Bulk campaigns, workflow WhatsApp and Bulk WhatsApp steps, and the webinar cancel / reschedule message. The default account is picked first, so existing workflows and campaigns carry on as before.',
+      'Replies and templates in a chat go from that chat’s account; on a lead’s page, a Send from dropdown picks the account.',
+      'Owner dashboard alert: one line per WATI account below ₹500. The Live chat count is the total of all accounts.',
+    ],
+  },
+  {
     version: '0.85',
     date: '2026-12-17',
     title: 'Ad account popups: one layout, sections and recharge badges',

@@ -1,5 +1,7 @@
 // whatsapp-templates: the workspace's WhatsApp message templates, through its own WhatsApp provider.
 //
+// Every action takes an optional account_id (System Connections → WhatsApp account); none = the default account.
+//
 //   POST { tenant_id, action: 'credits' }                       → { credit, free_left, currency, … }  (WATI wallet)
 //   POST { tenant_id, action: 'list' }                          → { templates: [...] }
 //   POST { tenant_id, action: 'create', template: {...WATI body} } → { ok, result }
@@ -13,6 +15,7 @@
 // Providers: WATI and Interakt (Dovesoft / AiSensy / Meta answer "not supported yet").
 import { createClient } from 'npm:@supabase/supabase-js@2.49.4'
 import { interaktCreate, interaktList, interaktSend, interaktText } from '../_shared/interakt.ts'
+import { waAccount, type WaAccount } from '../_shared/wa_account.ts'
 
 const cors = {
   'Access-Control-Allow-Origin': '*',
@@ -47,15 +50,14 @@ Deno.serve(async (req) => {
   if (!allowed) return fail(what === 'send' ? 'Your role can’t send WhatsApp messages.' : 'Your role can’t change WhatsApp templates.', 403)
 
   const admin = createClient(Deno.env.get('SUPABASE_URL')!, Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!, { auth: { persistSession: false } })
-  const { data: row } = await admin
-    .from('integrations')
-    .select('id, config, is_enabled')
-    .eq('tenant_id', tenantId)
-    .eq('provider', 'whatsapp')
-    .maybeSingle()
-  if (!row) return fail('Connect WhatsApp first (System Connections).', 404)
-  if (!row.is_enabled) return fail('WhatsApp is paused. Turn it on in System Connections.')
-  const cfg = (row.config ?? {}) as Record<string, string>
+  // the account picked in the app (account_id), else the workspace's default WhatsApp account
+  let row: WaAccount
+  try {
+    row = await waAccount(admin, tenantId, body.account_id)
+  } catch (e) {
+    return fail((e as Error).message, 404)
+  }
+  const cfg = row.cfg
 
   // a free text reply: WhatsApp allows it only within 24 hours of the person's last message (the "customer service window")
   if (body.action === 'text') {
@@ -72,6 +74,7 @@ Deno.serve(async (req) => {
       .select('sent_at')
       .eq('tenant_id', tenantId)
       .eq('direction', 'in')
+      .eq('account_id', row.id)
       .like('phone', `%${to.slice(-10)}`)
       .order('sent_at', { ascending: false })
       .limit(1)
@@ -80,7 +83,7 @@ Deno.serve(async (req) => {
       return fail('The 24-hour window is closed: they haven’t written in the last 24 hours. Send an approved template instead.')
     const { data: member } = await admin.from('tenant_members').select('id').eq('tenant_id', tenantId).eq('user_id', me.user.id).maybeSingle()
     const leadId = typeof body.lead_id === 'string' && body.lead_id ? body.lead_id : null
-    const log = { tenant_id: tenantId, direction: 'out', phone: to, lead_id: leadId, template: null, body: text, source: 'app', sent_by: member?.id ?? null }
+    const log = { tenant_id: tenantId, account_id: row.id, direction: 'out', phone: to, lead_id: leadId, template: null, body: text, source: 'app', sent_by: member?.id ?? null }
     try {
       let id: string | null = null
       if (cfg.vendor === 'interakt') id = (await interaktText(cfg, to, text)).id
@@ -122,7 +125,7 @@ Deno.serve(async (req) => {
           const { data: member } = await admin.from('tenant_members').select('id').eq('tenant_id', tenantId).eq('user_id', me.user.id).maybeSingle()
           const leadId = typeof body.lead_id === 'string' && body.lead_id ? body.lead_id : null
           const to = String(body.phone ?? '').replace(/\D/g, '')
-          const log = { tenant_id: tenantId, direction: 'out', phone: to, lead_id: leadId, template, params, source: 'app', sent_by: member?.id ?? null }
+          const log = { tenant_id: tenantId, account_id: row.id, direction: 'out', phone: to, lead_id: leadId, template, params, source: 'app', sent_by: member?.id ?? null }
           try {
             const r = await interaktSend(cfg, to, template, params, leadId ?? undefined)
             await admin.from('whatsapp_logs').insert({ ...log, body: r.text, status: 'sent', wati_id: r.id })
@@ -205,9 +208,9 @@ Deno.serve(async (req) => {
         if (res.status === 401 || res.status === 403) return fail('WATI didn’t allow reading the balance with this token (it needs the api or account read permission).')
         if (!res.ok) return fail(reason(d) ?? `WATI error ${res.status}`)
         // saved for the Owner dashboard's low-balance alert (also refreshed every 30 min by the database)
-        await admin.from('wa_credit_balance').upsert({
-          tenant_id: tenantId,
+        await admin.from('wa_account_balance').upsert({
           integration_id: row.id,
+          tenant_id: tenantId,
           credit: Number(d.credit ?? 0),
           currency: String(d.currency ?? 'INR'),
           free_left: d.remaining_free_conversations_count == null ? null : Number(d.remaining_free_conversations_count),
@@ -263,7 +266,7 @@ Deno.serve(async (req) => {
         const { data: member } = await admin.from('tenant_members').select('id').eq('tenant_id', tenantId).eq('user_id', me.user.id).maybeSingle()
         const leadId = typeof body.lead_id === 'string' && body.lead_id ? body.lead_id : null
         const text = String(body.body ?? '').replace(/\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g, (m, k) => params.find((x) => x.name === k)?.value ?? m)
-        const log = { tenant_id: tenantId, direction: 'out', phone: to, lead_id: leadId, template, body: text || null, params: Object.fromEntries(params.map((x) => [x.name, x.value])), source: 'app', sent_by: member?.id ?? null }
+        const log = { tenant_id: tenantId, account_id: row.id, direction: 'out', phone: to, lead_id: leadId, template, body: text || null, params: Object.fromEntries(params.map((x) => [x.name, x.value])), source: 'app', sent_by: member?.id ?? null }
         try {
           const d = await wati('POST', `/api/v1/sendTemplateMessage?whatsappNumber=${to}`, { template_name: template, broadcast_name: 'bizdock_chat', parameters: params })
           if (d.result === false) throw new Error(reason(d) ?? `WATI didn't send it: check the template is approved and +${to} is on WhatsApp.`)

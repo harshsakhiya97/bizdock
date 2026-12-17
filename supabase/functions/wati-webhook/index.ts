@@ -1,14 +1,20 @@
-// wati-webhook: WATI's webhook for a workspace (POST …/wati-webhook?key=<the workspace's key>), added in WATI → Webhooks.
+// wati-webhook: WATI's webhook for a WhatsApp account (POST …/wati-webhook?key=<the account's key>), added in WATI → Webhooks.
+// Each WhatsApp account of a workspace has its own key; messages and replies keep their account (whatsapp_logs.account_id).
 //
 //   a message the customer sent           → a reply in WhatsApp logs (Chats)
 //   templateMessageSent                   → WATI's ids (id, wamid, local id) kept on the log of that send
 //   sentMessageDELIVERED / sentMessageREAD / templateMessageFailed … → delivered / read time or failure on the log
 //     (these carry no number: matched on WATI's ids, else the number inside the wamid and that number's latest send)
 //
+// Interakt's webhook (same URL, Interakt → Settings → Developer Setting) is read too: its events
+//   message_received / message_api_delivered / message_api_read / message_api_failed (and the campaign_* ones)
+// are turned into WATI's shape first (fromInterakt), so everything below treats both the same.
+//
 // Always answers 200 (WATI retries otherwise); unknown events are ignored.
 //
-// In batches: a customer's message goes in at once; every other update is only noted in wati_events (one quick
-// insert) and worked through every minute, in order, by the same function:
+// In batches: a customer's message goes in at once; every other update is only noted in wati_events (one database
+// call, public.wati_event_in, which drops it when the CRM sent that number nothing in 3 days) and worked
+// through every minute, in order, by the same function:
 //   POST { action: 'process' } + header x-cron-secret (public.workflow_cron_secret()), from the cron wati-events
 // which also saves each workspace's "last event received" once. A failed update is tried again (5 tries).
 import { createClient, type SupabaseClient } from 'npm:@supabase/supabase-js@2.49.4'
@@ -49,6 +55,26 @@ const when = (raw: unknown) => {
 const must = (r: { error: { message: string } | null }) => {
   if (r.error) throw new Error(r.error.message)
 }
+/** an Interakt event in WATI's shape; null = not one we use (e.g. "sent": the log already has Interakt's id) */
+const fromInterakt = (b: Row): Row | null => {
+  const type = String(b.type ?? '')
+  const d = (b.data ?? {}) as Row
+  const m = (d.message ?? {}) as Row
+  const c = (d.customer ?? {}) as Row
+  const waId = String(c.channel_phone_number ?? '') || `${String(c.country_code ?? '').replace(/\D/g, '')}${String(c.phone_number ?? '')}`
+  const id = String(m.id ?? '')
+  const utc = (v: unknown) => (v ? `${String(v).replace(' ', 'T')}${/Z|[+-]\d\d:?\d\d$/.test(String(v)) ? '' : 'Z'}` : String(b.timestamp ?? ''))
+  if (/received/i.test(type)) {
+    const text = String(m.message ?? '').trim() || (m.message_content_type ? `[${String(m.message_content_type)}]` : '')
+    return { eventType: 'message', waId, text, id, timestamp: utc(m.received_at_utc) }
+  }
+  if (/_read$/i.test(type)) return { eventType: 'sentMessageREAD', waId, id, timestamp: utc(m.seen_at_utc) }
+  if (/_delivered$/i.test(type)) return { eventType: 'sentMessageDELIVERED', waId, id, timestamp: utc(m.delivered_at_utc) }
+  if (/_failed$/i.test(type)) return { eventType: 'templateMessageFailed', waId, id, failedDetail: String(m.channel_failure_reason ?? '') || 'WhatsApp couldn’t deliver it', timestamp: utc(b.timestamp) }
+  return null
+}
+const isInterakt = (b: Row) => typeof b.type === 'string' && typeof b.data === 'object' && b.data !== null && 'message' in (b.data as Row)
+
 /** a customer's message (goes in at once), else a status update (goes in the batch) */
 const isIncoming = (b: Row) => {
   const event = String(b.eventType ?? b.event ?? '').trim()
@@ -56,7 +82,7 @@ const isIncoming = (b: Row) => {
 }
 
 /** one WATI event → WhatsApp logs */
-async function apply(admin: SupabaseClient, tenant: string, b: Row) {
+async function apply(admin: SupabaseClient, tenant: string, b: Row, account: string | null = null) {
   const event = String(b.eventType ?? b.event ?? '').trim()
   const phone = waNumber(b.waId ?? b.whatsappNumber ?? b.phone ?? b.from) || wamidNumber(b.whatsappMessageId)
   const ids = [b.id, b.whatsappMessageId, b.localMessageId, b.messageId].map((x) => String(x ?? '').trim()).filter(Boolean)
@@ -77,6 +103,7 @@ async function apply(admin: SupabaseClient, tenant: string, b: Row) {
       .eq('tenant_id', tenant)
       .eq('phone', phone)
       .eq('direction', 'out')
+      .match(account ? { account_id: account } : {})
       // a send whose WATI ids are known (and aren't these) is another message
       .eq('wati_ids', '{}')
       .gte('sent_at', new Date(Date.now() - maxAgeHours * 3_600_000).toISOString())
@@ -103,6 +130,7 @@ async function apply(admin: SupabaseClient, tenant: string, b: Row) {
     const text = String(b.text ?? b.finalText ?? (b.data as Row | undefined)?.text ?? '').trim() || (b.type ? `[${String(b.type)}]` : '')
     const { error: ie } = await admin.from('whatsapp_logs').insert({
       tenant_id: tenant,
+      account_id: account,
       direction: 'in',
       phone,
       lead_id: lead?.id ?? null,
@@ -129,6 +157,7 @@ async function apply(admin: SupabaseClient, tenant: string, b: Row) {
         .eq('tenant_id', tenant)
         .eq('phone', phone)
         .eq('direction', 'out')
+        .match(account ? { account_id: account } : {})
         .eq('wati_ids', '{}')
         .gte('sent_at', new Date(Date.now() - 15 * 60_000).toISOString())
         .order('sent_at', { ascending: false })
@@ -156,16 +185,31 @@ async function apply(admin: SupabaseClient, tenant: string, b: Row) {
     )
 }
 
-// the workspace of a webhook key (kept for 5 minutes in this instance: a burst reads it once)
-const hooks = new Map<string, { tenant: string | null; at: number }>()
-async function tenantOf(admin: SupabaseClient, key: string) {
+// the workspace and WhatsApp account of a webhook key (kept for 5 minutes in this instance: a burst reads it once).
+// Each account has its own key (wa_account_hooks); the first, older URL (whatsapp_hooks) stays on its account.
+type Hook = { tenant: string; account: string | null; legacy: boolean }
+const hooks = new Map<string, { hook: Hook | null; at: number }>()
+async function hookOf(admin: SupabaseClient, key: string): Promise<Hook | null> {
   const hit = hooks.get(key)
-  if (hit && Date.now() - hit.at < 300_000) return hit.tenant
-  const { data } = await admin.from('whatsapp_hooks').select('tenant_id').eq('key', key).maybeSingle()
-  const tenant = data ? String(data.tenant_id) : null
-  hooks.set(key, { tenant, at: Date.now() })
-  return tenant
+  if (hit && Date.now() - hit.at < 300_000) return hit.hook
+  let hook: Hook | null = null
+  const { data: a } = await admin.from('wa_account_hooks').select('tenant_id, integration_id').eq('key', key).maybeSingle()
+  if (a) hook = { tenant: String(a.tenant_id), account: String(a.integration_id), legacy: false }
+  else {
+    const { data } = await admin.from('whatsapp_hooks').select('tenant_id, integration_id').eq('key', key).maybeSingle()
+    if (data) hook = { tenant: String(data.tenant_id), account: data.integration_id ? String(data.integration_id) : null, legacy: true }
+  }
+  hooks.set(key, { hook, at: Date.now() })
+  return hook
 }
+/** "last event received" (System Connections) of an account's webhook */
+const touched = (admin: SupabaseClient, account: string | null, tenant: string, at: string) =>
+  account
+    ? Promise.all([
+        admin.from('wa_account_hooks').update({ last_event_at: at }).eq('integration_id', account),
+        admin.from('whatsapp_hooks').update({ last_event_at: at }).eq('integration_id', account),
+      ])
+    : admin.from('whatsapp_hooks').update({ last_event_at: at }).eq('tenant_id', tenant)
 
 /** every minute: the waiting events, oldest first, for up to ~45 s */
 async function processQueue(admin: SupabaseClient) {
@@ -174,27 +218,31 @@ async function processQueue(admin: SupabaseClient) {
   let failed = 0
   const last = new Map<string, string>()
   while (Date.now() < until) {
-    const { data: rows, error } = await admin.from('wati_events').select('id, tenant_id, payload, received_at, tries').is('processed_at', null).lt('tries', 5).order('id').limit(200)
+    const { data: rows, error } = await admin.from('wati_events').select('id, tenant_id, account_id, payload, received_at, tries').is('processed_at', null).lt('tries', 5).order('id').limit(200)
     if (error) throw new Error(error.message)
     if (!rows?.length) break
     const doneIds: number[] = []
-    for (const r of rows as { id: number; tenant_id: string; payload: Row; received_at: string; tries: number }[]) {
+    for (const r of rows as { id: number; tenant_id: string; account_id: string | null; payload: Row; received_at: string; tries: number }[]) {
       if (Date.now() >= until) break
       try {
-        await apply(admin, r.tenant_id, r.payload)
+        await apply(admin, r.tenant_id, r.payload, r.account_id)
         doneIds.push(r.id)
         done++
       } catch (e) {
         failed++
         await admin.from('wati_events').update({ tries: r.tries + 1, error: (e as Error).message.slice(0, 300) }).eq('id', r.id)
       }
-      if (!last.has(r.tenant_id) || last.get(r.tenant_id)! < r.received_at) last.set(r.tenant_id, r.received_at)
+      const k = `${r.tenant_id}|${r.account_id ?? ''}`
+      if (!last.has(k) || last.get(k)! < r.received_at) last.set(k, r.received_at)
     }
     if (doneIds.length) must(await admin.from('wati_events').update({ processed_at: new Date().toISOString(), error: null }).in('id', doneIds))
     if (rows.length < 200) break
   }
-  // "last event received" (System Connections): once per workspace
-  for (const [t, at] of last) await admin.from('whatsapp_hooks').update({ last_event_at: at }).eq('tenant_id', t)
+  // "last event received" (System Connections): once per account
+  for (const [k, at] of last) {
+    const [t, acc] = k.split('|')
+    await touched(admin, acc || null, t, at)
+  }
   return { done, failed }
 }
 
@@ -216,8 +264,6 @@ Deno.serve(async (req) => {
 
   const key = new URL(req.url).searchParams.get('key') ?? ''
   if (!/^[a-f0-9]{20,64}$/.test(key)) return ok({ ok: false, error: 'Bad key' })
-  const tenant = await tenantOf(admin, key)
-  if (!tenant) return ok({ ok: false, error: 'Unknown key' })
 
   let b: Row
   try {
@@ -226,24 +272,45 @@ Deno.serve(async (req) => {
     return ok({ ok: false, error: 'Send JSON' })
   }
 
+  if (isInterakt(b)) {
+    const w = fromInterakt(b)
+    if (!w) {
+      const h = await hookOf(admin, key)
+      if (h) await touched(admin, h.account, h.tenant, new Date().toISOString())
+      return ok({ ok: true, ignored: String(b.type) })
+    }
+    b = w
+  }
+
+  // a status event (sent / delivered / read / failed): one database call — key → workspace and the insert together,
+  // and dropped when the CRM didn't send that number a WhatsApp in the last 3 days (a broadcast from WATI itself: nothing to update)
+  if (!isIncoming(b)) {
+    const phone = waNumber(b.waId ?? b.whatsappNumber ?? b.phone ?? b.from) || wamidNumber(b.whatsappMessageId)
+    const { data, error } = await admin.rpc('wati_event_in', { p_key: key, p_payload: b, p_phone: phone || null })
+    return ok(error ? { ok: false, error: error.message } : { ok: data !== 'unknown', [String(data)]: true })
+  }
+
+  const hook = await hookOf(admin, key)
+  if (!hook) return ok({ ok: false, error: 'Unknown key' })
+  const tenant = hook.tenant
+
   if (isIncoming(b)) {
     // a customer's message: in at once; "last event received" at most once a minute
     try {
-      await apply(admin, tenant, b)
+      await apply(admin, tenant, b, hook.account)
     } catch {
       // kept for the batch to try again
-      await admin.from('wati_events').insert({ tenant_id: tenant, payload: b })
+      await admin.from('wati_events').insert({ tenant_id: tenant, account_id: hook.account, payload: b })
       return ok()
     }
     const now = new Date()
-    await admin
-      .from('whatsapp_hooks')
-      .update({ last_event_at: now.toISOString() })
-      .eq('tenant_id', tenant)
-      .or(`last_event_at.is.null,last_event_at.lt.${new Date(now.getTime() - 60_000).toISOString()}`)
+    const since = new Date(now.getTime() - 60_000).toISOString()
+    const recent = `last_event_at.is.null,last_event_at.lt.${since}`
+    if (hook.account) {
+      await admin.from('wa_account_hooks').update({ last_event_at: now.toISOString() }).eq('integration_id', hook.account).or(recent)
+      await admin.from('whatsapp_hooks').update({ last_event_at: now.toISOString() }).eq('integration_id', hook.account).or(recent)
+    } else await admin.from('whatsapp_hooks').update({ last_event_at: now.toISOString() }).eq('tenant_id', tenant).or(recent)
     return ok()
   }
-  // everything else: noted for the batch
-  const { error } = await admin.from('wati_events').insert({ tenant_id: tenant, payload: b })
-  return ok(error ? { ok: false, error: error.message } : { ok: true, queued: true })
+  return ok()
 })

@@ -10,13 +10,15 @@
 // call carries on with its numbers still queued. Every message is kept in whatsapp_logs (source 'campaign'),
 // so delivered / read / replies come from the WATI webhook; a lead's copy goes on its WhatsApp tab.
 import { createClient, type SupabaseClient } from 'npm:@supabase/supabase-js@2.49.4'
+import { interaktSend } from '../_shared/interakt.ts'
+import { waAccount } from '../_shared/wa_account.ts'
 
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } })
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 const RUN_MS = 50_000
 const GAP_MS = 1_000
 
-type Campaign = { id: string; tenant_id: string; name: string; template: string; template_body: string | null; status: string }
+type Campaign = { id: string; tenant_id: string; account_id: string | null; name: string; template: string; template_body: string | null; status: string }
 type Recipient = { id: string; phone: string; lead_id: string | null; params: Record<string, string> }
 
 Deno.serve(async (req) => {
@@ -47,7 +49,7 @@ async function sendCampaign(admin: SupabaseClient, c: Campaign, started: number)
   let n = 0
   let wati: Wati
   try {
-    wati = await connect(admin, c.tenant_id)
+    wati = await connect(admin, c.tenant_id, c.account_id)
   } catch (e) {
     // not connected: every number fails with the reason, the campaign is done
     await admin.from('wa_campaign_recipients').update({ status: 'failed', error: (e as Error).message }).eq('campaign_id', c.id).eq('status', 'queued')
@@ -87,17 +89,17 @@ async function sendCampaign(admin: SupabaseClient, c: Campaign, started: number)
   return n
 }
 
-type Wati = { base: string; token: string }
-async function connect(admin: SupabaseClient, tenantId: string): Promise<Wati> {
-  const { data: integ } = await admin.from('integrations').select('config, is_enabled').eq('tenant_id', tenantId).eq('provider', 'whatsapp').maybeSingle()
-  if (!integ) throw new Error('WhatsApp is not connected (System Connections).')
-  if (!integ.is_enabled) throw new Error('WhatsApp is paused in System Connections.')
-  const cfg = (integ.config ?? {}) as Record<string, string>
-  if (cfg.vendor !== 'wati') throw new Error('Only WATI can send campaigns for now.')
+type Wati = { base: string; token: string; account: string; interakt?: Record<string, string> }
+/** the campaign's WhatsApp account (none saved = the default account) */
+async function connect(admin: SupabaseClient, tenantId: string, accountId?: string | null): Promise<Wati> {
+  const acc = await waAccount(admin, tenantId, accountId)
+  const cfg = acc.cfg
+  if (cfg.vendor === 'interakt') return { base: '', token: '', account: acc.id, interakt: cfg }
+  if (cfg.vendor !== 'wati') throw new Error('Only WATI and Interakt can send campaigns for now.')
   const base = (cfg.api_endpoint ?? '').trim().replace(/\/+$/, '').replace(/\/api\/v\d.*$/, '')
   const token = (cfg.access_token ?? '').trim().replace(/^Bearer\s+/i, '')
   if (!/^https:\/\/[^/]+\/\w+/.test(base) || !token) throw new Error('The WATI API endpoint or access token is missing (System Connections).')
-  return { base, token }
+  return { base, token, account: acc.id }
 }
 
 async function sendOne(admin: SupabaseClient, wati: Wati, c: Campaign, r: Recipient, broadcast: string) {
@@ -106,6 +108,7 @@ async function sendOne(admin: SupabaseClient, wati: Wati, c: Campaign, r: Recipi
   const body = String(c.template_body ?? '').replace(/\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g, (m, k) => values[k] ?? m)
   const logRow = {
     tenant_id: c.tenant_id,
+    account_id: wati.account,
     direction: 'out',
     phone: r.phone,
     lead_id: r.lead_id,
@@ -116,6 +119,14 @@ async function sendOne(admin: SupabaseClient, wati: Wati, c: Campaign, r: Recipi
     campaign_id: c.id,
   }
   try {
+    if (wati.interakt) {
+      // Interakt: {{1}}, {{2}}… from the recipient's values
+      const sent = await interaktSend(wati.interakt, r.phone, c.template, values, `campaign:${c.id}`)
+      const { data: log } = await admin.from('whatsapp_logs').insert({ ...logRow, body: sent.text, status: 'sent', wati_id: sent.id }).select('id').single()
+      await admin.from('wa_campaign_recipients').update({ status: 'sent', log_id: log?.id ?? null, sent_at: new Date().toISOString() }).eq('id', r.id)
+      if (r.lead_id) await admin.from('lead_messages').insert({ tenant_id: c.tenant_id, lead_id: r.lead_id, channel: 'whatsapp', title: c.template, body: sent.text, via: 'campaign' })
+      return
+    }
     const res = await fetch(`${wati.base}/api/v1/sendTemplateMessage?whatsappNumber=${r.phone}`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${wati.token}`, accept: 'application/json', 'content-type': 'application/json' },
@@ -153,6 +164,8 @@ type WatiItem = { id: string; created: string; statusString: string; failedDetai
 async function backfill(admin: SupabaseClient, tenantId: string, after: string) {
   const started = Date.now()
   const wati = await connect(admin, tenantId)
+  // Interakt reports delivery by its own webhooks, not a message list
+  if (wati.interakt) return { updated: 0, note: 'Interakt: not available' }
   const { data: rows } = await admin
     .from('whatsapp_logs')
     .select('id, phone, template, sent_at, wati_ids')
