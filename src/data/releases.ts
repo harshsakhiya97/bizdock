@@ -23,6 +23,10 @@ export const releases: Release[] = [
       'Sent, delivered, read and failed, and replies and button taps: the account’s Settings shows its webhook URL (…/webhook/?key=…) to add once in HelloRix → Settings → Webhooks.',
       'A HelloRix account sends approved templates only: no free-text replies, and New template points to HelloRix.',
     ],
+    improved: [
+      'System Connections → View accounts (Zoom, WhatsApp, Razorpay, Google Drive): the same buttons everywhere: Change key (outlined) and Disconnect; no on / off checkbox on Razorpay and Drive accounts.',
+      'WhatsApp account settings: Default account (Yes / No), same as Zoom.',
+    ],
   },
   {
     version: '0.86',
