@@ -118,7 +118,8 @@ export async function hellorixSend(cfg: Cfg, to: string, template: string, param
   const v = (k: string) => String(params[k] ?? '').trim() || '-'
   const positions = Object.keys(params).filter((k) => /^\d+$/.test(k))
   const variables = Object.fromEntries(positions.map((k) => [k, v(k)]))
-  const from = String(cfg.business_number ?? '').trim()
+  // a number typed in the account's settings picks the sender; one read from HelloRix is only shown (HelloRix picks)
+  const from = cfg.number_from === 'provider' ? '' : String(cfg.business_number ?? '').trim()
   const d = await hellorix(cfg, 'POST', '/whatsapp/messages', {
     template,
     ...(opts.language ? { language: opts.language } : {}),

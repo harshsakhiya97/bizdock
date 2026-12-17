@@ -2,6 +2,7 @@
 //
 // Every action takes an optional account_id (System Connections → WhatsApp account); none = the default account.
 //
+//   POST { tenant_id, account_id, action: 'number' }            → { number }  (WATI / HelloRix: read the number, save it on the account)
 //   POST { tenant_id, action: 'credits' }                       → { credit, free_left, currency, … }  (WATI wallet)
 //   POST { tenant_id, action: 'list' }                          → { templates: [...] }
 //   POST { tenant_id, action: 'create', template: {...WATI body} } → { ok, result }
@@ -16,7 +17,7 @@
 import { createClient } from 'npm:@supabase/supabase-js@2.49.4'
 import { interaktCreate, interaktList, interaktSend, interaktText } from '../_shared/interakt.ts'
 import { waAccount, type WaAccount } from '../_shared/wa_account.ts'
-import { hellorixList, hellorixSend } from '../_shared/hellorix_wa.ts'
+import { hellorix, hellorixList, hellorixSend } from '../_shared/hellorix_wa.ts'
 
 const cors = {
   'Access-Control-Allow-Origin': '*',
@@ -46,7 +47,7 @@ Deno.serve(async (req) => {
   const tenantId = String(body.tenant_id ?? '')
   if (!tenantId) return fail('Missing workspace')
 
-  const what = body.action === 'list' || body.action === 'credits' ? 'list' : body.action === 'send' || body.action === 'text' ? 'send' : 'manage'
+  const what = body.action === 'list' || body.action === 'credits' ? 'list' : body.action === 'number' ? 'manage' : body.action === 'send' || body.action === 'text' ? 'send' : 'manage'
   const { data: allowed } = await asCaller.rpc('wa_can', { p_tenant: tenantId, p_what: what })
   if (!allowed) return fail(what === 'send' ? 'Your role can’t send WhatsApp messages.' : 'Your role can’t change WhatsApp templates.', 403)
 
@@ -59,6 +60,20 @@ Deno.serve(async (req) => {
     return fail((e as Error).message, 404)
   }
   const cfg = row.cfg
+
+  // the account's WhatsApp number, read from the provider (WATI / HelloRix) and saved on the account (shown in BizDock;
+  // HelloRix also sends from it). Interakt has no API for it: typed in the account's settings.
+  if (body.action === 'number') {
+    try {
+      const found = await providerNumber(cfg)
+      if (!found) return json({ number: null })
+      const { data: cur } = await admin.from('integrations').select('config').eq('id', row.id).single()
+      await admin.from('integrations').update({ config: { ...(cur?.config ?? {}), business_number: found, number_from: 'provider' } }).eq('id', row.id)
+      return json({ number: found })
+    } catch (e) {
+      return fail((e as Error).message, 502)
+    }
+  }
 
   // a free text reply: WhatsApp allows it only within 24 hours of the person's last message (the "customer service window")
   if (body.action === 'text') {
@@ -324,3 +339,53 @@ Deno.serve(async (req) => {
     return fail((e as Error).message ?? 'Something went wrong', 502)
   }
 })
+
+/** the first usable WhatsApp number of the account at its provider ('+919876543210'), or null */
+async function providerNumber(cfg: Record<string, string>): Promise<string | null> {
+  const pickNumber = (o: Record<string, unknown>) => {
+    for (const k of ['display_phone_number', 'displayPhoneNumber', 'phoneNumber', 'phone_number', 'number', 'phone', 'whatsappNumber', 'wa_number']) {
+      const v = String(o[k] ?? '').trim()
+      const d = v.replace(/\D/g, '')
+      if (d.length >= 10) return v.startsWith('+') ? `+${d}` : d.length === 10 ? `+91${d}` : `+${d}`
+    }
+    return null
+  }
+  const listOf = (d: unknown): Record<string, unknown>[] => {
+    if (Array.isArray(d)) return d as Record<string, unknown>[]
+    const o = (d ?? {}) as Record<string, unknown>
+    for (const k of ['numbers', 'phoneNumbers', 'phone_numbers', 'result', 'data', 'items']) {
+      const v = o[k]
+      if (Array.isArray(v)) return v as Record<string, unknown>[]
+      if (v && typeof v === 'object') {
+        const inner = listOf(v)
+        if (inner.length) return inner
+      }
+    }
+    return []
+  }
+  if (cfg.vendor === 'hellorix') {
+    const d = await hellorix(cfg, 'POST', '/whatsapp', { action: 'numbers' })
+    const list = listOf(d)
+    const usable = list.filter((n) => n.usable !== false)
+    for (const n of [...usable, ...list]) {
+      const p = pickNumber(n)
+      if (p) return p
+    }
+    return null
+  }
+  if (cfg.vendor === 'wati') {
+    const base = (cfg.api_endpoint ?? '').trim().replace(/\/+$/, '').replace(/\/api\/v\d.*$/, '')
+    const token = (cfg.access_token ?? '').trim().replace(/^Bearer\s+/i, '')
+    if (!/^https:\/\/[^/]+\/\w+/.test(base) || !token) throw new Error('The WATI API endpoint or access token is missing.')
+    const res = await fetch(`${base}/api/v1/whatsApp/phoneNumbers`, { headers: { Authorization: `Bearer ${token}`, accept: 'application/json' } })
+    if (res.status === 401 || res.status === 403) throw new Error('WATI refused the access token.')
+    if (!res.ok) return null
+    const d = await res.json().catch(() => null)
+    for (const n of listOf(d)) {
+      const p = pickNumber(n)
+      if (p) return p
+    }
+    return null
+  }
+  return null
+}
