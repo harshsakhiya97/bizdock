@@ -13,6 +13,19 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.89',
+    date: '2026-12-18',
+    title: 'WhatsApp: switching accounts in workflows',
+    summary: 'Changing the default WhatsApp account asks what existing workflows should do, and a workflow step can switch account without losing its messages.',
+    new: [
+      'System Connections → WhatsApp → picking another default asks first: keep existing workflows on the current account, or switch them to the new one (with the templates the new account doesn’t have, and any that won’t send).',
+      'Workflow WhatsApp / Bulk WhatsApp steps keep their own account. Switching a step’s account keeps every message; each template is matched by name in the new account, with its values moved across ({{name}} → {{1}} in order).',
+      'A new WhatsApp step saves the account that is the default at that moment.',
+      'HelloRix: templates with a URL button get the button’s link value; a refused send says HelloRix’s reason. A template with a video / image / document header is marked on a HelloRix step.',
+      'WATI template header files can be copied into BizDock’s own storage, so HelloRix can send the same video / image / PDF.',
+    ],
+  },
+  {
     version: '0.88',
     date: '2026-12-18',
     title: 'System Connections: several accounts on every card',
