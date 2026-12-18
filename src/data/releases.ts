@@ -13,6 +13,18 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.88',
+    date: '2026-12-18',
+    title: 'System Connections: several accounts on every card',
+    summary: 'TagMango, Callyzer, Gemini, Claude, AI Calling, FlexiFunnels and the other one-account cards can now hold more than one account, each with its own name.',
+    new: [
+      'Database: the one-account-per-service rule now leaves out tagmango, callyzer, gemini, claude, hellorix, flexifunnels, voice_call and perisclaw; two accounts of one service can’t share a name (integrations_account_name). No data changed.',
+      'tagmango: Sync now and the 15-minute sync bring in every TagMango account; course / service edits and orders go to the main account (connected first).',
+      'callyzer: connect another account (add_new, with its name) or change one account’s key (id); every account’s calls are pulled.',
+      'AI (Gemini / Claude): with several keys of one AI, each key is tried in turn before the next level of the AI order.',
+    ],
+  },
+  {
     version: '0.87',
     date: '2026-12-17',
     title: 'WhatsApp through HelloRix',

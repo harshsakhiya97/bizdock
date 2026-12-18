@@ -702,7 +702,8 @@ Deno.serve(async (req) => {
   // the connection, if the caller manages System Connections (row security decides)
   const mine = async (q: { id?: string; tenant?: string }) => {
     let sel = asCaller.from('integrations').select('id').eq('provider', 'tagmango')
-    sel = q.id ? sel.eq('id', q.id) : sel.eq('tenant_id', q.tenant ?? '')
+    // by tenant (several TagMango accounts): the main one, connected first
+    sel = q.id ? sel.eq('id', q.id) : sel.eq('tenant_id', q.tenant ?? '').order('connected_at', { ascending: true }).limit(1)
     const { data: ok } = await sel.maybeSingle()
     if (!ok) return null
     const { data } = await admin.from('integrations').select('id, tenant_id, config, is_enabled').eq('id', ok.id).single()
@@ -738,12 +739,26 @@ Deno.serve(async (req) => {
     }
   }
   if (b.action === 'sync') {
-    const row = await mine({ tenant: String(b.tenant_id ?? '') })
-    if (!row) return fail('TagMango isn’t connected.', 404)
-    if (!row.is_enabled) return fail('TagMango is paused in System Connections.')
-    const r = await run(admin, row, true)
-    if ('error' in r && r.error) return fail(String(r.error))
-    return json(r)
+    // one account (id) or every TagMango account of the workspace
+    let ids: string[] = []
+    if (b.id) ids = [String(b.id)]
+    else {
+      const { data: rows } = await asCaller.from('integrations').select('id').eq('provider', 'tagmango').eq('tenant_id', String(b.tenant_id ?? '')).order('connected_at', { ascending: true })
+      ids = ((rows ?? []) as { id: string }[]).map((x) => x.id)
+    }
+    if (!ids.length) return fail('TagMango isn’t connected.', 404)
+    let last: P = {}
+    let ran = 0
+    for (const id of ids) {
+      const row = await mine({ id })
+      if (!row || !row.is_enabled) continue
+      const r = await run(admin, row, true)
+      if ('error' in r && r.error) return fail(ids.length > 1 ? `${String(r.error)}` : String(r.error))
+      last = r as P
+      ran++
+    }
+    if (!ran) return fail('TagMango is paused in System Connections.')
+    return json(last)
   }
   if (b.action === 'push') {
     const pid = String(b.purchase_id ?? '')
@@ -767,7 +782,8 @@ Deno.serve(async (req) => {
     return { staff: !!(mem.is_support || role?.is_system || (role?.level ?? 99) <= 1 || role?.is_admin) }
   }
   const tmRow = async (tenantId: string) => {
-    const { data } = await admin.from('integrations').select('id, tenant_id, config, is_enabled').eq('tenant_id', tenantId).eq('provider', 'tagmango').maybeSingle()
+    // several TagMango accounts: courses and services are changed on the main one (connected first)
+    const { data } = await admin.from('integrations').select('id, tenant_id, config, is_enabled').eq('tenant_id', tenantId).eq('provider', 'tagmango').order('connected_at', { ascending: true }).limit(1).maybeSingle()
     return (data as Row | null) ?? null
   }
   /** a TagMango service as TagMango has it now → the CRM (name / price / active, then its details) */
@@ -955,7 +971,7 @@ Deno.serve(async (req) => {
     const role = (mem?.roles ?? null) as { level?: number; is_admin?: boolean; is_system?: boolean } | null
     if (!mem || mem.status !== 'active' || !(mem.is_support || role?.is_system || (role?.level ?? 99) <= 1 || role?.is_admin))
       return fail('Only support, the Owner and Admin can change a course’s services.', 403)
-    const { data: row } = await admin.from('integrations').select('id, tenant_id, config, is_enabled').eq('tenant_id', tenantId).eq('provider', 'tagmango').maybeSingle()
+    const row = await tmRow(tenantId)
     if (!row) return fail('TagMango isn’t connected.', 404)
     const { data: course } = await admin.from('tm_courses').select('id, external_ref, title, description, cover_image, is_published').eq('id', String(b.course_id ?? '')).eq('tenant_id', tenantId).maybeSingle()
     if (!course) return fail('Course not found.', 404)
@@ -1003,7 +1019,8 @@ async function pushPurchase(admin: any, pid: string): Promise<P> {
   if (p.tm_status === 'sent') return { ok: true, already: true } as P
   const mango = p.products?.source === 'tagmango' ? p.products.external_ref : null
   if (!mango) return { error: 'This course isn’t a TagMango course, so it can’t be ordered on TagMango.' } as P
-  const { data: r0 } = await admin.from('integrations').select('id, tenant_id, config, is_enabled').eq('tenant_id', p.tenant_id).eq('provider', 'tagmango').maybeSingle()
+  // several TagMango accounts: the order goes to the main one (connected first)
+  const { data: r0 } = await admin.from('integrations').select('id, tenant_id, config, is_enabled').eq('tenant_id', p.tenant_id).eq('provider', 'tagmango').order('connected_at', { ascending: true }).limit(1).maybeSingle()
   const row = r0 as Row | null
   if (!row || !row.is_enabled) return { error: 'TagMango isn’t connected (System Connections → TagMango).' } as P
   const mark = (patch: P) => admin.from('purchases').update({ ...patch, tm_pushed_at: new Date().toISOString() }).eq('id', p.id)

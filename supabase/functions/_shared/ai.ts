@@ -34,12 +34,17 @@ export async function aiRoute(admin: SupabaseClient, tenantId: string, feature: 
     admin.from('ai_routes').select('enabled, levels, fail_on, prompt').eq('tenant_id', tenantId).eq('feature', feature).maybeSingle(),
     admin.from('integrations').select('id, provider, config, updated_at').eq('tenant_id', tenantId).in('provider', ['gemini', 'claude']).eq('is_enabled', true).order('updated_at', { ascending: false }),
   ])
-  const conn = (p: string) => ((conns ?? []) as { id: string; provider: string; config: Record<string, string> }[]).find((c) => c.provider === p)
+  type Conn = { id: string; provider: string; config: Record<string, string> }
+  const conn = (p: string) => ((conns ?? []) as Conn[]).find((c) => c.provider === p)
+  // several keys of one AI (System Connections → Add account): each is tried in turn before the next level
+  const connsOf = (p: string) => ((conns ?? []) as Conn[]).filter((c) => c.provider === p)
   const g = conn('gemini')
   const c = conn('claude')
   const want = ((route?.levels as { provider: string; model?: string }[] | undefined) ?? DEFAULT_LEVELS).filter((l) => l.provider === 'gemini' || l.provider === 'claude')
-  const levels: Level[] = want.map((l) => {
-    const row = l.provider === 'gemini' ? g : c
+  const levels: Level[] = want.flatMap((l) => {
+    const rows = connsOf(l.provider)
+    return (rows.length ? rows : [undefined]).map((row) => ({ l, row }))
+  }).map(({ l, row }) => {
     const cfg = (row?.config ?? {}) as Record<string, string>
     return {
       provider: l.provider as Provider,

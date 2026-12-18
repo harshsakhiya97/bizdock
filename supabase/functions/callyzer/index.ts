@@ -215,13 +215,20 @@ Deno.serve(async (req) => {
     if (b.action === 'test') return json({ ok: true, total: test.total })
 
     const { data: m } = await admin.from('tenant_members').select('id').eq('tenant_id', tenantId).eq('user_id', me.user.id).maybeSingle()
-    const { data: old } = await admin.from('integrations').select('id, config').eq('tenant_id', tenantId).eq('provider', 'callyzer').maybeSingle()
+    // several Callyzer accounts: b.id = the account being changed; add_new = another account (with its name)
+    const label = String(b.label ?? '').trim() || null
+    if (b.add_new && !label) return json({ error: 'Give this account a name.' }, 400)
+    const { data: old } = b.add_new
+      ? { data: null }
+      : b.id
+        ? await admin.from('integrations').select('id, config').eq('tenant_id', tenantId).eq('provider', 'callyzer').eq('id', String(b.id)).maybeSingle()
+        : await admin.from('integrations').select('id, config').eq('tenant_id', tenantId).eq('provider', 'callyzer').order('connected_at', { ascending: true }).limit(1).maybeSingle()
     // a new key keeps how far it has pulled (same Callyzer account); a first connect pulls the last 180 days
     const config: Config = { ...((old?.config as Config) ?? {}), api_key: apiKey, lock_until: '', cursor: '', refused_since: '' }
     const row = { config, status: 'connected', last_error: null, is_enabled: true }
     const { error } = old
       ? await admin.from('integrations').update(row).eq('id', old.id)
-      : await admin.from('integrations').insert({ ...row, tenant_id: tenantId, provider: 'callyzer', connected_by: m?.id ?? null })
+      : await admin.from('integrations').insert({ ...row, label, tenant_id: tenantId, provider: 'callyzer', connected_by: m?.id ?? null })
     if (error) return json({ error: error.message }, 500)
     await continueLater(tenantId)
     return json({ ok: true, total: test.total })
