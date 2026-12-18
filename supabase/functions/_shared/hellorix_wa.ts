@@ -28,6 +28,9 @@ const ERR: Record<string, string> = {
 function why(d: unknown, status: number) {
   if (d && typeof d === 'object') {
     const o = d as T
+    // a send refused for its one recipient: HelloRix gives the reason there ("media_required", "invalid_phone"…)
+    const r = ((o.recipients as T[] | undefined) ?? []).find((x) => x?.reason)
+    if (r) return ERR[String(r.reason)] ?? `HelloRix didn’t send it: ${String(r.reason)}`
     const code = String((o.error as T | undefined)?.code ?? o.code ?? (typeof o.error === 'string' ? o.error : '') ?? '')
     if (ERR[code]) return ERR[code]
     const m = (o.error as T | undefined)?.message ?? o.message ?? o.detail ?? o.error
@@ -108,7 +111,8 @@ async function templateText(cfg: Cfg, name: string, language?: string) {
 
 /**
  * Send an approved template to one number. params: { '1': 'Rahul', '2': 'Monday' } (HelloRix's {{1}}, {{2}}…);
- * params.header_url = the header's image / video / document (else the template's own sample).
+ * params.header_url = the header's image / video / document (else the template's own sample);
+ * params.button_1, button_2… = the values of its URL buttons (button_params).
  * webhookUrl: where HelloRix reports sent / delivered / read / failed and replies (the account's BizDock webhook).
  * Returns HelloRix's send id (its webhooks carry it as send_id) and the text that went out.
  */
@@ -118,6 +122,12 @@ export async function hellorixSend(cfg: Cfg, to: string, template: string, param
   const v = (k: string) => String(params[k] ?? '').trim() || '-'
   const positions = Object.keys(params).filter((k) => /^\d+$/.test(k))
   const variables = Object.fromEntries(positions.map((k) => [k, v(k)]))
+  // the template's URL button values, in order (params.button_1, button_2…: e.g. the end of a button link)
+  const buttons = Object.keys(params)
+    .filter((k) => /^button_\d+$/.test(k))
+    .sort((a, b) => Number(a.slice(7)) - Number(b.slice(7)))
+    .map((k) => String(params[k] ?? '').trim())
+    .filter((x) => x && x !== '-')
   // a number typed in the account's settings picks the sender; one read from HelloRix is only shown (HelloRix picks)
   const from = cfg.number_from === 'provider' ? '' : String(cfg.business_number ?? '').trim()
   const d = await hellorix(cfg, 'POST', '/whatsapp/messages', {
@@ -126,6 +136,7 @@ export async function hellorixSend(cfg: Cfg, to: string, template: string, param
     to: [{ phone: `+${phone}`, ...(opts.reference ? { reference: opts.reference } : {}) }],
     variables,
     ...(params.header_url ? { media_url: params.header_url } : {}),
+    ...(buttons.length ? { button_params: buttons } : {}),
     ...(from ? { from } : {}),
     default_region: 'IN',
     respect_quiet_hours: false,
