@@ -13,6 +13,15 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.91',
+    date: '2026-12-18',
+    title: 'Callyzer: faster lead matching, past calls a week at a time',
+    fixed: [
+      'Database: callyzer_ingest finds the call’s lead through the phone index (leads_tenant_phone10); a big workspace timed out and no calls came in. Function only.',
+      'callyzer: the past is pulled one week at a time (Callyzer refused deep pages of a 180-day window); an old long window restarts week by week, rows already saved kept.',
+    ],
+  },
+  {
     version: '0.90',
     date: '2026-12-18',
     title: 'TagMango test runs, course name on course events, business access per person',

@@ -90,6 +90,8 @@ async function pull(admin: SupabaseClient, row: Row, deadline: number): Promise<
   } catch {
     cur = null
   }
+  // a window from before the week-by-week pull (up to 180 days): start it again a week at a time (rows already saved are kept)
+  if (cur && cur.to - cur.from > 8 * DAY) cur = { from: cur.from, to: cur.from + 7 * DAY, combo: 0, page: 1 }
   if (!cur) {
     const to = nowSec() - 60
     const start = Number(cfg.synced_until) || to - 180 * DAY + 120
@@ -98,7 +100,9 @@ async function pull(admin: SupabaseClient, row: Row, deadline: number): Promise<
       await save({ lock_until: '', last_sync_at: new Date().toISOString() })
       return { saved: 0, done: true }
     }
-    cur = { from, to, combo: 0, page: 1 }
+    // a week at a time: Callyzer refuses deep pages of a long window (it stopped at page 50 of 180 days), so the past is
+    // brought in week by week (the next week straight after, by a new run)
+    cur = { from, to: Math.min(to, from + 7 * DAY), combo: 0, page: 1 }
   }
 
   let saved = 0
@@ -142,7 +146,8 @@ async function pull(admin: SupabaseClient, row: Row, deadline: number): Promise<
       { cursor: '', synced_until: String(cur.to), lock_until: '', last_sync_at: new Date().toISOString(), last_saved: '0', refused_since: '' },
       { status: 'connected', last_error: null },
     )
-    return { saved, done: true }
+    // more weeks to bring in: carry on in a new run
+    return { saved, done: cur.to >= nowSec() - 120 }
   } catch (e) {
     await save({ cursor: cur ? JSON.stringify(cur) : '', lock_until: '' }, { last_error: (e as Error).message })
     return { saved, done: false, error: (e as Error).message }
