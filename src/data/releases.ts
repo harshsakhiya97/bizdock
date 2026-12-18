@@ -13,6 +13,16 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.90',
+    date: '2026-12-18',
+    title: 'TagMango test runs, course name on course events, business access per person',
+    improved: [
+      'Workflows → Test run: for a TagMango workflow, TagMango course (filled from the trigger), Amount and Order ID, so {{tm_course}} and the others are filled in tests.',
+      'TagMango course progress / completed events fill {{tm_course}} with the course name.',
+      'Team Members: the businesses ticked for a person are kept (Dr. Amiett Kumar: Personal Branding is no longer tied to two teams, which put access back on every save).',
+    ],
+  },
+  {
     version: '0.89',
     date: '2026-12-18',
     title: 'WhatsApp: switching accounts in workflows',

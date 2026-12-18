@@ -475,6 +475,8 @@ function pickP(p: P, ...keys: string[]) {
   for (const root of [p, (p.data ?? {}) as P]) {
     for (const k of keys) {
       const v = k.split('.').reduce<unknown>((o, x) => (o && typeof o === 'object' ? (o as P)[x] : undefined), root)
+      // a value, not an object (e.g. "course" is the name on course events, an object elsewhere)
+      if (v && typeof v === 'object') continue
       if (sv(v)) return sv(v)
     }
   }
@@ -553,7 +555,7 @@ async function hookLead(admin: SupabaseClient, tenant: string, p: P): Promise<{ 
 
 /** one TagMango event → its workflows; the log row for tagmango_events */
 async function onHook(admin: SupabaseClient, row: Row, ev: string, p: P) {
-  const course = pickP(p, 'mangoName', 'mango.title', 'mango.name', 'courseName', 'course.title', 'course.name', 'productName', 'serviceName', 'title')
+  const course = pickP(p, 'mangoName', 'mango.title', 'mango.name', 'courseName', 'course.title', 'course.name', 'course', 'productName', 'serviceName', 'title')
   const mango = pickP(p, 'mangoId', 'mango._id', 'mango.id', 'mango', 'courseId', 'course._id', 'serviceId')
   const amount = Number(pickP(p, 'amount', 'orderAmount', 'totalAmount', 'price') ?? NaN)
   const status = pickP(p, 'status', 'orderStatus', 'paymentStatus')
