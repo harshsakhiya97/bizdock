@@ -80,7 +80,7 @@ Deno.serve(async (req) => {
       return json({ branches: brs, statuses: ['Not Converted', 'Dis Satisfied'], types: types.map((x) => x.name), courses })
     }
 
-    const per = Math.min(Math.max(Number(body.per) || 50, 10), 200)
+    const per = Math.min(Math.max(Number(body.per) || 10, 10), 200)
     const page = Math.max(Number(body.page) || 1, 1)
     const from = day(body.from)
     const to = day(body.to)
@@ -134,9 +134,9 @@ Deno.serve(async (req) => {
     }
 
     if (body.action === 'students') {
-      // the ERP's Student list: one row per student who has joined; deleted ones never
+      // the ERP's Student list: one row per converted student (as the ERP counts them); deleted ones never
       const dt = IST('s.date_of_joining')
-      const w: string[] = [`s.is_delete ${ND}`, 's.date_of_joining IS NOT NULL', branch ? 'FIND_IN_SET(?, s.franchise_master_ids)' : '1=1']
+      const w: string[] = [`s.is_delete ${ND}`, `s.enquiry_status_name = 'Converted'`, branch ? 'FIND_IN_SET(?, s.franchise_master_ids)' : '1=1']
       const p: unknown[] = [...ids]
       if (from) (w.push(`DATE(${dt}) >= ?`), p.push(from))
       if (to) (w.push(`DATE(${dt}) <= ?`), p.push(to))
@@ -151,7 +151,7 @@ Deno.serve(async (req) => {
                   ${dt} AS joined_at, s.course_full_names AS course, s.course_names AS course_short, s.franchise_names AS branch,
                   s.total_payable, s.total_paid, s.balance, ${IST('s.last_receipt_paid_on')} AS last_paid_at, s.last_receipt_paid_amount AS last_paid_amount,
                   ${IST('s.last_present_on')} AS last_present_at
-             ${base} ORDER BY ${dt} DESC, s.student_master_id DESC LIMIT ? OFFSET ?`,
+             ${base} ORDER BY s.date_of_joining IS NULL, ${dt} DESC, s.student_master_id DESC LIMIT ? OFFSET ?`,
           [...p, per, (page - 1) * per],
         ),
         q<{ n: number }>(`SELECT COUNT(*) AS n ${base}`, p),
