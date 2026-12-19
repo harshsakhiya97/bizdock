@@ -106,6 +106,8 @@ function reportOpts(r: Report): Opts {
     const f = r.filter
     return {
       status: typeof f.status === 'string' ? f.status : undefined,
+      // since: from this date on (joined / enquired)
+      from: day(f.since),
       year: Number(f.year) || undefined,
       this_month: f.this_month === true,
       absent_days: Number(f.absent_days) || undefined,
@@ -279,7 +281,8 @@ Deno.serve(async (req) => {
     if (body.report_id && !report) return fail('This report doesn’t exist any more.', 404)
     const o: Opts = {
       ...(report ? reportOpts(report) : {}),
-      from: day(body.from),
+      // a report's own start date stays unless the page's date is later
+      from: [day(body.from), report ? reportOpts(report).from : null].filter(Boolean).sort().pop() ?? null,
       to: day(body.to),
       branches: okBr(nums(body.branches ?? body.branch)),
       exclude: okBr(nums(body.exclude)),

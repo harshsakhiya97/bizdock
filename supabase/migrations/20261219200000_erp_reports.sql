@@ -138,3 +138,12 @@ $c$);
 -- absent: students who did attend in the last 6 months, but not in the last 30 days (not every old student)
 update public.erp_reports set name = 'Students: absent 30+ days (attended in last 6 months)', filter = '{"absent_days":30,"absent_within":180}'::jsonb, updated_at = now()
  where tenant_id = 'cfdf9009-0f78-4041-83c1-1975ce98e234' and is_default and name = 'Students: absent 30 days';
+
+-- everyone since 1 Jan 2024, without Goregaon (branch 4)
+insert into public.erp_reports (tenant_id, name, kind, filter, is_default, sort)
+select 'cfdf9009-0f78-4041-83c1-1975ce98e234'::uuid, d.name, d.kind, d.filter, true, d.sort
+  from (values
+    ('All students after 1 Jan 2024 (without Goregaon)', 'students', '{"since":"2024-01-01","exclude":[4]}'::jsonb, 5),
+    ('All enquiries after 1 Jan 2024 (without Goregaon)', 'enquiries', '{"since":"2024-01-01","exclude":[4]}'::jsonb, 35)
+  ) as d(name, kind, filter, sort)
+ where not exists (select 1 from public.erp_reports r where r.tenant_id = 'cfdf9009-0f78-4041-83c1-1975ce98e234' and r.is_default and r.name = d.name);
