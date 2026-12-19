@@ -36,7 +36,7 @@ const fail = (m: string, s = 400) => json({ error: m }, s)
 const day = (v: unknown) => (typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v) ? v : null)
 const nums = (v: unknown) => (Array.isArray(v) ? v : v == null || v === '' ? [] : [v]).map(Number).filter((n) => Number.isInteger(n) && n > 0)
 
-type Kind = 'students' | 'enquiries'
+type Kind = 'students' | 'enquiries' | 'all'
 /** what narrows a list: the page's filters, a default report's filter, a ticked report's ids */
 type Opts = {
   from?: string | null
@@ -166,7 +166,13 @@ Deno.serve(async (req) => {
     )
 
     /** everyone in a report, with what a message needs */
-    const members = async (r: Report) => {
+    const members = async (r: Report): Promise<Record<string, unknown>[]> => {
+      // students + enquiries together: everyone once
+      if (r.kind === 'all') {
+        const [a, b] = [await members({ ...r, kind: 'students' }), await members({ ...r, kind: 'enquiries' })]
+        const seen = new Set(a.map((m) => String(m.erp_id)))
+        return [...a, ...b.filter((m) => !seen.has(String(m.erp_id)))]
+      }
       const o = reportOpts(r)
       if (r.kind === 'enquiries') {
         const [w, p] = enqWhere(o)
@@ -247,9 +253,13 @@ Deno.serve(async (req) => {
     if (body.action === 'report_count') {
       const r = await loadReport(body.report_id)
       if (!r) return fail('This report doesn’t exist any more.', 404)
-      const [w, p] = r.kind === 'enquiries' ? enqWhere(reportOpts(r)) : stuWhere(reportOpts(r))
-      const t = await q<{ n: number }>(`SELECT COUNT(*) AS n FROM student_master_dashboard s WHERE ${w}`, p)
-      return json({ total: Number(t[0]?.n ?? 0), kind: r.kind })
+      const count = async (k: 'students' | 'enquiries') => {
+        const [w, p] = k === 'enquiries' ? enqWhere(reportOpts(r)) : stuWhere(reportOpts(r))
+        return Number((await q<{ n: number }>(`SELECT COUNT(*) AS n FROM student_master_dashboard s WHERE ${w}`, p))[0]?.n ?? 0)
+      }
+      // a student was an enquiry once, but the lists never overlap (converted vs not), so the two add up
+      const total = r.kind === 'all' ? (await count('students')) + (await count('enquiries')) : await count(r.kind)
+      return json({ total, kind: r.kind })
     }
 
     if (body.action === 'start_report') {
