@@ -1,10 +1,14 @@
 // pride-erp: Pride Computer Education's ERP (pridecomputer.com, MySQL pride_educare_v2 on AWS RDS), READ-ONLY.
 // BizDock shows its Enquiry and Student lists straight from it: nothing is copied into Supabase, only SELECTs run.
 //
-//   POST { tenant_id, action: 'meta' }                     → { branches, statuses }
-//   POST { tenant_id, action: 'enquiries' | 'students', from, to, branch, status, q, page, per }
-//                                                           → { rows, total, counts }
-// Who may: a member of the workspace whose Leads visibility isn't "none" (public.erp_can), Pride workspace only.
+//   POST { tenant_id, action: 'meta' }  → { branches, statuses, types, courses }
+//   POST { tenant_id, action: 'enquiries' | 'students', from, to, branches[], exclude[], status, type, lead, course, q, report_id, page, per }
+//        → { rows, total, month, sums }
+//   POST { tenant_id, action: 'report_count', report_id }  → { total }
+//   POST { tenant_id, action: 'start_report', workflow_id } → { started }   (workflow "From a report": a run per person, no lead)
+//   POST { tenant_id, action: 'sync_reports' } + x-cron-secret (every 15 min): new people in a report start, people who left stop
+// Reports (public.erp_reports) keep only a name and the ERP ids ticked, or a filter (the default reports).
+// Who may: a member whose Leads visibility isn't "none" (public.erp_can); starting a workflow: workflows edit. Pride workspace only.
 // Password: Supabase Vault 'pride_erp_db_pass' (read via public.erp_db_pass, service role only). Times in the ERP are UTC; shown in IST.
 import { createClient } from 'npm:@supabase/supabase-js@2.49.4'
 import mysql from 'npm:mysql2@3.11.3/promise'
@@ -16,10 +20,11 @@ const DB = {
   user: Deno.env.get('PRIDE_ERP_DB_USER') ?? 'pride_read_v1',
   database: Deno.env.get('PRIDE_ERP_DB_NAME') ?? 'pride_educare_v2',
 }
-// branches shown (franchise_master.franchise_type_id → predefined_master.name), as in the PHP reports
+// branches offered (franchise_master.franchise_type_id → predefined_master.name), as in the PHP reports
 const BRANCH_TYPES = ['Pride Internal', 'Pride Franchise']
 const IST = (col: string) => `DATE_ADD(${col}, INTERVAL 330 MINUTE)`
 const ND = "IN ('N','n')"
+const MAX_MEMBERS = 20000
 
 const cors = {
   'Access-Control-Allow-Origin': '*',
@@ -29,8 +34,88 @@ const cors = {
 const json = (b: unknown, s = 200) => new Response(JSON.stringify(b), { status: s, headers: { ...cors, 'Content-Type': 'application/json' } })
 const fail = (m: string, s = 400) => json({ error: m }, s)
 const day = (v: unknown) => (typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v) ? v : null)
+const nums = (v: unknown) => (Array.isArray(v) ? v : v == null || v === '' ? [] : [v]).map(Number).filter((n) => Number.isInteger(n) && n > 0)
 
-type Body = { tenant_id?: string; action?: string; from?: string; to?: string; branch?: string; status?: string; type?: string; lead?: string; course?: string; q?: string; page?: number; per?: number }
+type Kind = 'students' | 'enquiries'
+/** what narrows a list: the page's filters, a default report's filter, a ticked report's ids */
+type Opts = {
+  from?: string | null
+  to?: string | null
+  branches?: number[]
+  exclude?: number[]
+  status?: string
+  type?: string
+  lead?: string
+  course?: string
+  q?: string
+  year?: number
+  this_month?: boolean
+  absent_days?: number
+  /** absent: only those who did attend within this many days (still studying, not old students) */
+  absent_within?: number
+  ids?: number[] | null
+}
+type Body = Record<string, unknown> & { tenant_id?: string; action?: string }
+type Report = { id: string; tenant_id: string; name: string; kind: Kind; filter: Record<string, unknown> | null; erp_ids: number[] }
+
+const monthStartIst = () => `${new Date(Date.now() + 330 * 60000).toISOString().slice(0, 7)}-01`
+
+/** WHERE (+ params) for the Enquiry list: not converted yet; deleted ones never */
+function enqWhere(o: Opts): [string, unknown[]] {
+  const dt = IST('COALESCE(s.enquired_on, s.created_date)')
+  const w: string[] = [`s.is_delete ${ND}`, `COALESCE(s.enquiry_status_name,'') <> 'Converted'`]
+  const p: unknown[] = []
+  if (o.branches?.length) (w.push(`s.enquiry_franchise_master_id IN (${o.branches.map(() => '?').join(',')})`), p.push(...o.branches))
+  if (o.exclude?.length) (w.push(`COALESCE(s.enquiry_franchise_master_id, 0) NOT IN (${o.exclude.map(() => '?').join(',')})`), p.push(...o.exclude))
+  if (o.from) (w.push(`DATE(${dt}) >= ?`), p.push(o.from))
+  if (o.to) (w.push(`DATE(${dt}) <= ?`), p.push(o.to))
+  if (o.this_month) (w.push(`DATE(${dt}) >= ?`), p.push(monthStartIst()))
+  if (o.year) (w.push(`YEAR(${dt}) = ?`), p.push(o.year))
+  if (o.q) (w.push('(s.student_name LIKE ? OR s.phone LIKE ? OR s.whatsapp LIKE ? OR s.alternate_no LIKE ?)'), p.push(...Array(4).fill(`%${o.q}%`)))
+  if (o.status) (w.push('s.enquiry_status_name = ?'), p.push(o.status))
+  if (o.type) (w.push('s.enquiry_type = ?'), p.push(o.type))
+  if (o.lead) (w.push('s.enquiry_lead = ?'), p.push(o.lead))
+  if (o.ids) w.push(o.ids.length ? `s.student_master_id IN (${o.ids.map(Number).join(',')})` : '1=0')
+  return [w.join(' AND '), p]
+}
+
+/** WHERE (+ params) for the Student list: converted students (as the ERP counts them); deleted ones never */
+function stuWhere(o: Opts): [string, unknown[]] {
+  const dt = IST('s.date_of_joining')
+  const w: string[] = [`s.is_delete ${ND}`, `s.enquiry_status_name = 'Converted'`]
+  const p: unknown[] = []
+  if (o.branches?.length) (w.push(`(${o.branches.map(() => 'FIND_IN_SET(?, s.franchise_master_ids)').join(' OR ')})`), p.push(...o.branches.map(String)))
+  if (o.exclude?.length) (w.push(o.exclude.map(() => 'NOT FIND_IN_SET(?, COALESCE(s.franchise_master_ids, \'\'))').join(' AND ')), p.push(...o.exclude.map(String)))
+  if (o.from) (w.push(`DATE(${dt}) >= ?`), p.push(o.from))
+  if (o.to) (w.push(`DATE(${dt}) <= ?`), p.push(o.to))
+  if (o.year) (w.push(`YEAR(${dt}) = ?`), p.push(o.year))
+  if (o.q) (w.push('(s.student_name LIKE ? OR s.phone LIKE ? OR s.whatsapp LIKE ? OR s.alternate_no LIKE ?)'), p.push(...Array(4).fill(`%${o.q}%`)))
+  if (o.course) (w.push('FIND_IN_SET(?, s.course_master_ids)'), p.push(String(Number(o.course))))
+  if (o.status === 'due') w.push('s.balance >= 1')
+  if (o.status === 'paid') w.push('COALESCE(s.balance, 0) < 1')
+  if (o.absent_days)
+    (w.push('s.last_present_on < DATE_SUB(UTC_TIMESTAMP(), INTERVAL ? DAY) AND s.last_present_on >= DATE_SUB(UTC_TIMESTAMP(), INTERVAL ? DAY)'),
+      p.push(o.absent_days, Math.max(o.absent_within ?? 180, o.absent_days + 1)))
+  if (o.ids) w.push(o.ids.length ? `s.student_master_id IN (${o.ids.map(Number).join(',')})` : '1=0')
+  return [w.join(' AND '), p]
+}
+
+/** a report as list options: its filter (default reports) or its ticked ids */
+function reportOpts(r: Report): Opts {
+  if (r.filter) {
+    const f = r.filter
+    return {
+      status: typeof f.status === 'string' ? f.status : undefined,
+      year: Number(f.year) || undefined,
+      this_month: f.this_month === true,
+      absent_days: Number(f.absent_days) || undefined,
+      absent_within: Number(f.absent_within) || undefined,
+      branches: nums(f.branches),
+      exclude: nums(f.exclude),
+    }
+  }
+  return { ids: (r.erp_ids ?? []).map(Number) }
+}
 
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: cors })
@@ -41,18 +126,28 @@ Deno.serve(async (req) => {
     global: { headers: { Authorization: req.headers.get('Authorization') ?? '' } },
   })
   const admin = createClient(Deno.env.get('SUPABASE_URL')!, Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!, { auth: { persistSession: false } })
-  // the cron secret lets BizDock's own checks call it (x-cron-secret); everyone else needs a login with Leads access
+  // the cron secret: BizDock's own jobs and checks (x-cron-secret); everyone else needs a login with Leads access
   const cron = req.headers.get('x-cron-secret')
   const byCron = !!cron && (await admin.rpc('workflow_cron_secret')).data === cron
   if (!byCron) {
+    if (body.action === 'sync_reports') return fail('Not allowed', 403)
     const { data: me } = await asCaller.auth.getUser()
     if (!me.user) return fail('Please log in again.', 401)
     const { data: ok } = await asCaller.rpc('erp_can', { p_tenant: body.tenant_id })
     if (!ok) return fail('Your access doesn’t include leads.', 403)
+    if (body.action === 'start_report') {
+      const { data: can } = await asCaller.rpc('erp_workflow_can', { p_workflow: String(body.workflow_id ?? '') })
+      if (!can) return fail('You can’t run this workflow.', 403)
+    }
   }
-  // the read-only MySQL user's password: Supabase Vault (secret 'pride_erp_db_pass'), or the PRIDE_ERP_DB_PASS secret
   const password = Deno.env.get('PRIDE_ERP_DB_PASS') || ((await admin.rpc('erp_db_pass')).data as string | null)
   if (!password) return fail('The ERP database password isn’t set yet (Vault secret pride_erp_db_pass).', 500)
+
+  const loadReport = async (id: unknown): Promise<Report | null> => {
+    if (!id) return null
+    const { data } = await admin.from('erp_reports').select('id, tenant_id, name, kind, filter, erp_ids').eq('id', String(id)).eq('tenant_id', PRIDE_TENANT).is('archived_at', null).maybeSingle()
+    return (data as Report | null) ?? null
+  }
 
   let db: Awaited<ReturnType<typeof mysql.createConnection>> | null = null
   try {
@@ -61,16 +156,83 @@ Deno.serve(async (req) => {
     await db.query('SET SESSION TRANSACTION READ ONLY')
     const q = async <T = Record<string, unknown>>(sql: string, params: unknown[] = []) => (await db!.query(sql, params))[0] as T[]
 
-    const [brs] = await Promise.all([
-      q<{ id: number; name: string }>(
-        `SELECT fm.franchise_master_id AS id, COALESCE(NULLIF(fm.branch_name,''), fm.short_name, fm.legal_name) AS name
-           FROM franchise_master fm LEFT JOIN predefined_master pm ON pm.predefined_id = fm.franchise_type_id
-          WHERE fm.is_delete ${ND} AND pm.name IN (${BRANCH_TYPES.map(() => '?').join(',')}) ORDER BY name`,
-        BRANCH_TYPES,
-      ),
-    ])
-    const brIds = brs.map((b) => b.id)
-    if (!brIds.length) return json({ rows: [], total: 0, branches: [] })
+    const brs = await q<{ id: number; name: string }>(
+      `SELECT fm.franchise_master_id AS id, COALESCE(NULLIF(fm.branch_name,''), fm.short_name, fm.legal_name) AS name
+         FROM franchise_master fm LEFT JOIN predefined_master pm ON pm.predefined_id = fm.franchise_type_id
+        WHERE fm.is_delete ${ND} AND pm.name IN (${BRANCH_TYPES.map(() => '?').join(',')}) ORDER BY name`,
+      BRANCH_TYPES,
+    )
+
+    /** everyone in a report, with what a message needs */
+    const members = async (r: Report) => {
+      const o = reportOpts(r)
+      if (r.kind === 'enquiries') {
+        const [w, p] = enqWhere(o)
+        return q<Record<string, unknown>>(
+          `SELECT s.student_master_id AS erp_id, s.student_name AS name, COALESCE(NULLIF(s.whatsapp,''), s.phone) AS phone, s.email,
+                  s.enquiry_course_full_names AS course, s.enquiry_franchise_name AS branch, s.enquiry_status_name AS status, s.enquiry_net_amount AS amount
+             FROM student_master_dashboard s WHERE ${w} LIMIT ${MAX_MEMBERS}`,
+          p,
+        )
+      }
+      const [w, p] = stuWhere(o)
+      return q<Record<string, unknown>>(
+        `SELECT s.student_master_id AS erp_id, s.student_name AS name, COALESCE(NULLIF(s.whatsapp,''), s.phone) AS phone, s.email,
+                s.course_full_names AS course, s.franchise_names AS branch, s.total_payable AS fees, s.total_paid AS paid, s.balance
+           FROM student_master_dashboard s WHERE ${w} LIMIT ${MAX_MEMBERS}`,
+        p,
+      )
+    }
+    const clean = (v: unknown) => String(v ?? '').split(/<br\s*\/?>/i).map((x) => x.trim()).filter(Boolean).join(', ')
+    /** a run's payload: the person's details become the message variables (name, first_name, phone…) */
+    const payloadOf = (m: Record<string, unknown>, r: Report) => {
+      const name = String(m.name ?? '').replace(/\s+/g, ' ').trim()
+      const out: Record<string, string> = {
+        erp_id: String(m.erp_id),
+        erp_report: r.name,
+        name,
+        first_name: name.split(' ')[0] ?? '',
+        // India numbers in the ERP are 10 digits
+        phone: `+91${String(m.phone ?? '').replace(/\D/g, '').slice(-10)}`,
+        email: String(m.email ?? ''),
+        course: clean(m.course),
+        branch: clean(m.branch),
+      }
+      for (const k of ['status', 'amount', 'fees', 'paid', 'balance']) if (m[k] != null) out[k] = String(m[k])
+      return out
+    }
+    /** start a report workflow for those in the report who haven't had it; stop it for those who left */
+    const runReport = async (wf: { id: string; tenant_id: string; nodes: unknown }, stopLeavers: boolean) => {
+      const trig = ((wf.nodes as { id: string; data?: Record<string, unknown> }[]) ?? []).find((n) => n.id === 'trigger')?.data ?? {}
+      const r = await loadReport(trig.report_id)
+      if (!r) return { started: 0, stopped: 0, error: 'Pick the report on the trigger box first.' }
+      const people = (await members(r)).filter((m) => String(m.phone ?? '').replace(/\D/g, '').length >= 10)
+      const want = new Map(people.map((m) => [String(m.erp_id), m]))
+      const { data: had } = await admin.from('workflow_runs').select('id, status, payload').eq('workflow_id', wf.id).eq('is_test', false)
+      const seen = new Set((had ?? []).map((x) => String((x.payload as Record<string, unknown> | null)?.erp_id ?? '')))
+      const fresh = [...want.entries()].filter(([id]) => !seen.has(id)).map(([, m]) => ({ tenant_id: wf.tenant_id, workflow_id: wf.id, lead_id: null, payload: payloadOf(m, r) }))
+      for (let i = 0; i < fresh.length; i += 500) {
+        const { error } = await admin.from('workflow_runs').insert(fresh.slice(i, i + 500))
+        if (error) throw new Error(error.message)
+      }
+      let stopped = 0
+      if (stopLeavers) {
+        const gone = (had ?? []).filter((x) => ['queued', 'waiting'].includes(x.status) && !want.has(String((x.payload as Record<string, unknown> | null)?.erp_id ?? ''))).map((x) => x.id)
+        for (let i = 0; i < gone.length; i += 500) {
+          await admin.from('workflow_runs').update({ status: 'stopped', error: `Left the report “${r.name}”.`, updated_at: new Date().toISOString() }).in('id', gone.slice(i, i + 500)).in('status', ['queued', 'waiting'])
+        }
+        stopped = gone.length
+      }
+      if (fresh.length) {
+        // the runner picks them up now rather than at its next minute
+        fetch(`${Deno.env.get('SUPABASE_URL')}/functions/v1/workflow-runner`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-cron-secret': (await admin.rpc('workflow_cron_secret')).data as string },
+          body: JSON.stringify({ action: 'cron' }),
+        }).catch(() => {})
+      }
+      return { started: fresh.length, stopped, people: want.size }
+    }
 
     if (body.action === 'meta') {
       const [types, courses] = await Promise.all([
@@ -80,32 +242,74 @@ Deno.serve(async (req) => {
       return json({ branches: brs, statuses: ['Not Converted', 'Dis Satisfied'], types: types.map((x) => x.name), courses })
     }
 
+    if (body.action === 'report_count') {
+      const r = await loadReport(body.report_id)
+      if (!r) return fail('This report doesn’t exist any more.', 404)
+      const [w, p] = r.kind === 'enquiries' ? enqWhere(reportOpts(r)) : stuWhere(reportOpts(r))
+      const t = await q<{ n: number }>(`SELECT COUNT(*) AS n FROM student_master_dashboard s WHERE ${w}`, p)
+      return json({ total: Number(t[0]?.n ?? 0), kind: r.kind })
+    }
+
+    if (body.action === 'start_report') {
+      const { data: wf } = await admin.from('workflows').select('id, tenant_id, nodes, trigger_type, is_active, archived_at').eq('id', String(body.workflow_id ?? '')).eq('tenant_id', PRIDE_TENANT).maybeSingle()
+      if (!wf || wf.archived_at) return fail('This workflow doesn’t exist any more.', 404)
+      if (wf.trigger_type !== 'erp_report') return fail('Only a "From a report" workflow can be started this way.')
+      if (!wf.is_active) return fail('Save the workflow and turn it On first.')
+      const res = await runReport(wf, false)
+      return res.error ? fail(res.error) : json(res)
+    }
+
+    if (body.action === 'sync_reports') {
+      if (!byCron) return fail('Not allowed', 403)
+      const { data: wfs } = await admin.from('workflows').select('id, tenant_id, nodes').eq('tenant_id', PRIDE_TENANT).eq('trigger_type', 'erp_report').eq('is_active', true).is('archived_at', null)
+      const out: unknown[] = []
+      for (const wf of wfs ?? []) {
+        // only once it has been started (its Start button)
+        const { count } = await admin.from('workflow_runs').select('id', { count: 'exact', head: true }).eq('workflow_id', wf.id).eq('is_test', false)
+        if (!count) continue
+        out.push({ workflow: wf.id, ...(await runReport(wf, true)) })
+      }
+      return json({ synced: out })
+    }
+
     const per = Math.min(Math.max(Number(body.per) || 10, 10), 200)
     const page = Math.max(Number(body.page) || 1, 1)
-    const from = day(body.from)
-    const to = day(body.to)
-    const branch = body.branch && brIds.includes(Number(body.branch)) ? Number(body.branch) : null
-    const text = String(body.q ?? '').trim().slice(0, 60)
-    // no branch picked = every record, as the ERP's own lists count (a branch picked = just that one)
-    const ids = branch ? [branch] : []
-    const inBr = (col: string) => (branch ? `${col} = ?` : '1=1')
-    // this month (IST), as the ERP's cards count
-    const now = new Date(Date.now() + 330 * 60000)
-    const monthStart = `${now.toISOString().slice(0, 7)}-01`
+    const okBr = (ids: number[]) => ids.filter((x) => brs.some((b) => b.id === x))
+    const report = body.report_id ? await loadReport(body.report_id) : null
+    if (body.report_id && !report) return fail('This report doesn’t exist any more.', 404)
+    const o: Opts = {
+      ...(report ? reportOpts(report) : {}),
+      from: day(body.from),
+      to: day(body.to),
+      branches: okBr(nums(body.branches ?? body.branch)),
+      exclude: okBr(nums(body.exclude)),
+      status: typeof body.status === 'string' && body.status ? body.status : report ? reportOpts(report).status : undefined,
+      type: typeof body.type === 'string' ? body.type : undefined,
+      lead: typeof body.lead === 'string' ? body.lead : undefined,
+      course: typeof body.course === 'string' ? body.course : undefined,
+      q: String(body.q ?? '').trim().slice(0, 60) || undefined,
+    }
+    // a default report's own branches still apply on top of the page's
+    if (report?.filter) {
+      const ro = reportOpts(report)
+      if (ro.branches?.length) o.branches = o.branches?.length ? o.branches.filter((b) => ro.branches!.includes(b)) : ro.branches
+      if (ro.exclude?.length) o.exclude = [...new Set([...(o.exclude ?? []), ...ro.exclude])]
+    }
+    // the cards: this month, with the page's branches only
+    const brOnly: Opts = { branches: o.branches, exclude: o.exclude }
+    const monthStart = monthStartIst()
+    const [ew, ep] = enqWhere(brOnly)
+    const admW: string[] = [`e.is_delete ${ND}`, `DATE(${IST('e.created_date')}) >= ?`]
+    const admP: unknown[] = [monthStart]
+    if (o.branches?.length) (admW.push(`e.franchise_master_id IN (${o.branches.map(() => '?').join(',')})`), admP.push(...o.branches))
+    if (o.exclude?.length) (admW.push(`COALESCE(e.franchise_master_id, 0) NOT IN (${o.exclude.map(() => '?').join(',')})`), admP.push(...o.exclude))
+    const admissions = q<{ n: number }>(`SELECT COUNT(DISTINCT e.student_master_id) AS n FROM enroll_master_dashboard e WHERE ${admW.join(' AND ')}`, admP)
 
     if (body.action === 'enquiries') {
-      // the ERP's Enquiry list: enquiries not converted yet (converted ones are students); deleted ones never
+      if (report && report.kind !== 'enquiries') return fail('That report is a student report.')
       const dt = IST('COALESCE(s.enquired_on, s.created_date)')
-      const w: string[] = [`s.is_delete ${ND}`, `COALESCE(s.enquiry_status_name,'') <> 'Converted'`, inBr('s.enquiry_franchise_master_id')]
-      const p: unknown[] = [...ids]
-      if (from) (w.push(`DATE(${dt}) >= ?`), p.push(from))
-      if (to) (w.push(`DATE(${dt}) <= ?`), p.push(to))
-      if (text) (w.push('(s.student_name LIKE ? OR s.phone LIKE ? OR s.whatsapp LIKE ? OR s.alternate_no LIKE ?)'), p.push(`%${text}%`, `%${text}%`, `%${text}%`, `%${text}%`))
-      if (body.status) (w.push('s.enquiry_status_name = ?'), p.push(body.status))
-      if (body.type) (w.push('s.enquiry_type = ?'), p.push(body.type))
-      if (body.lead) (w.push('s.enquiry_lead = ?'), p.push(body.lead))
-      const base = `FROM student_master_dashboard s WHERE ${w.join(' AND ')}`
-      const [rows, tot, month] = await Promise.all([
+      const [w, p] = enqWhere(o)
+      const [rows, tot, mEnq, mAdm] = await Promise.all([
         q(
           `SELECT s.student_master_id AS id, s.student_name AS name, s.phone, s.whatsapp, s.alternate_no, s.email,
                   ${dt} AS enquired_at, s.enquiry_course_full_names AS course, s.enquiry_course_names AS course_short,
@@ -114,60 +318,42 @@ Deno.serve(async (req) => {
                   ${IST('s.last_enquiry_followup_called_date')} AS last_followup_at, s.last_enquiry_followup_comment AS last_comment,
                   s.last_enquiry_followup_called_by_name AS last_followup_by, s.last_enquiry_followup_expected_date AS expected_on,
                   s.last_enquiry_followup_next_call_date AS next_call
-             ${base} ORDER BY ${dt} DESC LIMIT ? OFFSET ?`,
+             FROM student_master_dashboard s WHERE ${w} ORDER BY ${dt} DESC LIMIT ? OFFSET ?`,
           [...p, per, (page - 1) * per],
         ),
-        q<{ n: number }>(`SELECT COUNT(*) AS n ${base}`, p),
-        // cards: this month, the branch filter only
-        q<{ enquiries: number; leads: number; admissions: number }>(
-          `SELECT
-             (SELECT COUNT(*) FROM student_master_dashboard s WHERE s.is_delete ${ND} AND COALESCE(s.enquiry_status_name,'') <> 'Converted'
-                AND ${inBr('s.enquiry_franchise_master_id')} AND DATE(${dt}) >= ?) AS enquiries,
-             (SELECT COUNT(*) FROM student_master_dashboard s WHERE s.is_delete ${ND} AND ${inBr('s.enquiry_franchise_master_id')}
-                AND DATE(${dt}) >= ?) AS all_enquiries,
-             (SELECT COUNT(DISTINCT e.student_master_id) FROM enroll_master_dashboard e WHERE e.is_delete ${ND}
-                AND ${inBr('e.franchise_master_id')} AND DATE(${IST('e.created_date')}) >= ?) AS admissions`,
-          [...ids, monthStart, ...ids, monthStart, ...ids, monthStart],
-        ),
+        q<{ n: number }>(`SELECT COUNT(*) AS n FROM student_master_dashboard s WHERE ${w}`, p),
+        q<{ n: number }>(`SELECT COUNT(*) AS n FROM student_master_dashboard s WHERE ${ew} AND DATE(${dt}) >= ?`, [...ep, monthStart]),
+        admissions,
       ])
-      return json({ rows, total: Number(tot[0]?.n ?? 0), month: month[0] ?? null })
+      return json({ rows, total: Number(tot[0]?.n ?? 0), month: { enquiries: Number(mEnq[0]?.n ?? 0), admissions: Number(mAdm[0]?.n ?? 0) } })
     }
 
     if (body.action === 'students') {
-      // the ERP's Student list: one row per converted student (as the ERP counts them); deleted ones never
+      if (report && report.kind !== 'students') return fail('That report is an enquiry report.')
       const dt = IST('s.date_of_joining')
-      const w: string[] = [`s.is_delete ${ND}`, `s.enquiry_status_name = 'Converted'`, branch ? 'FIND_IN_SET(?, s.franchise_master_ids)' : '1=1']
-      const p: unknown[] = [...ids]
-      if (from) (w.push(`DATE(${dt}) >= ?`), p.push(from))
-      if (to) (w.push(`DATE(${dt}) <= ?`), p.push(to))
-      if (text) (w.push('(s.student_name LIKE ? OR s.phone LIKE ? OR s.whatsapp LIKE ? OR s.alternate_no LIKE ?)'), p.push(`%${text}%`, `%${text}%`, `%${text}%`, `%${text}%`))
-      if (body.course) (w.push('FIND_IN_SET(?, s.course_master_ids)'), p.push(String(Number(body.course))))
-      if (body.status === 'due') w.push('s.balance >= 1')
-      if (body.status === 'paid') w.push('COALESCE(s.balance, 0) < 1')
-      const base = `FROM student_master_dashboard s WHERE ${w.join(' AND ')}`
-      const [rows, tot, sums, month] = await Promise.all([
+      const [w, p] = stuWhere(o)
+      const [rows, tot, sums, mAdm] = await Promise.all([
         q(
           `SELECT s.student_master_id AS id, s.student_name AS name, s.phone, s.whatsapp, s.alternate_no, s.email,
                   ${dt} AS joined_at, s.course_full_names AS course, s.course_names AS course_short, s.franchise_names AS branch,
                   s.total_payable, s.total_paid, s.balance, ${IST('s.last_receipt_paid_on')} AS last_paid_at, s.last_receipt_paid_amount AS last_paid_amount,
                   ${IST('s.last_present_on')} AS last_present_at
-             ${base} ORDER BY s.date_of_joining IS NULL, ${dt} DESC, s.student_master_id DESC LIMIT ? OFFSET ?`,
+             FROM student_master_dashboard s WHERE ${w} ORDER BY s.date_of_joining IS NULL, ${dt} DESC, s.student_master_id DESC LIMIT ? OFFSET ?`,
           [...p, per, (page - 1) * per],
         ),
-        q<{ n: number }>(`SELECT COUNT(*) AS n ${base}`, p),
-        q<{ payable: number; paid: number; balance: number }>(`SELECT COALESCE(SUM(s.total_payable),0) AS payable, COALESCE(SUM(s.total_paid),0) AS paid, COALESCE(SUM(GREATEST(s.balance,0)),0) AS balance ${base}`, p),
-        q<{ admissions: number }>(
-          `SELECT COUNT(DISTINCT e.student_master_id) AS admissions FROM enroll_master_dashboard e WHERE e.is_delete ${ND}
-              AND ${inBr('e.franchise_master_id')} AND DATE(${IST('e.created_date')}) >= ?`,
-          [...ids, monthStart],
+        q<{ n: number }>(`SELECT COUNT(*) AS n FROM student_master_dashboard s WHERE ${w}`, p),
+        q<{ payable: number; paid: number; balance: number }>(
+          `SELECT COALESCE(SUM(s.total_payable),0) AS payable, COALESCE(SUM(s.total_paid),0) AS paid, COALESCE(SUM(GREATEST(s.balance,0)),0) AS balance FROM student_master_dashboard s WHERE ${w}`,
+          p,
         ),
+        admissions,
       ])
-      return json({ rows, total: Number(tot[0]?.n ?? 0), sums: sums[0] ?? null, month: month[0] ?? null })
+      return json({ rows, total: Number(tot[0]?.n ?? 0), sums: sums[0] ?? null, month: { admissions: Number(mAdm[0]?.n ?? 0) } })
     }
     return fail('Unknown action')
   } catch (e) {
     const m = (e as Error).message ?? String(e)
-    return fail(/access denied/i.test(m) ? 'The ERP database refused the login (check PRIDE_ERP_DB_PASS).' : `ERP database: ${m}`, 502)
+    return fail(/access denied/i.test(m) ? 'The ERP database refused the login (check the ERP password).' : `ERP database: ${m}`, 502)
   } finally {
     await db?.end().catch(() => {})
   }
