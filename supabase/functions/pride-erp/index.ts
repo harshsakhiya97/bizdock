@@ -4,10 +4,11 @@
 //   POST { tenant_id, action: 'meta' }  → { branches, statuses, types, courses }
 //   POST { tenant_id, action: 'enquiries' | 'students', from, to, branches[], exclude[], status, type, lead, course, q, report_id, page, per }
 //        → { rows, total, month, sums }
-//   POST { tenant_id, action: 'report_count', report_id }  → { total }
+//   POST { tenant_id, action: 'report_count', report_id }  → { total, parts, tags }
 //   POST { tenant_id, action: 'start_report', workflow_id } → { started }   (workflow "From a report": a run per person, no lead)
 //   POST { tenant_id, action: 'sync_reports' } + x-cron-secret (every 15 min): new people in a report start, people who left stop
-// Reports (public.erp_reports) keep only a name and the ERP ids ticked, or a filter (the default reports).
+// Reports (public.erp_reports) keep only a name and the ERP ids ticked, or a filter (the default reports),
+// plus lead tags: BizDock leads with one of those tags (imported / pasted lists) are in the report too.
 // Who may: a member whose Leads visibility isn't "none" (public.erp_can); starting a workflow: workflows edit. Pride workspace only.
 // Password: Supabase Vault 'pride_erp_db_pass' (read via public.erp_db_pass, service role only). Times in the ERP are UTC; shown in IST.
 import { createClient } from 'npm:@supabase/supabase-js@2.49.4'
@@ -56,7 +57,7 @@ type Opts = {
   ids?: number[] | null
 }
 type Body = Record<string, unknown> & { tenant_id?: string; action?: string }
-type Report = { id: string; tenant_id: string; name: string; kind: Kind; filter: Record<string, unknown> | null; erp_ids: number[] }
+type Report = { id: string; tenant_id: string; name: string; kind: Kind; filter: Record<string, unknown> | null; erp_ids: number[]; lead_tags: string[] | null }
 
 const monthStartIst = () => `${new Date(Date.now() + 330 * 60000).toISOString().slice(0, 7)}-01`
 
@@ -156,7 +157,7 @@ Deno.serve(async (req) => {
 
   const loadReport = async (id: unknown): Promise<Report | null> => {
     if (!id) return null
-    const { data } = await admin.from('erp_reports').select('id, tenant_id, name, kind, filter, erp_ids').eq('id', String(id)).eq('tenant_id', PRIDE_TENANT).is('archived_at', null).maybeSingle()
+    const { data } = await admin.from('erp_reports').select('id, tenant_id, name, kind, filter, erp_ids, lead_tags').eq('id', String(id)).eq('tenant_id', PRIDE_TENANT).is('archived_at', null).maybeSingle()
     return (data as Report | null) ?? null
   }
 
@@ -200,6 +201,20 @@ Deno.serve(async (req) => {
         p,
       )
     }
+    /** BizDock leads with a tag linked to the report (an imported / pasted list), as report people */
+    const tagLeads = async (r: Report): Promise<Record<string, unknown>[]> => {
+      if (!r.lead_tags?.length) return []
+      const out: Record<string, unknown>[] = []
+      for (let from = 0; from < MAX_MEMBERS; from += 1000) {
+        const { data, error } = await admin.from('leads').select('id, first_name, last_name, phone, whatsapp, email, city, tags')
+          .eq('tenant_id', r.tenant_id).eq('is_archived', false).overlaps('tags', r.lead_tags).order('created_at').range(from, from + 999)
+        if (error) throw new Error(error.message)
+        for (const l of data ?? [])
+          out.push({ erp_id: `lead:${l.id}`, name: [l.first_name, l.last_name].filter(Boolean).join(' '), phone: l.whatsapp || l.phone, email: l.email, status: (l.tags ?? []).filter((t: string) => r.lead_tags!.includes(t)).join(', ') })
+        if ((data ?? []).length < 1000) break
+      }
+      return out
+    }
     const clean = (v: unknown) => String(v ?? '').split(/<br\s*\/?>/i).map((x) => x.trim()).filter(Boolean).join(', ')
     /** a run's payload: the person's details become the message variables (name, first_name, phone…) */
     const payloadOf = (m: Record<string, unknown>, r: Report) => {
@@ -223,7 +238,11 @@ Deno.serve(async (req) => {
       const trig = ((wf.nodes as { id: string; data?: Record<string, unknown> }[]) ?? []).find((n) => n.id === 'trigger')?.data ?? {}
       const r = await loadReport(trig.report_id)
       if (!r) return { started: 0, stopped: 0, error: 'Pick the report on the trigger box first.' }
-      const people = (await members(r)).filter((m) => String(m.phone ?? '').replace(/\D/g, '').length >= 10)
+      const last10 = (m: Record<string, unknown>) => String(m.phone ?? '').replace(/\D/g, '').slice(-10)
+      const erpPeople = (await members(r)).filter((m) => last10(m).length >= 10)
+      // tagged leads too, once: a number already in the ERP list isn't messaged twice
+      const phones = new Set(erpPeople.map(last10))
+      const people = [...erpPeople, ...(await tagLeads(r)).filter((m) => last10(m).length >= 10 && !phones.has(last10(m)) && (phones.add(last10(m)), true))]
       const want = new Map(people.map((m) => [String(m.erp_id), m]))
       const { data: had } = await admin.from('workflow_runs').select('id, status, payload').eq('workflow_id', wf.id).eq('is_test', false)
       const seen = new Set((had ?? []).map((x) => String((x.payload as Record<string, unknown> | null)?.erp_id ?? '')))
@@ -262,34 +281,18 @@ Deno.serve(async (req) => {
     if (body.action === 'report_count') {
       const r = await loadReport(body.report_id)
       if (!r) return fail('This report doesn’t exist any more.', 404)
-      // per list and per branch (for the hover breakdown)
+      // Students / Enquiries from the ERP, then the leads that came in with a linked tag (per tag)
       const count = async (k: 'students' | 'enquiries') => {
         const [w, p] = k === 'enquiries' ? enqWhere(reportOpts(r)) : stuWhere(reportOpts(r))
-        // one branch per person: the enquiry's branch, else the first of the student's branches
-        const first = "SUBSTRING_INDEX(s.franchise_names, '<br>', 1)"
-        const col = k === 'enquiries' ? `COALESCE(NULLIF(s.enquiry_franchise_name, ''), ${first})` : first
-        return q<{ branch: string | null; n: number }>(`SELECT ${col} AS branch, COUNT(*) AS n FROM student_master_dashboard s WHERE ${w} GROUP BY ${col}`, p)
+        return Number((await q<{ n: number }>(`SELECT COUNT(*) AS n FROM student_master_dashboard s WHERE ${w}`, p))[0]?.n ?? 0)
       }
-      // the ERP shows short names (CL, AO, VPW): the branch's full name
-      const names = new Map(
-        (await q<{ s: string; n: string }>(`SELECT short_name AS s, COALESCE(NULLIF(branch_name,''), short_name) AS n FROM franchise_master WHERE is_delete ${ND}`)).map((x) => [String(x.s ?? '').trim(), String(x.n).trim()]),
-      )
       const kinds: ('students' | 'enquiries')[] = r.kind === 'all' ? ['students', 'enquiries'] : [r.kind]
       const parts: { label: string; n: number }[] = []
-      const byBranch = new Map<string, number>()
-      for (const k of kinds) {
-        const rows = await count(k)
-        parts.push({ label: k === 'students' ? 'Students' : 'Enquiries', n: rows.reduce((t, x) => t + Number(x.n), 0) })
-        for (const x of rows) {
-          const short = clean(x.branch)
-          const name = names.get(short) ?? (short || 'No branch')
-          byBranch.set(name, (byBranch.get(name) ?? 0) + Number(x.n))
-        }
-      }
-      // a student was an enquiry once, but the lists never overlap (converted vs not), so the two add up
-      const total = parts.reduce((t, x) => t + x.n, 0)
-      const branches = [...byBranch.entries()].map(([label, n]) => ({ label, n })).sort((a, b) => b.n - a.n)
-      return json({ total, kind: r.kind, parts, branches })
+      for (const k of kinds) parts.push({ label: k === 'students' ? 'Students' : 'Enquiries', n: await count(k) })
+      const lc = r.lead_tags?.length ? ((await admin.rpc('erp_report_lead_counts', { p_id: r.id })).data as { total: number; tags: { label: string; n: number }[] } | null) : null
+      // students and enquiries never overlap (converted vs not); tagged leads counted once each
+      const total = parts.reduce((t, x) => t + x.n, 0) + Number(lc?.total ?? 0)
+      return json({ total, kind: r.kind, parts, tags: lc?.tags ?? [], lead_tags: r.lead_tags ?? [] })
     }
 
     if (body.action === 'start_report') {
