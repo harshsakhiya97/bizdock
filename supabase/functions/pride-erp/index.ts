@@ -253,13 +253,27 @@ Deno.serve(async (req) => {
     if (body.action === 'report_count') {
       const r = await loadReport(body.report_id)
       if (!r) return fail('This report doesn’t exist any more.', 404)
+      // per list and per branch (for the hover breakdown)
       const count = async (k: 'students' | 'enquiries') => {
         const [w, p] = k === 'enquiries' ? enqWhere(reportOpts(r)) : stuWhere(reportOpts(r))
-        return Number((await q<{ n: number }>(`SELECT COUNT(*) AS n FROM student_master_dashboard s WHERE ${w}`, p))[0]?.n ?? 0)
+        const col = k === 'enquiries' ? 's.enquiry_franchise_name' : 's.franchise_names'
+        return q<{ branch: string | null; n: number }>(`SELECT ${col} AS branch, COUNT(*) AS n FROM student_master_dashboard s WHERE ${w} GROUP BY ${col}`, p)
+      }
+      const kinds: ('students' | 'enquiries')[] = r.kind === 'all' ? ['students', 'enquiries'] : [r.kind]
+      const parts: { label: string; n: number }[] = []
+      const byBranch = new Map<string, number>()
+      for (const k of kinds) {
+        const rows = await count(k)
+        parts.push({ label: k === 'students' ? 'Students' : 'Enquiries', n: rows.reduce((t, x) => t + Number(x.n), 0) })
+        for (const x of rows) {
+          const name = clean(x.branch) || 'No branch'
+          byBranch.set(name, (byBranch.get(name) ?? 0) + Number(x.n))
+        }
       }
       // a student was an enquiry once, but the lists never overlap (converted vs not), so the two add up
-      const total = r.kind === 'all' ? (await count('students')) + (await count('enquiries')) : await count(r.kind)
-      return json({ total, kind: r.kind })
+      const total = parts.reduce((t, x) => t + x.n, 0)
+      const branches = [...byBranch.entries()].map(([label, n]) => ({ label, n })).sort((a, b) => b.n - a.n)
+      return json({ total, kind: r.kind, parts, branches })
     }
 
     if (body.action === 'start_report') {
