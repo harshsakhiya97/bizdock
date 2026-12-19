@@ -256,9 +256,15 @@ Deno.serve(async (req) => {
       // per list and per branch (for the hover breakdown)
       const count = async (k: 'students' | 'enquiries') => {
         const [w, p] = k === 'enquiries' ? enqWhere(reportOpts(r)) : stuWhere(reportOpts(r))
-        const col = k === 'enquiries' ? 's.enquiry_franchise_name' : 's.franchise_names'
+        // one branch per person: the enquiry's branch, else the first of the student's branches
+        const first = "SUBSTRING_INDEX(s.franchise_names, '<br>', 1)"
+        const col = k === 'enquiries' ? `COALESCE(NULLIF(s.enquiry_franchise_name, ''), ${first})` : first
         return q<{ branch: string | null; n: number }>(`SELECT ${col} AS branch, COUNT(*) AS n FROM student_master_dashboard s WHERE ${w} GROUP BY ${col}`, p)
       }
+      // the ERP shows short names (CL, AO, VPW): the branch's full name
+      const names = new Map(
+        (await q<{ s: string; n: string }>(`SELECT short_name AS s, COALESCE(NULLIF(branch_name,''), short_name) AS n FROM franchise_master WHERE is_delete ${ND}`)).map((x) => [String(x.s ?? '').trim(), String(x.n).trim()]),
+      )
       const kinds: ('students' | 'enquiries')[] = r.kind === 'all' ? ['students', 'enquiries'] : [r.kind]
       const parts: { label: string; n: number }[] = []
       const byBranch = new Map<string, number>()
@@ -266,7 +272,8 @@ Deno.serve(async (req) => {
         const rows = await count(k)
         parts.push({ label: k === 'students' ? 'Students' : 'Enquiries', n: rows.reduce((t, x) => t + Number(x.n), 0) })
         for (const x of rows) {
-          const name = clean(x.branch) || 'No branch'
+          const short = clean(x.branch)
+          const name = names.get(short) ?? (short || 'No branch')
           byBranch.set(name, (byBranch.get(name) ?? 0) + Number(x.n))
         }
       }
