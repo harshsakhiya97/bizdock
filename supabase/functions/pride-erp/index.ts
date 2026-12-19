@@ -65,8 +65,17 @@ function enqWhere(o: Opts): [string, unknown[]] {
   const dt = IST('COALESCE(s.enquired_on, s.created_date)')
   const w: string[] = [`s.is_delete ${ND}`, `COALESCE(s.enquiry_status_name,'') <> 'Converted'`]
   const p: unknown[] = []
-  if (o.branches?.length) (w.push(`s.enquiry_franchise_master_id IN (${o.branches.map(() => '?').join(',')})`), p.push(...o.branches))
-  if (o.exclude?.length) (w.push(`COALESCE(s.enquiry_franchise_master_id, 0) NOT IN (${o.exclude.map(() => '?').join(',')})`), p.push(...o.exclude))
+  // an enquiry's branch; when the ERP left it empty, the person's own branches
+  if (o.branches?.length)
+    (w.push(
+      `(s.enquiry_franchise_master_id IN (${o.branches.map(() => '?').join(',')}) OR (s.enquiry_franchise_master_id IS NULL AND (${o.branches.map(() => 'FIND_IN_SET(?, s.franchise_master_ids)').join(' OR ')})))`,
+    ),
+      p.push(...o.branches, ...o.branches.map(String)))
+  if (o.exclude?.length)
+    (w.push(
+      `(COALESCE(s.enquiry_franchise_master_id, 0) NOT IN (${o.exclude.map(() => '?').join(',')}) AND (s.enquiry_franchise_master_id IS NOT NULL OR (${o.exclude.map(() => "NOT FIND_IN_SET(?, COALESCE(s.franchise_master_ids, ''))").join(' AND ')})))`,
+    ),
+      p.push(...o.exclude, ...o.exclude.map(String)))
   if (o.from) (w.push(`DATE(${dt}) >= ?`), p.push(o.from))
   if (o.to) (w.push(`DATE(${dt}) <= ?`), p.push(o.to))
   if (o.this_month) (w.push(`DATE(${dt}) >= ?`), p.push(monthStartIst()))
