@@ -5,7 +5,7 @@
 //   POST { tenant_id, action: 'enquiries' | 'students', from, to, branch, status, q, page, per }
 //                                                           → { rows, total, counts }
 // Who may: a member of the workspace whose Leads visibility isn't "none" (public.erp_can), Pride workspace only.
-// Secret: PRIDE_ERP_DB_PASS (the read-only MySQL user's password). Times in the ERP are UTC; shown in IST.
+// Password: Supabase Vault 'pride_erp_db_pass' (read via public.erp_db_pass, service role only). Times in the ERP are UTC; shown in IST.
 import { createClient } from 'npm:@supabase/supabase-js@2.49.4'
 import mysql from 'npm:mysql2@3.11.3/promise'
 
@@ -40,12 +40,19 @@ Deno.serve(async (req) => {
   const asCaller = createClient(Deno.env.get('SUPABASE_URL')!, Deno.env.get('SUPABASE_ANON_KEY')!, {
     global: { headers: { Authorization: req.headers.get('Authorization') ?? '' } },
   })
-  const { data: me } = await asCaller.auth.getUser()
-  if (!me.user) return fail('Please log in again.', 401)
-  const { data: ok } = await asCaller.rpc('erp_can', { p_tenant: body.tenant_id })
-  if (!ok) return fail('Your access doesn’t include leads.', 403)
-  const password = Deno.env.get('PRIDE_ERP_DB_PASS')
-  if (!password) return fail('The ERP database password isn’t set yet (secret PRIDE_ERP_DB_PASS).', 500)
+  const admin = createClient(Deno.env.get('SUPABASE_URL')!, Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!, { auth: { persistSession: false } })
+  // the cron secret lets BizDock's own checks call it (x-cron-secret); everyone else needs a login with Leads access
+  const cron = req.headers.get('x-cron-secret')
+  const byCron = !!cron && (await admin.rpc('workflow_cron_secret')).data === cron
+  if (!byCron) {
+    const { data: me } = await asCaller.auth.getUser()
+    if (!me.user) return fail('Please log in again.', 401)
+    const { data: ok } = await asCaller.rpc('erp_can', { p_tenant: body.tenant_id })
+    if (!ok) return fail('Your access doesn’t include leads.', 403)
+  }
+  // the read-only MySQL user's password: Supabase Vault (secret 'pride_erp_db_pass'), or the PRIDE_ERP_DB_PASS secret
+  const password = Deno.env.get('PRIDE_ERP_DB_PASS') || ((await admin.rpc('erp_db_pass')).data as string | null)
+  if (!password) return fail('The ERP database password isn’t set yet (Vault secret pride_erp_db_pass).', 500)
 
   let db: Awaited<ReturnType<typeof mysql.createConnection>> | null = null
   try {
@@ -95,7 +102,7 @@ Deno.serve(async (req) => {
         q(
           `SELECT s.student_master_id AS id, s.student_name AS name, s.phone, s.whatsapp, s.email,
                   ${dt} AS enquired_at, s.enquiry_course_full_names AS course, s.enquiry_course_names AS course_short,
-                  s.enquiry_source AS source, s.enquiry_lead AS lead, s.enquiry_type AS type, s.enquiry_status_name AS status,
+                  s.enquiry_source AS source, s.enquiry_lead, s.enquiry_type, s.enquiry_status_name AS status,
                   s.enquiry_taken_by_name AS taken_by, s.enquiry_franchise_name AS branch, s.enquiry_net_amount AS amount,
                   ${IST('s.last_enquiry_followup_called_date')} AS last_followup_at, s.last_enquiry_followup_comment AS last_comment,
                   s.last_enquiry_followup_called_by_name AS last_followup_by, s.last_enquiry_followup_next_call_date AS next_call
