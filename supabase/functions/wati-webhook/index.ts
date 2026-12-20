@@ -84,7 +84,8 @@ const fromHellorix = (b: Row): Row | null => {
   const kind = String(b.event).replace(/^whatsapp\.message\./, '')
   const d = (b.data ?? {}) as Row
   const waId = String(d.to ?? '')
-  const base = { waId, id: String(d.send_id ?? ''), whatsappMessageId: String(d.message_id ?? '') }
+  // a campaign sent in bulk keeps our recipient id as each number's reference (send_id is shared by the whole send)
+  const base = { waId, id: String(d.send_id ?? ''), whatsappMessageId: String(d.message_id ?? ''), localMessageId: String(d.reference ?? '') }
   const at = (v: unknown) => String(v ?? b.occurred_at ?? '')
   if (kind === 'sent') return { ...base, eventType: 'templateMessageSent', timestamp: at(d.sent_at) }
   if (kind === 'delivered') return { ...base, eventType: 'sentMessageDELIVERED', timestamp: at(d.delivered_at) }

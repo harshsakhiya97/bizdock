@@ -13,6 +13,17 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.92',
+    date: '2026-12-20',
+    title: 'Bulk WhatsApp sends in bulk, and campaigns of different workspaces go side by side',
+    improved: [
+      'Bulk WhatsApp: HelloRix sends up to 500 numbers in one call and WATI up to 200 (sendTemplateMessages), each number with its own values; Interakt (no bulk API) sends 5 at a time. Before, every campaign went one number a second.',
+      'Bulk WhatsApp: due campaigns of different workspaces are sent side by side (up to 4), so one big campaign no longer holds up the others.',
+      'wa-campaign: a test send (action test) to a few numbers through the same path, writing nothing in any workspace.',
+      'WhatsApp webhook: HelloRix delivered / read updates of a bulk send find each number by its reference. Interakt template looked up once per campaign, not per number.',
+    ],
+  },
+  {
     version: '0.91',
     date: '2026-12-18',
     title: 'Callyzer: faster lead matching, past calls a week at a time',

@@ -1,47 +1,76 @@
 // wa-campaign: sends WhatsApp campaigns (WhatsApp → Campaign).
 //
-//   POST { action: 'cron' } + header x-cron-secret   → sends the due campaigns, about 1 message a second
+//   POST { action: 'cron' } + header x-cron-secret   → sends the due campaigns
 //     (called by pg_cron every minute while one is due, and straight away when a send-now campaign is made;
 //      the secret is the workflow runner's: public.workflow_cron_secret())
+//   POST { action: 'test', tenant_id, account_id?, template, language?, numbers: [..], params? } + x-cron-secret
+//     → sends one template to a few numbers through the same bulk path, and writes NOTHING (no campaign, no log,
+//       no lead message): only for checking a provider; answers what the provider said
 //   POST { action: 'backfill', tenant_id, after } + x-cron-secret → past sends still "sent": their status from WATI's
 //     getMessages (matched by template and time); ~45 s a call, answers { next } (the last number done: send it as after) while numbers are left
 //
+// How each provider sends:
+//   HelloRix → in bulk: up to 500 numbers in one call, each with its own values; HelloRix sends them and reports each
+//              number by webhook (our recipient id goes as its reference, and is kept as the log's wati_id)
+//   WATI     → in bulk: up to 200 numbers in one call (sendTemplateMessages); its webhooks find the log by the number
+//   Interakt → no bulk API: 5 sends side by side, about 5 a second
+// Due campaigns of different workspaces go side by side (up to 4 at once), so one big campaign doesn't hold up the rest.
 // Each call runs up to ~50 seconds; a campaign is locked for 90 seconds while it is being sent, and the next
 // call carries on with its numbers still queued. Every message is kept in whatsapp_logs (source 'campaign'),
-// so delivered / read / replies come from the WATI webhook; a lead's copy goes on its WhatsApp tab.
+// so delivered / read / replies come from the webhook; a lead's copy goes on its WhatsApp tab.
 import { createClient, type SupabaseClient } from 'npm:@supabase/supabase-js@2.49.4'
 import { interaktSend } from '../_shared/interakt.ts'
 import { waAccount } from '../_shared/wa_account.ts'
-import { hellorixSend } from '../_shared/hellorix_wa.ts'
+import { hellorix, hellorixList, hellorixSend } from '../_shared/hellorix_wa.ts'
 
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } })
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 const RUN_MS = 50_000
 const GAP_MS = 1_000
+/** campaigns sent side by side in one call */
+const PARALLEL_CAMPAIGNS = 4
+/** numbers in one bulk call */
+const HELLORIX_CHUNK = 500
+const WATI_CHUNK = 200
+/** Interakt: sends side by side (each at most one a second) */
+const INTERAKT_WORKERS = 5
 
 type Campaign = { id: string; tenant_id: string; account_id: string | null; name: string; template: string; template_language?: string | null; template_body: string | null; status: string }
 type Recipient = { id: string; phone: string; lead_id: string | null; params: Record<string, string> }
+/** one number's result in a bulk send */
+type Result = { ok: boolean; id?: string | null; text?: string; error?: string }
 
 Deno.serve(async (req) => {
   if (req.method !== 'POST') return json({ error: 'Use POST' }, 405)
   const admin = createClient(Deno.env.get('SUPABASE_URL')!, Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!, { auth: { persistSession: false } })
   const { data: secret } = await admin.rpc('workflow_cron_secret')
   if (!secret || req.headers.get('x-cron-secret') !== secret) return json({ error: 'Not allowed' }, 401)
-
   const body = (await req.json().catch(() => ({}))) as Record<string, unknown>
   // one-off: the status of past sends from WATI (their delivered / read webhooks were missed)
   if (body.action === 'backfill') return json(await backfill(admin, String(body.tenant_id), String(body.after ?? '')))
+  if (body.action === 'test') return json(await testSend(admin, body))
 
   const started = Date.now()
   let sent = 0
   const done: string[] = []
   while (Date.now() - started < RUN_MS - GAP_MS) {
-    const { data: claimed, error } = await admin.rpc('wa_campaign_claim')
-    if (error) return json({ error: error.message }, 500)
-    const c = (claimed as Campaign[] | null)?.[0]
-    if (!c) break
-    sent += await sendCampaign(admin, c, started)
-    done.push(c.id)
+    // the due campaigns, oldest first: each claim locks one, so the next claim gets the next one
+    const batch: Campaign[] = []
+    for (let i = 0; i < PARALLEL_CAMPAIGNS; i++) {
+      const { data: claimed, error } = await admin.rpc('wa_campaign_claim')
+      if (error) return json({ error: error.message, campaigns: done.length, sent }, 500)
+      const c = (claimed as Campaign[] | null)?.[0]
+      if (!c) break
+      batch.push(c)
+    }
+    if (!batch.length) break
+    const counts = await Promise.all(batch.map((c) => sendCampaign(admin, c, started).catch(async (e) => {
+      console.error('campaign', c.id, (e as Error).message)
+      await admin.from('wa_campaigns').update({ locked_until: null }).eq('id', c.id)
+      return 0
+    })))
+    sent += counts.reduce((a, b) => a + b, 0)
+    done.push(...batch.map((c) => c.id))
   }
   return json({ ok: true, campaigns: done.length, sent })
 })
@@ -58,36 +87,254 @@ async function sendCampaign(admin: SupabaseClient, c: Campaign, started: number)
     return 0
   }
   const broadcast = `bizdock_${c.name}`.replace(/[^a-zA-Z0-9_]+/g, '_').slice(0, 60)
+  const size = wati.hellorix ? HELLORIX_CHUNK : wati.interakt ? INTERAKT_WORKERS * 10 : WATI_CHUNK
+  const timeLeft = () => RUN_MS - GAP_MS - (Date.now() - started)
 
-  while (Date.now() - started < RUN_MS - GAP_MS) {
-    const { data: batch } = await admin
+  while (timeLeft() > 5_000) {
+    const { data: rows } = await admin
       .from('wa_campaign_recipients')
       .select('id, phone, lead_id, params')
       .eq('campaign_id', c.id)
       .eq('status', 'queued')
       .order('id')
-      .limit(10)
-    const list = (batch ?? []) as Recipient[]
+      .limit(size)
+    const list = (rows ?? []) as Recipient[]
     if (!list.length) {
       await admin.from('wa_campaigns').update({ status: 'done', finished_at: new Date().toISOString(), locked_until: null }).eq('id', c.id).eq('status', 'sending')
       return n
     }
-    // cancelled meanwhile?
+    // cancelled (or held) meanwhile?
     const { data: now } = await admin.from('wa_campaigns').select('status').eq('id', c.id).maybeSingle()
     if (now?.status !== 'sending') return n
+    // keep the lock while this part goes out
+    await admin.from('wa_campaigns').update({ locked_until: new Date(Date.now() + 90_000).toISOString() }).eq('id', c.id)
 
-    for (const r of list) {
-      if (Date.now() - started >= RUN_MS - GAP_MS) break
-      const t0 = Date.now()
-      await sendOne(admin, wati, c, r, broadcast)
-      n++
-      const wait = GAP_MS - (Date.now() - t0)
-      if (wait > 0) await sleep(wait)
+    if (wati.interakt) {
+      // no bulk API: a few at a time, each worker at most one a second
+      let next = 0
+      const worker = async () => {
+        while (next < list.length && timeLeft() > 2_000) {
+          const r = list[next++]
+          const t0 = Date.now()
+          await sendOne(admin, wati, c, r, broadcast)
+          n++
+          const wait = GAP_MS - (Date.now() - t0)
+          if (wait > 0) await sleep(wait)
+        }
+      }
+      await Promise.all(Array.from({ length: INTERAKT_WORKERS }, worker))
+      continue
     }
+
+    let results: Result[]
+    if (wati.hellorix) {
+      results = await bulkHellorix(wati.hellorix, c.template, c.template_language ?? undefined, list, `campaign:${c.id}`, `${c.id}:${list[0].id}:${list.length}`)
+    } else {
+      const res = await bulkWati(wati, c.template, broadcast, list)
+      if (res === null) {
+        // WATI refused the bulk call itself: these numbers go one by one, as before
+        for (const r of list) {
+          if (timeLeft() < 2_000) break
+          const t0 = Date.now()
+          await sendOne(admin, wati, c, r, broadcast)
+          n++
+          const wait = GAP_MS - (Date.now() - t0)
+          if (wait > 0) await sleep(wait)
+        }
+        continue
+      }
+      results = res
+    }
+    await saveResults(admin, wati, c, list, results)
+    n += results.filter((x) => x.ok).length
   }
   // out of time: the next call carries on
   await admin.from('wa_campaigns').update({ locked_until: null }).eq('id', c.id)
   return n
+}
+
+/** the template's text with one number's values filled in */
+const fill = (body: string, values: Record<string, string>) => body.replace(/\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g, (m, k) => values[k] ?? m)
+const cleanValues = (params: Record<string, string> | null | undefined) =>
+  Object.fromEntries(Object.entries(params ?? {}).map(([k, v]) => [k, String(v ?? '').trim() || '-']))
+
+/** a bulk part's results → logs, recipients and the leads' WhatsApp tabs (a few calls, not one per number) */
+async function saveResults(admin: SupabaseClient, wati: Wati, c: Campaign, list: Recipient[], results: Result[]) {
+  const at = new Date().toISOString()
+  const logs = list.map((r, i) => {
+    const x = results[i] ?? { ok: false, error: 'No answer for this number.' }
+    const values = cleanValues(r.params)
+    return {
+      id: crypto.randomUUID(),
+      tenant_id: c.tenant_id,
+      account_id: wati.account,
+      direction: 'out',
+      phone: r.phone,
+      lead_id: r.lead_id,
+      template: c.template,
+      body: x.text || fill(String(c.template_body ?? ''), values) || null,
+      params: values,
+      source: 'campaign',
+      campaign_id: c.id,
+      status: x.ok ? 'sent' : 'failed',
+      error: x.ok ? null : (x.error ?? 'Not sent').slice(0, 300),
+      wati_id: x.ok ? (x.id ?? null) : null,
+    }
+  })
+  const { error: le } = await admin.from('whatsapp_logs').insert(logs)
+  if (le) console.error('logs', le.message)
+  const recips = list.map((r, i) => ({
+    id: r.id,
+    campaign_id: c.id,
+    tenant_id: c.tenant_id,
+    phone: r.phone,
+    status: logs[i].status,
+    error: logs[i].error,
+    log_id: le ? null : logs[i].id,
+    sent_at: at,
+  }))
+  const { error: re } = await admin.from('wa_campaign_recipients').upsert(recips, { onConflict: 'id' })
+  if (re) throw new Error(`recipients: ${re.message}`)
+  const leadRows = logs
+    .filter((l) => l.status === 'sent' && l.lead_id)
+    .map((l) => ({ tenant_id: c.tenant_id, lead_id: l.lead_id, channel: 'whatsapp', title: c.template, body: l.body, via: 'campaign' }))
+  if (leadRows.length) {
+    const { error: me } = await admin.from('lead_messages').insert(leadRows)
+    if (me) console.error('lead messages', me.message)
+  }
+}
+
+/** HelloRix: one call for many numbers, each with its own values; our recipient id goes as the reference */
+const hrxText = new Map<string, { at: number; body: string }>()
+async function bulkHellorix(cfg: Record<string, string>, template: string, language: string | undefined, list: Recipient[], campaign: string, requestId: string): Promise<Result[]> {
+  const phoneOf = (raw: string) => {
+    let p = String(raw ?? '').replace(/\D/g, '')
+    if (p.length === 10) p = `91${p}`
+    return p
+  }
+  const to = list.map((r) => {
+    const v = cleanValues(r.params)
+    const variables = Object.fromEntries(Object.entries(v).filter(([k]) => /^\d+$/.test(k)))
+    const buttons = Object.keys(v)
+      .filter((k) => /^button_\d+$/.test(k))
+      .sort((a, b) => Number(a.slice(7)) - Number(b.slice(7)))
+      .map((k) => v[k])
+      .filter((x) => x && x !== '-')
+    return {
+      phone: `+${phoneOf(r.phone)}`,
+      reference: r.id,
+      variables,
+      ...(v.header_url && v.header_url !== '-' ? { media_url: v.header_url } : {}),
+      ...(buttons.length ? { button_params: buttons } : {}),
+    }
+  })
+  const from = cfg.number_from === 'provider' ? '' : String(cfg.business_number ?? '').trim()
+  let d: Record<string, unknown>
+  try {
+    d = await hellorix(cfg, 'POST', '/whatsapp/messages', {
+      template,
+      ...(language ? { language } : {}),
+      to,
+      ...(from ? { from } : {}),
+      default_region: 'IN',
+      respect_quiet_hours: false,
+      campaign,
+      request_id: requestId,
+    })
+  } catch (e) {
+    return list.map(() => ({ ok: false, error: (e as Error).message }))
+  }
+  // the template's text once (kept 10 minutes), for the logs
+  const key = `${template}|${language ?? ''}`
+  let hit = hrxText.get(key)
+  if (!hit || Date.now() - hit.at > 600_000) {
+    let body = ''
+    try {
+      const all = await hellorixList(cfg)
+      const t = all.find((x) => x.elementName === template && (!language || x.language?.value === language)) ?? all.find((x) => x.elementName === template)
+      body = t?.body ?? ''
+    } catch {
+      body = ''
+    }
+    hit = { at: Date.now(), body }
+    hrxText.set(key, hit)
+  }
+  const recs = (d.recipients as Record<string, unknown>[] | undefined) ?? []
+  return list.map((r, i) => {
+    const x = recs.find((y) => Number(y.index) === i) ?? recs[i]
+    const reason = x?.reason ? String(x.reason) : ''
+    const bad = !d.id || /reject|fail|invalid/i.test(String(x?.status ?? '')) || !!reason
+    if (bad) return { ok: false, error: reason ? `HelloRix didn’t send it: ${reason}` : 'HelloRix didn’t send it.' }
+    return { ok: true, id: r.id, text: hit!.body ? fill(hit!.body, cleanValues(r.params)) : '' }
+  })
+}
+
+/** WATI: one call for many numbers (sendTemplateMessages); null = the call itself was refused (send one by one) */
+async function bulkWati(wati: Wati, template: string, broadcast: string, list: Recipient[]): Promise<Result[] | null> {
+  const receivers = list.map((r) => ({
+    whatsappNumber: String(r.phone ?? '').replace(/\D/g, ''),
+    customParams: Object.entries(cleanValues(r.params)).map(([name, value]) => ({ name, value })),
+  }))
+  let res: Response
+  try {
+    res = await fetch(`${wati.base}/api/v1/sendTemplateMessages`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${wati.token}`, accept: 'application/json', 'content-type': 'application/json' },
+      body: JSON.stringify({ template_name: template, broadcast_name: broadcast, receivers }),
+    })
+  } catch (e) {
+    // no answer at all: WATI may or may not have taken them, so they're not sent again (marked failed with the reason)
+    return list.map(() => ({ ok: false, error: `WATI didn’t answer: ${(e as Error).message}`.slice(0, 300) }))
+  }
+  const text = await res.text()
+  let out: Record<string, unknown> = {}
+  try {
+    out = text ? JSON.parse(text) : {}
+  } catch {
+    out = { info: text.slice(0, 300) }
+  }
+  if (res.status === 401 || res.status === 403) return list.map(() => ({ ok: false, error: 'WATI refused the access token.' }))
+  if (!res.ok || out.result === false) {
+    console.error('wati bulk refused', res.status, text.slice(0, 300))
+    return null
+  }
+  const errs = (out.errors ?? {}) as Record<string, unknown>
+  const badNums = new Set(((errs.invalidWhatsappNumbers as string[] | undefined) ?? []).map((x) => String(x).replace(/\D/g, '')))
+  const badParams = new Set(((errs.invalidCustomParameters as string[] | undefined) ?? []).map((x) => String(x).replace(/\D/g, '')))
+  return receivers.map((r) => {
+    if (badNums.has(r.whatsappNumber)) return { ok: false, error: `WATI: +${r.whatsappNumber} is not on WhatsApp.` }
+    if (badParams.has(r.whatsappNumber)) return { ok: false, error: 'WATI: this number’s template values are wrong.' }
+    return { ok: true, id: null }
+  })
+}
+
+/** a test send to a few numbers through the bulk path: nothing is written anywhere */
+async function testSend(admin: SupabaseClient, b: Record<string, unknown>) {
+  const tenant = String(b.tenant_id ?? '')
+  const template = String(b.template ?? '')
+  const numbers = ((b.numbers as unknown[]) ?? []).map((x) => String(x).replace(/\D/g, '')).filter((x) => x.length >= 10).slice(0, 5)
+  if (!tenant || !template || !numbers.length) return { error: 'tenant_id, template and numbers are needed' }
+  const wati = await connect(admin, tenant, b.account_id ? String(b.account_id) : null)
+  const params = (b.params ?? {}) as Record<string, string>
+  const list: Recipient[] = numbers.map((phone) => ({ id: crypto.randomUUID(), phone, lead_id: null, params }))
+  const vendor = wati.hellorix ? 'hellorix' : wati.interakt ? 'interakt' : 'wati'
+  if (wati.interakt) {
+    const results = await Promise.all(list.map(async (r) => {
+      try {
+        const s = await interaktSend(wati.interakt!, r.phone, template, cleanValues(params), 'bizdock_test')
+        return { ok: true, id: s.id }
+      } catch (e) {
+        return { ok: false, error: (e as Error).message }
+      }
+    }))
+    return { vendor, results }
+  }
+  if (wati.hellorix) {
+    const results = await bulkHellorix(wati.hellorix, template, b.language ? String(b.language) : undefined, list, 'bizdock_test', `test:${crypto.randomUUID()}`)
+    return { vendor, results }
+  }
+  const results = await bulkWati(wati, template, 'bizdock_test', list)
+  return { vendor, results: results ?? 'WATI refused the bulk call' }
 }
 
 type Wati = { base: string; token: string; account: string; interakt?: Record<string, string>; hellorix?: Record<string, string> }

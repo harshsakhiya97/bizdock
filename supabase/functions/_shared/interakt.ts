@@ -102,7 +102,17 @@ export async function interaktList(cfg: Cfg) {
 }
 
 /** one template by its code name (to know its language, header and variables when sending) */
+/** a template by name (kept 10 minutes in this instance, so a campaign doesn't look it up for every number) */
+const findCache = new Map<string, { at: number; t: T | null }>()
 export async function interaktFind(cfg: Cfg, name: string) {
+  const key = `${interaktKey(cfg)}|${name}`
+  const hit = findCache.get(key)
+  if (hit && hit.t && Date.now() - hit.at < 600_000) return hit.t
+  const t = await interaktFindNow(cfg, name)
+  findCache.set(key, { at: Date.now(), t })
+  return t
+}
+async function interaktFindNow(cfg: Cfg, name: string) {
   const d = await interakt(cfg, 'GET', `/v1/public/track/organization/templates?offset=0&autosubmitted_for=all&language=all&template_name=${encodeURIComponent(name)}`)
   const items = (((d.results as T)?.templates as T[]) ?? []) as T[]
   return items.find((t) => t.name === name) ?? items[0] ?? null
