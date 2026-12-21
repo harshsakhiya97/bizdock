@@ -22,10 +22,16 @@
 //   { action: 'link_check', id }                              a meeting with a pasted Zoom link: find its cloud recording on the
 //                                                             workspace's Zoom accounts (that meeting ID, that day) and attach it
 //   { action: 'rec_ai', id, copy? }                           make a recording's transcript / summary again (and copy again)
+//   { action: 'rec_play', id }                                a recording's player / download links (6 hours): BizDock Drive for
+//                                                             workspaces with the 'rec-drive-player' flag, else BizDock's storage
 //
 // Anyone with the link (no login):
 //   { action: 'watch', tenant_id, zoom_id }                    a meeting's / webinar's recording → { title, recorded_at, duration_sec, video_url, audio_url, summary, transcript }
 //                                                             (links valid 6 hours) — <app>/zoom/<meeting-id>
+//   GET ?play=<signed token>                                   the player's stream (Range requests): BizDock Drive, else Zoom while
+//                                                             the Drive copy is pending (only links made by rec_play / watch)
+// Workspace flags (tenants.extra_pages): 'rec-drive-player' = play from BizDock Drive; 'rec-no-storage' = new Zoom recordings
+// aren't copied into BizDock's storage (the AI reads the audio from Zoom / BizDock Drive).
 // Keys never reach the browser. Times are India time.
 import { createClient, type SupabaseClient } from 'npm:@supabase/supabase-js@2.49.4'
 import { platformSecret } from '../_shared/platform-secret.ts'
@@ -1017,9 +1023,14 @@ async function geminiFor(admin: SupabaseClient, tenantId: string) {
   return { id: String(conn.id), key, model: String(cfg.model || 'gemini-flash-latest') }
 }
 
-/** our stored file → Gemini's Files API (streamed), ready to use */
-async function toGemini(key: string, path: string, size: number, mime: string) {
-  if (!size) {
+type MediaSrc = { url: string; headers?: Record<string, string>; name: string }
+/** a recording file (our storage path, or Zoom / BizDock Drive when BizDock kept no copy) → Gemini's Files API (streamed), ready to use */
+async function toGemini(key: string, path: string | MediaSrc, size: number, mime: string) {
+  const media: MediaSrc =
+    typeof path === 'string'
+      ? { url: `${SUPA_URL}/storage/v1/object/${REC_BUCKET}/${path}`, headers: { Authorization: `Bearer ${SERVICE_KEY}`, apikey: SERVICE_KEY }, name: path.split('/').pop() ?? 'recording' }
+      : path
+  if (!size && typeof path === 'string') {
     const info = await fetch(`${SUPA_URL}/storage/v1/object/info/${REC_BUCKET}/${path}`, { headers: { Authorization: `Bearer ${SERVICE_KEY}`, apikey: SERVICE_KEY } })
     const j = await info.json().catch(() => ({}))
     size = Number(j?.size ?? j?.metadata?.size ?? 0)
@@ -1035,11 +1046,11 @@ async function toGemini(key: string, path: string, size: number, mime: string) {
       'X-Goog-Upload-Header-Content-Type': mime,
       'Content-Type': 'application/json',
     },
-    body: JSON.stringify({ file: { display_name: path.split('/').pop() } }),
+    body: JSON.stringify({ file: { display_name: media.name } }),
   })
   const uploadUrl = start.headers.get('x-goog-upload-url')
   if (!start.ok || !uploadUrl) throw new Error(`Gemini upload: ${start.status} ${(await start.text()).slice(0, 200)}`)
-  const src = await fetch(`${SUPA_URL}/storage/v1/object/${REC_BUCKET}/${path}`, { headers: { Authorization: `Bearer ${SERVICE_KEY}`, apikey: SERVICE_KEY } })
+  const src = await fetch(media.url, { headers: media.headers ?? {} })
   if (!src.ok || !src.body) throw new Error(`reading the recording: ${src.status}`)
   const up = await fetch(uploadUrl, {
     method: 'POST',
@@ -1207,14 +1218,16 @@ async function workRecording(admin: SupabaseClient, id: string, deadline: number
       const base = `${r.tenant_id}/${d.getUTCFullYear()}/${String(d.getUTCMonth() + 1).padStart(2, '0')}/${r.id}`
       const patch: Row = {}
       const notes: string[] = []
+      // 'rec-no-storage' workspaces: nothing into BizDock's storage — BizDock Drive keeps the files, the AI reads them from Zoom
+      const keep = !(await tenantHas(admin, r.tenant_id, 'rec-no-storage'))
       const audio = files.find((f) => f.file_type === 'M4A')
-      if (audio) {
+      if (audio && keep) {
         patch.audio_size = (await streamToStorage(await withToken(audio.download_url), `${base}-audio.m4a`, 'audio/mp4')) || Number(audio.file_size) || null
         patch.audio_path = `${base}-audio.m4a`
       }
       const videos = files.filter((f) => f.file_type === 'MP4')
       const video = VIDEO_PREF.map((t) => videos.find((f) => f.recording_type === t)).find(Boolean) ?? videos[0]
-      if (video) {
+      if (video && keep) {
         try {
           patch.video_size = (await streamToStorage(await withToken(video.download_url), `${base}-video.mp4`, 'video/mp4')) || Number(video.file_size) || null
           patch.video_path = `${base}-video.mp4`
@@ -1264,12 +1277,17 @@ async function workRecording(admin: SupabaseClient, id: string, deadline: number
       outTok = res.outTok
     } else {
       const path = String(r.audio_path || r.video_path || '')
-      if (!path) {
+      // BizDock kept no copy ('rec-no-storage', or removed once in BizDock Drive): the audio from Zoom, else BizDock Drive
+      const remote = path ? null : await remoteMedia(admin, r)
+      if (!path && !remote) {
+        if (r.source === 'zoom') throw new Error('The recording isn’t on Zoom or in BizDock Drive yet.')
         await admin.from('meeting_recordings').update({ ai_status: 'skipped', ai_error: 'No recording file to read (a link only).' }).eq('id', id)
         return
       }
-      const size = Number((r.audio_path ? r.audio_size : r.video_size) ?? 0)
-      const gf = await toGemini(g.key, path, size, mimeOf(path))
+      const mime = remote ? remote.mime : mimeOf(path)
+      const gf = remote
+        ? await toGemini(g.key, remote.src, remote.size, remote.mime)
+        : await toGemini(g.key, path, Number((r.audio_path ? r.audio_size : r.video_size) ?? 0), mime)
       gfile = gf
       // who was there (Zoom's attendance), so the speakers get names instead of "Speaker 1"
       const { data: att } = await admin
@@ -1281,7 +1299,7 @@ async function workRecording(admin: SupabaseClient, id: string, deadline: number
       const who = names.length
         ? `\n\nPeople in this meeting (from Zoom's attendance): ${names.join(', ')}. Name each speaker with one of these names whenever you can tell who is speaking — from how they are addressed ("Atul sir"), introductions, their role in the talk, or their voice staying the same through the call. Keep the same name for the same voice all through. Use "Speaker 1" / "Speaker 2" only for a voice you cannot match to anyone.`
         : ''
-      const res = await geminiJson(g, [{ file_data: { mime_type: gf.mimeType ?? mimeOf(path), file_uri: gf.uri } }, { text: REC_PROMPT + who }], { transcript: { type: 'STRING' }, summary: { type: 'STRING' } })
+      const res = await geminiJson(g, [{ file_data: { mime_type: gf.mimeType ?? mime, file_uri: gf.uri } }, { text: REC_PROMPT + who }], { transcript: { type: 'STRING' }, summary: { type: 'STRING' } })
       transcript = String(res.out.transcript ?? '')
       summary = String(res.out.summary ?? '')
       inTok = res.inTok
@@ -2000,6 +2018,190 @@ async function bzDedupe(admin: SupabaseClient, run: BzRun, deadline: number) {
   return { merged: remap.size, moved, trashed, finished }
 }
 
+// ---------------- playing recordings: BizDock Drive (else Zoom while it's being copied, else BizDock's storage) ----------------
+/** a workspace flag (tenants.extra_pages), read once per run */
+const flagCache = new Map<string, string[]>()
+async function tenantHas(admin: SupabaseClient, tenantId: string, flag: string) {
+  if (!flagCache.has(tenantId)) {
+    const { data } = await admin.from('tenants').select('extra_pages').eq('id', tenantId).maybeSingle()
+    flagCache.set(tenantId, ((data?.extra_pages ?? []) as string[]).map(String))
+  }
+  return flagCache.get(tenantId)!.includes(flag)
+}
+/** the Zoom account a recording came from */
+async function recAccount(admin: SupabaseClient, r: Row) {
+  const parent = r.meeting_id
+    ? (await admin.from('meetings').select('zoom_account_id').eq('id', r.meeting_id).maybeSingle()).data
+    : r.event_id
+      ? (await admin.from('events').select('zoom_account_id').eq('id', r.event_id).maybeSingle()).data
+      : null
+  return await loadAccount(admin, r.zoom_account_id ?? parent?.zoom_account_id)
+}
+/** BizDock's pick of a recording's Zoom files: the video (by view) and the audio */
+function recPicks(r: Row) {
+  const zf = ((r.zoom_files ?? []) as Row[]).filter((f) => f.id)
+  const mp4 = zf.filter((f) => f.file_type === 'MP4')
+  return { video: VIDEO_PREF.map((t) => mp4.find((f) => f.recording_type === t)).find(Boolean) ?? mp4[0] ?? null, audio: zf.find((f) => f.file_type === 'M4A') ?? null }
+}
+/** that file's copy in BizDock Drive (copied and done) */
+async function driveFileFor(admin: SupabaseClient, recId: string, zoomFileId: string | null, kind: 'video' | 'audio') {
+  const { data } = await admin
+    .from('backup_files')
+    .select('source_key, local_kind, drive_file_id, drive_size, size')
+    .eq('source_table', 'meeting_recordings')
+    .eq('source_id', recId)
+    .eq('status', 'done')
+    .not('drive_file_id', 'is', null)
+  const rows = (data ?? []) as Row[]
+  const f = (zoomFileId ? rows.find((x) => String(x.source_key) === zoomFileId) : null) ?? rows.find((x) => x.local_kind === kind)
+  return f ? { id: String(f.drive_file_id), size: Number(f.drive_size ?? f.size) || 0 } : null
+}
+const driveMediaUrl = (id: string) => `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(id)}?alt=media&supportsAllDrives=true`
+const withAccess = (u: unknown, t: string) => `${u}${String(u).includes('?') ? '&' : '?'}access_token=${t}`
+
+/** the recording's audio (else video) when BizDock kept no copy: Zoom while it has it, else BizDock Drive (for the AI) */
+async function remoteMedia(admin: SupabaseClient, r: Row): Promise<{ src: MediaSrc; size: number; mime: string } | null> {
+  if (r.source !== 'zoom') return null
+  const { video, audio } = recPicks(r)
+  const pick = audio ?? video
+  if (!pick) return null
+  const isAudio = pick === audio
+  const mime = isAudio ? 'audio/mp4' : 'video/mp4'
+  const name = `${r.id}.${isAudio ? 'm4a' : 'mp4'}`
+  if (!r.zoom_deleted_at && pick.download_url) {
+    const a = await recAccount(admin, r)
+    if (a) return { src: { url: withAccess(pick.download_url, await tokenFor(a)), name }, size: Number(pick.file_size) || 0, mime }
+  }
+  const d = await driveFileFor(admin, String(r.id), String(pick.id), isAudio ? 'audio' : 'video')
+  if (d) return { src: { url: driveMediaUrl(d.id), headers: { Authorization: `Bearer ${await platformDriveToken(admin)}` }, name }, size: d.size, mime }
+  return null
+}
+
+type PlaySrc = { kind: 'drive'; id: string } | { kind: 'zoom'; url: string } | { kind: 'storage'; path: string }
+/** where a recording's video / audio plays from: BizDock Drive, else Zoom (being copied), else BizDock's storage */
+async function playSource(admin: SupabaseClient, r: Row, k: 'video' | 'audio'): Promise<PlaySrc | null> {
+  const local = (k === 'video' ? r.video_path : r.audio_path) as string | null
+  if (r.source === 'zoom') {
+    const pick = recPicks(r)[k]
+    const d = await driveFileFor(admin, String(r.id), pick ? String(pick.id) : null, k)
+    if (d) return { kind: 'drive', id: d.id }
+    if (pick?.download_url && !r.zoom_deleted_at) return { kind: 'zoom', url: String(pick.download_url) }
+  }
+  return local ? { kind: 'storage', path: local } : null
+}
+
+const PLAY_CHUNK = 8 * 1024 * 1024
+const b64u = (b: Uint8Array) => btoa(String.fromCharCode(...b)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
+const unb64u = (s: string) => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (s.length % 4)) % 4)), (c) => c.charCodeAt(0))
+type PlayTok = { r: string; k: 'video' | 'audio'; e: number; d: 0 | 1 }
+async function playSig(body: string) {
+  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(`rec-play:${SERVICE_KEY}`), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'])
+  return b64u(new Uint8Array(await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(body))))
+}
+async function playToken(t: PlayTok) {
+  const body = b64u(new TextEncoder().encode(JSON.stringify(t)))
+  return `${body}.${await playSig(body)}`
+}
+async function readPlayToken(tok: string): Promise<PlayTok | null> {
+  const [body, sig] = tok.split('.')
+  if (!body || !sig) return null
+  const want = await playSig(body)
+  if (want.length !== sig.length) return null
+  let diff = 0
+  for (let i = 0; i < want.length; i++) diff |= want.charCodeAt(i) ^ sig.charCodeAt(i)
+  if (diff) return null
+  try {
+    const t = JSON.parse(new TextDecoder().decode(unb64u(body))) as PlayTok
+    return t.e * 1000 > Date.now() && (t.k === 'video' || t.k === 'audio') ? t : null
+  } catch {
+    return null
+  }
+}
+
+/** a recording's player links (ttl seconds): 'rec-drive-player' workspaces stream from BizDock Drive (else Zoom while it's
+ *  being copied), others play BizDock's storage copy as before. Video if there is one, else the audio. */
+async function playUrls(admin: SupabaseClient, r: Row, ttl: number): Promise<{ video_url: string | null; audio_url: string | null; download_url: string | null; from: string | null }> {
+  const signed = async (path: string, download = false) =>
+    (await admin.storage.from(REC_BUCKET).createSignedUrl(path, ttl, download ? { download: true } : undefined)).data?.signedUrl ?? null
+  if (!(await tenantHas(admin, String(r.tenant_id), 'rec-drive-player'))) {
+    const path = (r.video_path ?? r.audio_path) as string | null
+    return {
+      video_url: r.video_path ? await signed(String(r.video_path)) : null,
+      audio_url: !r.video_path && r.audio_path ? await signed(String(r.audio_path)) : null,
+      download_url: path ? await signed(path, true) : null,
+      from: path ? 'storage' : null,
+    }
+  }
+  let k: 'video' | 'audio' = 'video'
+  let src = await playSource(admin, r, 'video')
+  if (!src) {
+    k = 'audio'
+    src = await playSource(admin, r, 'audio')
+  }
+  if (!src) return { video_url: null, audio_url: null, download_url: null, from: null }
+  const e = Math.floor(Date.now() / 1000) + ttl
+  const link = async (d: 0 | 1) =>
+    src!.kind === 'storage' ? await signed(src!.path, d === 1) : `${SUPA_URL}/functions/v1/zoom?play=${await playToken({ r: String(r.id), k, e, d })}`
+  const play = await link(0)
+  return { video_url: k === 'video' ? play : null, audio_url: k === 'audio' ? play : null, download_url: await link(1), from: src.kind }
+}
+
+/** GET ?play=<token>: the recording's bytes for the player (Range: at most 8 MB a request, so each call stays short) */
+async function playStream(req: Request, admin: SupabaseClient) {
+  const h = new Headers({ 'Access-Control-Allow-Origin': '*', 'Access-Control-Expose-Headers': 'Content-Range, Content-Length, Accept-Ranges', 'Cache-Control': 'private, no-store' })
+  const text = (msg: string, status: number) => new Response(msg, { status, headers: { ...Object.fromEntries(h), 'Content-Type': 'text/plain; charset=utf-8' } })
+  const t = await readPlayToken(new URL(req.url).searchParams.get('play') ?? '')
+  if (!t) return text('This link has expired — please reload the page.', 403)
+  const { data: r } = await admin.from('meeting_recordings').select('*').eq('id', t.r).maybeSingle()
+  if (!r) return text('Recording not found.', 404)
+  const src = await playSource(admin, r, t.k)
+  if (!src) return text('The recording is being saved — please check again a little later.', 404)
+  if (src.kind === 'storage') {
+    const { data } = await admin.storage.from(REC_BUCKET).createSignedUrl(src.path, 3600, t.d ? { download: true } : undefined)
+    if (!data?.signedUrl) return text('Recording not found.', 404)
+    return new Response(null, { status: 302, headers: { ...Object.fromEntries(h), Location: data.signedUrl } })
+  }
+  // the range asked for (an open-ended or bigger one is cut to 8 MB; the player asks for the rest)
+  let range: string | null = null
+  const m = /^bytes=(\d+)-(\d*)$/.exec(req.headers.get('range') ?? '')
+  if (m) {
+    const start = Number(m[1])
+    const end = m[2] ? Math.min(Number(m[2]), start + PLAY_CHUNK - 1) : start + PLAY_CHUNK - 1
+    range = `bytes=${start}-${end}`
+  }
+  let up: Response
+  try {
+    if (src.kind === 'drive') {
+      up = await fetch(driveMediaUrl(src.id), { headers: { Authorization: `Bearer ${await platformDriveToken(admin)}`, ...(range ? { Range: range } : {}) } })
+    } else {
+      const a = await recAccount(admin, r)
+      if (!a) return text('The recording is being saved — please check again a little later.', 404)
+      up = await fetch(withAccess(src.url, await tokenFor(a)), { headers: range ? { Range: range } : {} })
+    }
+  } catch (e) {
+    return text(`Couldn’t read the recording: ${(e as Error).message}`, 502)
+  }
+  if (up.status === 416) return new Response(null, { status: 416, headers: h })
+  if (!up.ok || !up.body) {
+    await up.body?.cancel()
+    return text(`Couldn’t read the recording (${up.status}).`, 502)
+  }
+  for (const k of ['content-length', 'content-range']) {
+    const v = up.headers.get(k)
+    if (v) h.set(k, v)
+  }
+  const ct = up.headers.get('content-type') ?? ''
+  h.set('Content-Type', ct && !/octet-stream|text\//.test(ct) ? ct : t.k === 'video' ? 'video/mp4' : 'audio/mp4')
+  h.set('Accept-Ranges', 'bytes')
+  const name = `${String(r.title ?? 'Recording').replace(/[^\w .()-]+/g, ' ').trim().slice(0, 80) || 'Recording'}.${t.k === 'video' ? 'mp4' : 'm4a'}`
+  h.set('Content-Disposition', `${t.d ? 'attachment' : 'inline'}; filename="${name}"`)
+  if (req.method === 'HEAD') {
+    await up.body.cancel()
+    return new Response(null, { status: up.status, headers: h })
+  }
+  return new Response(up.body, { status: up.status, headers: h })
+}
+
 /** Remove BizDock's copy (admin setting): files checked in BizDock Drive → BizDock's storage copy goes */
 async function bzCleanup(admin: SupabaseClient, deadline: number) {
   const { data: list } = await admin.rpc('bz_cleanup_candidates', { p_limit: 50 })
@@ -2028,8 +2230,11 @@ async function bzCleanup(admin: SupabaseClient, deadline: number) {
 
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: cors })
-  if (req.method !== 'POST') return fail('Use POST', 405)
+  const isPlay = (req.method === 'GET' || req.method === 'HEAD') && new URL(req.url).searchParams.has('play')
+  if (req.method !== 'POST' && !isPlay) return fail('Use POST', 405)
   const admin = createClient(Deno.env.get('SUPABASE_URL')!, Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!, { auth: { persistSession: false } })
+  // the player's stream (a signed link from rec_play / watch)
+  if (isPlay) return await playStream(req, admin)
   let b: Row
   try {
     b = await req.json()
@@ -2313,7 +2518,7 @@ Deno.serve(async (req) => {
       if (link.expires_at && new Date(link.expires_at).getTime() <= Date.now()) return fail('This link has expired.', 410)
       const { data: rec } = await admin
         .from('meeting_recordings')
-        .select('title, recorded_at, duration_sec, video_path, audio_path, summary, transcript, zoom_transcript, notes, meeting_id, event_id, zoom_uuid')
+        .select('*')
         .eq('id', link.recording_id)
         .maybeSingle()
       if (!rec) return fail('Recording not found.', 404)
@@ -2334,8 +2539,8 @@ Deno.serve(async (req) => {
       const talk = (k: string) => said.filter((x) => x.kind === k).map((x) => ({ name: x.name ?? null, body: x.body, answer: x.answer ?? null, said_at: x.said_at ?? null }))
       const left = link.expires_at ? Math.floor((new Date(link.expires_at).getTime() - Date.now()) / 1000) : 6 * 3600
       const ttl = Math.max(60, Math.min(6 * 3600, left))
-      const sign = async (path: string | null) => (path ? (await admin.storage.from(REC_BUCKET).createSignedUrl(path, ttl)).data?.signedUrl ?? null : null)
-      if (link.show_video && !rec.video_path && !rec.audio_path) return fail('The recording isn’t ready yet — please check again a little later.', 404)
+      const media = link.show_video ? await playUrls(admin, rec, ttl) : null
+      if (media && !media.video_url && !media.audio_url) return fail('The recording isn’t ready yet — please check again a little later.', 404)
       return json({
         title: rec.title,
         recorded_at: rec.recorded_at,
@@ -2352,8 +2557,8 @@ Deno.serve(async (req) => {
           notes: link.show_notes,
         },
         allow_download: !!link.allow_download,
-        video_url: link.show_video ? await sign(rec.video_path) : null,
-        audio_url: link.show_video && !rec.video_path ? await sign(rec.audio_path) : null,
+        video_url: media?.video_url ?? null,
+        audio_url: media?.audio_url ?? null,
         summary: link.show_summary ? rec.summary ?? null : null,
         notes: link.show_notes ? rec.notes ?? null : null,
         transcript: link.show_transcript ? rec.transcript ?? null : null,
@@ -2385,16 +2590,16 @@ Deno.serve(async (req) => {
     if (!m && !ev) return fail('Recording not found.', 404)
     const { data: rec } = await admin
       .from('meeting_recordings')
-      .select('title, recorded_at, duration_sec, video_path, audio_path, summary, transcript, notes')
+      .select('*')
       .eq('tenant_id', tid)
       .eq(m ? 'meeting_id' : 'event_id', (m ?? ev)!.id)
       .eq('copy_status', 'done')
       .order('recorded_at', { ascending: false })
       .limit(1)
       .maybeSingle()
-    if (!rec || (!rec.video_path && !rec.audio_path)) return fail('The recording isn’t ready yet — please check again a little later.', 404)
-    const sign = async (path: string | null) => (path ? (await admin.storage.from(REC_BUCKET).createSignedUrl(path, 6 * 3600)).data?.signedUrl ?? null : null)
-    return json({ title: rec.title, recorded_at: rec.recorded_at, duration_sec: rec.duration_sec, video_url: await sign(rec.video_path), audio_url: await sign(rec.audio_path), summary: rec.summary ?? null, transcript: rec.transcript ?? null, notes: rec.notes ?? null })
+    const media = rec ? await playUrls(admin, rec, 6 * 3600) : null
+    if (!rec || !media || (!media.video_url && !media.audio_url)) return fail('The recording isn’t ready yet — please check again a little later.', 404)
+    return json({ title: rec.title, recorded_at: rec.recorded_at, duration_sec: rec.duration_sec, video_url: media.video_url, audio_url: media.audio_url, summary: rec.summary ?? null, transcript: rec.transcript ?? null, notes: rec.notes ?? null })
   }
 
   // ---- from the app ----
@@ -2575,13 +2780,23 @@ Deno.serve(async (req) => {
     if (!seen) return fail('Not found.', 404)
     // Write again: the transcript is made again from the audio (Gemini, then checked by Claude), Zoom's own included —
     // when BizDock keeps the audio or video (or copies it again); a link-only recording keeps its transcript
-    const { data: cur } = await admin.from('meeting_recordings').select('audio_path, video_path').eq('id', String(b.id)).maybeSingle()
-    const hasFile = !!(cur?.audio_path || cur?.video_path || b.copy)
+    const { data: cur } = await admin.from('meeting_recordings').select('audio_path, video_path, source').eq('id', String(b.id)).maybeSingle()
+    // a Zoom recording without BizDock's copy: read again from Zoom / BizDock Drive
+    const hasFile = !!(cur?.audio_path || cur?.video_path || b.copy || cur?.source === 'zoom')
     await admin
       .from('meeting_recordings')
       .update({ ai_status: 'waiting', ai_tries: 0, ai_error: null, ...(hasFile ? { transcript: null } : {}), ...(b.copy ? { copy_status: 'waiting', copy_tries: 0, copy_error: null } : {}) })
       .eq('id', String(b.id))
     return json({ ok: true })
+  }
+
+  if (action === 'rec_play') {
+    // the caller must be able to see the recording; links last 6 hours
+    const { data: seen } = await asCaller.from('meeting_recordings').select('id').eq('id', String(b.id)).maybeSingle()
+    if (!seen) return fail('Not found.', 404)
+    const { data: rec } = await admin.from('meeting_recordings').select('*').eq('id', String(b.id)).maybeSingle()
+    if (!rec) return fail('Not found.', 404)
+    return json(await playUrls(admin, rec, 6 * 3600))
   }
 
   if (action === 'start') {

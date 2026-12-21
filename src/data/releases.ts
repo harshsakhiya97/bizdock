@@ -13,6 +13,20 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.96',
+    date: '2026-12-22',
+    title: 'Zoom recordings play from BizDock Drive',
+    summary: 'Pride’s Zoom recordings play from BizDock Drive, and “Delete from Zoom after it is in Drive” waits until BizDock Drive has the whole recording.',
+    new: [
+      'Zoom recordings play from BizDock Drive (calendar, meetings and share links), or from Zoom while the Drive copy is still being saved; the recording shows where it plays from and has a Download link.',
+      'AI Transcript / AI Summary can be written again for a Zoom recording even when BizDock keeps no copy of it.',
+    ],
+    improved: [
+      'Delete from Zoom after it is in Drive: a recording goes to Zoom’s trash only once every file is copied and checked in BizDock Drive, the AI summary is done, and the client’s own Drive copy (if any) has finished.',
+      'BizDock’s own storage copy of a recording is removed only for workspaces that play recordings from BizDock Drive (Pride).',
+    ],
+  },
+  {
     version: '0.95',
     date: '2026-12-21',
     title: 'Leads list: every lead’s last comment and follow-ups',
