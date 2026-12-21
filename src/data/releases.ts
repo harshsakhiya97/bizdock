@@ -13,6 +13,15 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.95',
+    date: '2026-12-21',
+    title: 'Leads list: every lead’s last comment and follow-ups',
+    summary: 'On a workspace with many leads, some rows showed no last comment and 0 follow-ups / connected calls. Fixed.',
+    fixed: [
+      'Leads list: last comment, follow-ups done, connected calls and meeting now show for every lead. They were fetched in one request that stopped at 1,000 rows, so on a busy workspace the leads past that showed “—” and 0.',
+    ],
+  },
+  {
     version: '0.94',
     date: '2026-12-21',
     title: 'Callyzer: Sync now reconnects',
