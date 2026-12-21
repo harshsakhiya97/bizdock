@@ -13,6 +13,15 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.94',
+    date: '2026-12-21',
+    title: 'Callyzer: Sync now reconnects',
+    summary: 'A Callyzer account marked Error comes back with Sync now once Callyzer accepts its key again.',
+    improved: [
+      'Callyzer → Sync now tests the saved key of an account marked Error (e.g. after the Callyzer plan expired and was renewed): if Callyzer accepts it, the account is Connected again and its calls are pulled straight away; if not, Callyzer’s reason is shown.',
+    ],
+  },
+  {
     version: '0.93',
     date: '2026-12-21',
     title: 'Webinars: one recurring Zoom meeting, move a lead between sessions, CSV participants; Callyzer calls fast',

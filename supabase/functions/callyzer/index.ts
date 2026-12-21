@@ -4,6 +4,9 @@
 //   { action: 'test', tenant_id, api_key }        → { ok, total }: the key works (last 7 days' calls counted)
 //   { action: 'connect', tenant_id, api_key }     → saves the key and starts pulling the last 180 days
 //   { action: 'sync', tenant_id }                 → pull now
+// Sync now ({ action: 'sync' }) also retries an account marked Error: its saved key is tested and, when Callyzer
+// accepts it again (e.g. the plan was renewed), the account goes back to Connected.
+//
 // From the database every 5 minutes (header x-cron-secret):
 //   { action: 'cron' }                            → pull every connected workspace
 //
@@ -240,8 +243,35 @@ Deno.serve(async (req) => {
   }
 
   if (b.action === 'sync') {
+    // an account marked Error (key refused, e.g. the Callyzer plan expired) is skipped by the 5-minute pull:
+    // Sync now tests its saved key first, sets it back to Connected when Callyzer accepts it, else says why
+    const { data: stuck } = await admin
+      .from('integrations')
+      .select('id, label, config')
+      .eq('tenant_id', tenantId)
+      .eq('provider', 'callyzer')
+      .eq('is_enabled', true)
+      .eq('status', 'error')
+    const refused: string[] = []
+    let back = 0
+    for (const r of (stuck ?? []) as { id: string; label: string | null; config: Config }[]) {
+      const key = String(r.config?.api_key ?? '')
+      const test = key ? await testKey(key) : { ok: false as const, error: 'No key saved: paste it in Settings.' }
+      if (test.ok) {
+        await admin
+          .from('integrations')
+          .update({ status: 'connected', last_error: null, config: { ...r.config, refused_since: '', lock_until: '' } })
+          .eq('id', r.id)
+        back++
+      } else {
+        await admin.from('integrations').update({ last_error: test.error }).eq('id', r.id)
+        refused.push(`${r.label ? `${r.label}: ` : ''}${test.error}`)
+      }
+    }
+    const { count } = await admin.from('integrations').select('id', { count: 'exact', head: true }).eq('tenant_id', tenantId).eq('provider', 'callyzer').eq('is_enabled', true).eq('status', 'connected')
+    if (!count && refused.length) return json({ error: refused.join(' · ') }, 400)
     await continueLater(tenantId)
-    return json({ ok: true })
+    return json({ ok: true, reconnected: back, refused })
   }
   return json({ error: 'Unknown action' }, 400)
 })
