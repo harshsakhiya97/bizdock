@@ -38,7 +38,7 @@ type Run = {
   event_id: string | null
   created_at: string
   /** progress inside a step that runs over time */
-  state: { bulk?: { node: string; i: number } | null; vars?: Record<string, string>; hops?: number; lead_found?: boolean; event_id?: string; tries?: number; ai_call?: { node: string; id: string | null; since: number; try?: number; started?: number } | null; tm_wait?: { node: string; since: string; until: string } | null; after_ai?: { node: string; call: string; since: number } | null; sub?: string | null; start?: string | null; begun?: boolean; family?: string | null; forked?: boolean; forks?: string[] } | null
+  state: { bulk?: { node: string; i: number; base?: number } | null; vars?: Record<string, string>; hops?: number; lead_found?: boolean; event_id?: string; tries?: number; ai_call?: { node: string; id: string | null; since: number; try?: number; started?: number } | null; tm_wait?: { node: string; since: string; until: string } | null; after_ai?: { node: string; call: string; since: number } | null; sub?: string | null; start?: string | null; begun?: boolean; family?: string | null; forked?: boolean; forks?: string[] } | null
 }
 type LogLine = { at: string; node_id: string; kind: string; status: 'ok' | 'skipped' | 'failed' | 'waiting' | 'stopped'; detail: string }
 
@@ -226,9 +226,11 @@ async function advance(admin: SupabaseClient, run: Run) {
       // what the times count from (the run's start, the event, the lead's meeting or a date-time field), before or after it
       // "Fixed date and time": each message has its own moment (r.at), the same for everyone; no base time
       const fixed = d.anchor === 'fixed'
+      // "A weekly session" (e.g. every Sunday 2 PM): each message on its own day & time in the week up to the session
+      const weekly = d.anchor === 'weekly'
       let start: number
       try {
-        start = fixed ? 0 : await bulkBase(admin, run, wf as Record<string, unknown>, d, ctx)
+        start = fixed || weekly ? 0 : await bulkBase(admin, run, wf as Record<string, unknown>, d, ctx)
       } catch (e) {
         note(n, 'failed', (e as Error).message)
         return save({ status: 'failed', node_id: at, error: (e as Error).message })
@@ -237,15 +239,17 @@ async function advance(admin: SupabaseClient, run: Run) {
       const sign = (r: Record<string, unknown>) => (d.anchor && d.anchor !== 'start' && (r.dir ?? d.direction) === 'before' ? -1 : 1)
       // messages in time order; each one is due this long before / after that moment
       const rows = ((d.rows ?? []) as Record<string, unknown>[])
-        .map((r, idx) => ({ r, idx, min: fixed ? Date.parse(String(r.at ?? '')) / 60_000 : sign(r) * (Number(r.amount) || 0) * ((UNIT_MS[String(r.unit)] ?? UNIT_MS.minutes) / 60_000) }))
+        .map((r, idx) => ({ r, idx, min: fixed ? Date.parse(String(r.at ?? '')) / 60_000 : weekly ? weeklyRowMin(r, d) : sign(r) * (Number(r.amount) || 0) * ((UNIT_MS[String(r.unit)] ?? UNIT_MS.minutes) / 60_000) }))
         .filter((x) => Number.isFinite(x.min))
         .sort((a, b) => a.min - b.min || a.idx - b.idx)
       const entering = !(state.bulk && state.bulk.node === n.id)
       let k = entering ? 0 : state.bulk!.i
+      // the session these messages are for: on reaching the step, the next one whose last message is still ahead
+      if (weekly) start = !entering && state.bulk?.base ? state.bulk.base : nextWeekly(d, rows.length ? rows[rows.length - 1].min : 0)
       // "Skip messages already past": on reaching the step, the ones whose time has gone (e.g. "1 day before" for someone
       // who registered an hour before the webinar) aren't sent
       // fixed dates always skip the dates already gone (someone who joins later gets only what is still ahead)
-      if (entering && (d.skip_past || fixed)) {
+      if (entering && (d.skip_past || fixed || weekly)) {
         const from = k
         while (k < rows.length && start + rows[k].min * 60_000 < Date.now() - 60_000) k++
         if (k > from) note(n, 'skipped', `${k - from} message${k - from > 1 ? 's' : ''} already past when the step started: not sent.`)
@@ -260,7 +264,7 @@ async function advance(admin: SupabaseClient, run: Run) {
         }
         const due = start + rows[k].min * 60_000
         if (due > Date.now() + 5_000) {
-          state.bulk = { node: n.id, i: k }
+          state.bulk = { node: n.id, i: k, ...(weekly ? { base: start } : {}) }
           note(n, 'waiting', `Message ${k + 1} of ${rows.length} at ${new Date(due).toISOString()}`)
           return save({ status: 'waiting', node_id: n.id, next_at: new Date(due).toISOString() })
         }
@@ -273,6 +277,13 @@ async function advance(admin: SupabaseClient, run: Run) {
           note(n, 'failed', `${k + 1}/${rows.length}: ${(e as Error).message}`)
         }
         k++
+      }
+      // a weekly session, repeating: the same messages again for next week's session
+      if (weekly && d.week_repeat !== false && rows.length) {
+        const next = start + WEEK_MS
+        state.bulk = { node: n.id, i: 0, base: next }
+        note(n, 'waiting', `Next week's session ${new Date(next).toISOString()}: message 1 at ${new Date(next + rows[0].min * 60_000).toISOString()}`)
+        return save({ status: 'waiting', node_id: n.id, next_at: new Date(next + rows[0].min * 60_000).toISOString() })
       }
       state.bulk = null
     } else if (n.type === 'generate_link' || n.type === 'short_link') {
@@ -1474,6 +1485,27 @@ async function webinarAnalytics(admin: SupabaseClient, run: Run, wf: Row, state:
 }
 
 /** Bulk WhatsApp: the moment its times count from */
+const WEEK_MS = 7 * 24 * 60 * 60_000
+const weekMin = (day: unknown, time: unknown) => {
+  const [h, m] = String(time || '00:00').split(':').map(Number)
+  return (Number(day) || 0) * 1440 + (h || 0) * 60 + (m || 0)
+}
+/** a weekly session's message: minutes from the session (its day & time in the week up to it; up to 12 hours after it counts as after) */
+function weeklyRowMin(r: Record<string, unknown>, d: Record<string, unknown>) {
+  const off = (((weekMin(r.wday ?? d.week_day, r.wtime || d.week_time) - weekMin(d.week_day, d.week_time)) % 10080) + 10080) % 10080
+  return off <= 720 ? off : off - 10080
+}
+/** the next weekly session (ms, UTC) whose last message (lastMin from it) is still ahead; the day and time are India time */
+function nextWeekly(d: Record<string, unknown>, lastMin: number) {
+  const now = Date.now()
+  const ist = new Date(now + 330 * 60_000)
+  // this week's Sunday 00:00 India time
+  const sunday = Date.UTC(ist.getUTCFullYear(), ist.getUTCMonth(), ist.getUTCDate() - ist.getUTCDay()) - 330 * 60_000
+  let s = sunday + weekMin(d.week_day, d.week_time) * 60_000 - WEEK_MS
+  while (s + lastMin * 60_000 < now - 60_000) s += WEEK_MS
+  return s
+}
+
 async function bulkBase(admin: SupabaseClient, run: Run, wf: Record<string, unknown>, d: Record<string, unknown>, ctx: Ctx): Promise<number> {
   const ist = (date: string, time: string | null) => Date.parse(`${date}T${(time ?? '00:00').slice(0, 5)}:00+05:30`)
   if (d.anchor === 'event') {
