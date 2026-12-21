@@ -4,8 +4,11 @@
 // attendance note on the lead; not in the CRM and with a phone → a new lead (source's business, tags e.g. Zoom).
 // Each session is done once (zoom_session_runs); who attended is kept in zoom_session_people.
 //
+// A source picks its sessions either by one Zoom meeting ID (its past instances), or (title_patterns) by the My Calendar
+// meetings whose title matches (e.g. "AI Session", "AI Power Class"), each with its own Zoom meeting and account.
+//
 //   POST { action: 'cron' } + x-cron-secret                  every source switched on (pg_cron hourly)
-//   POST { action: 'run', source_id, since_days? } + x-cron-secret   one source now
+//   POST { action: 'run', source_id, since_days?, dry? } + x-cron-secret   one source now (dry: nothing saved, only counts)
 import { createClient, type SupabaseClient } from 'npm:@supabase/supabase-js@2.49.4'
 import { platformSecret } from '../_shared/platform-secret.ts'
 
@@ -95,11 +98,141 @@ const phone10 = (s: unknown) => {
 }
 const istDate = (iso: string) => new Date(Date.parse(iso) + 330 * 60_000).toISOString().slice(0, 10)
 
-async function runSource(db: SupabaseClient, src: Row, sinceDays: number) {
-  const { data: acc } = await db.from('integrations').select('*').eq('id', String(src.integration_id)).eq('provider', 'zoom').maybeSingle()
-  if (!acc || !acc.is_enabled) return { source: src.name, error: 'The Zoom account is not connected / switched off.' }
+/**
+ * One Zoom session: participants (report, else past_meetings) + the meeting's registrants (name, email, phone) → people;
+ * known leads (phone, else email) get an attendance note; new people with a phone become leads (tags, source Zoom).
+ * dry: nothing saved, only what would happen.
+ */
+async function doSession(db: SupabaseClient, src: Row, a: Account, zoomId: string, uuids: string[], startIso: string, topic: string, meetingId: string | null, dry: boolean): Promise<Row> {
+  const uuid = uuids.join(',')
+  const parts: Row[] = []
+  try {
+    // every Zoom session of it (the host may end and restart the same meeting): participants added together
+    for (const u of uuids)
+      parts.push(
+        ...(await zoomAll(db, a, `/report/meetings/${uuidPath(u)}/participants`, 'participants').catch((e) =>
+          e instanceof ZoomError && /scope/i.test(e.message) ? zoomAll(db, a, `/past_meetings/${uuidPath(u)}/participants`, 'participants') : Promise.reject(e),
+        )),
+      )
+  } catch (e) {
+    // 3001: no report yet (tried again at the next run)
+    return { error: (e as Error).message }
+  }
+  const regs = await zoomAll(db, a, `/meetings/${zoomId}/registrants?status=approved`, 'registrants').catch(() => [] as Row[])
+  const regById = new Map(regs.map((r) => [String(r.id ?? ''), r]))
+  const regByEmail = new Map(regs.map((r) => [low(r.email), r]))
+  // one person per phone / email / name, minutes added up over rejoins
+  const people = new Map<string, { name: string; email: string; phone: string; secs: number; join: string | null; leave: string | null }>()
+  for (const p of parts) {
+    const reg = regById.get(String(p.registrant_id ?? '')) ?? regByEmail.get(low(p.user_email))
+    const email = low(p.user_email) || low(reg?.email)
+    const phone = phone10(reg?.phone)
+    const name = reg ? [reg.first_name, reg.last_name].filter(Boolean).join(' ').trim() || String(p.name ?? '') : String(p.name ?? '').trim()
+    const key = phone || email || `name:${low(name)}`
+    const cur = people.get(key) ?? { name, email, phone, secs: 0, join: null, leave: null }
+    cur.secs += Number(p.duration) || 0
+    const j = p.join_time ? String(p.join_time) : null
+    const l = p.leave_time ? String(p.leave_time) : null
+    if (j && (!cur.join || j < cur.join)) cur.join = j
+    if (l && (!cur.leave || l > cur.leave)) cur.leave = l
+    if (!cur.email && email) cur.email = email
+    if (!cur.phone && phone) cur.phone = phone
+    people.set(key, cur)
+  }
+  const list = [...people.values()]
+  const { data: hits } = await db.rpc('zoom_session_match', {
+    p_tenant: String(src.tenant_id),
+    p_phones: list.map((p) => p.phone).filter(Boolean),
+    p_emails: list.map((p) => p.email).filter(Boolean),
+  })
+  const byPhone = new Map<string, string>()
+  const byEmail = new Map<string, string>()
+  for (const h of (hits ?? []) as { lead_id: string; phone10: string; email: string }[]) {
+    if (h.phone10) byPhone.set(h.phone10, h.lead_id)
+    if (h.email) byEmail.set(h.email, h.lead_id)
+  }
+  const known = list.filter((p) => (p.phone && byPhone.has(p.phone)) || (p.email && byEmail.has(p.email))).length
+  const newWithPhone = list.filter((p) => !((p.phone && byPhone.has(p.phone)) || (p.email && byEmail.has(p.email))) && p.phone).length
+  if (dry) return { people: list.length, registrants: regs.length, known, would_create: newWithPhone, no_phone: list.length - known - newWithPhone }
+  const day = istDate(startIso)
+  const { data: run, error: runErr } = await db
+    .from('zoom_session_runs')
+    .insert({ tenant_id: src.tenant_id, source_id: src.id, meeting_uuid: uuid, meeting_id: meetingId, start_time: startIso, topic, participants: list.length })
+    .select('id')
+    .single()
+  if (runErr) return { error: runErr.message }
+  let matched = 0
+  let created = 0
+  let noPhone = 0
+  const rows: Row[] = []
+  for (const p of list) {
+    const minutes = Math.round(p.secs / 60)
+    const note = `Attended the Zoom session “${topic}” on ${day} · ${minutes} min`
+    let leadId = (p.phone && byPhone.get(p.phone)) || (p.email && byEmail.get(p.email)) || null
+    let isNew = false
+    if (leadId) {
+      matched++
+      await db.from('lead_activities').insert({ tenant_id: src.tenant_id, lead_id: leadId, kind: 'note', note })
+    } else if (p.phone) {
+      const { data: res, error } = await db.rpc('zoom_session_add_lead', {
+        p_business: String(src.business_id),
+        p_data: { name: p.name || 'Zoom guest', phone: p.phone, email: p.email || null, tags: ((src.tags as string[]) ?? ['Zoom']).join(','), lead_source: 'Zoom', note },
+      })
+      if (!error && res?.lead_id) {
+        leadId = String(res.lead_id)
+        isNew = res.status === 'created'
+        if (isNew) created++
+        else matched++
+        byPhone.set(p.phone, leadId)
+      }
+    } else noPhone++
+    rows.push({ tenant_id: src.tenant_id, run_id: run.id, lead_id: leadId, is_new: isNew, name: p.name || null, email: p.email || null, phone: p.phone || null, minutes, join_time: p.join, leave_time: p.leave })
+  }
+  for (let i = 0; i < rows.length; i += 500) await db.from('zoom_session_people').insert(rows.slice(i, i + 500))
+  await db.from('zoom_session_runs').update({ matched, created_leads: created, no_phone: noPhone }).eq('id', run.id)
+  return { people: list.length, registrants: regs.length, matched, created, no_phone: noPhone }
+}
+
+async function loadAccount(db: SupabaseClient, id: unknown): Promise<Account | null> {
+  if (!id) return null
+  const { data: acc } = await db.from('integrations').select('*').eq('id', String(id)).eq('provider', 'zoom').maybeSingle()
+  if (!acc || !acc.is_enabled) return null
   const c = (acc.config ?? {}) as Record<string, string>
-  const a: Account = { id: String(acc.id), account_id: c.account_id ?? '', client_id: c.client_id ?? '', client_secret: c.client_secret ?? '', oauth: c.auth === 'oauth' }
+  return { id: String(acc.id), account_id: c.account_id ?? '', client_id: c.client_id ?? '', client_secret: c.client_secret ?? '', oauth: c.auth === 'oauth' }
+}
+
+/** My Calendar meetings whose title matches the source's patterns, ended at least 90 minutes ago, not done yet */
+async function runCalendar(db: SupabaseClient, src: Row, sinceDays: number, dry: boolean) {
+  const pats = ((src.title_patterns as string[]) ?? []).map((x) => x.trim()).filter(Boolean)
+  const from = new Date(Date.now() - sinceDays * 86_400_000).toISOString().slice(0, 10)
+  let q = db.from('meetings').select('id, title, meeting_date, start_time, zoom_meeting_id, zoom_account_id, status').eq('tenant_id', String(src.tenant_id)).gte('meeting_date', from).not('zoom_meeting_id', 'is', null)
+  q = q.or(pats.map((p) => `title.ilike.%${p.replace(/[%,()]/g, ' ')}%`).join(','))
+  const { data: ms } = await q
+  const { data: done } = await db.from('zoom_session_runs').select('meeting_id').eq('source_id', String(src.id)).not('meeting_id', 'is', null)
+  const seen = new Set((done ?? []).map((r) => String(r.meeting_id)))
+  const out: Row[] = []
+  for (const m of (ms ?? []) as Row[]) {
+    if (seen.has(String(m.id)) || m.status === 'cancelled') continue
+    const start = Date.parse(`${m.meeting_date}T${String(m.start_time ?? '00:00').slice(0, 5)}:00+05:30`)
+    if (!(start < Date.now() - 90 * 60_000)) continue
+    const a = await loadAccount(db, m.zoom_account_id)
+    if (!a) {
+      out.push({ meeting: m.title, date: m.meeting_date, error: 'Its Zoom account is not connected.' })
+      continue
+    }
+    const zid = String(m.zoom_meeting_id).replace(/\D/g, '')
+    // the Zoom sessions held on the meeting's date (a reused meeting ID has others on other days)
+    const inst = ((await zoom(db, a, `/past_meetings/${zid}/instances`).catch(() => ({ meetings: [] }))).meetings as Row[]) ?? []
+    const sameDay = inst.filter((i) => i.uuid && istDate(String(i.start_time ?? '')) === String(m.meeting_date)).map((i) => String(i.uuid))
+    out.push({ meeting: m.title, date: m.meeting_date, zoom_sessions: sameDay.length || 1, ...(await doSession(db, src, a, zid, sameDay.length ? sameDay : [zid], new Date(start).toISOString(), String(m.title ?? src.name), String(m.id), dry)) })
+  }
+  return { source: src.name, sessions: out }
+}
+
+async function runSource(db: SupabaseClient, src: Row, sinceDays: number, dry = false) {
+  if (((src.title_patterns as string[]) ?? []).length) return runCalendar(db, src, sinceDays, dry)
+  const a = await loadAccount(db, src.integration_id)
+  if (!a) return { source: src.name, error: 'The Zoom account is not connected / switched off.' }
   const mid = String(src.zoom_meeting_id).replace(/\D/g, '')
   // sessions held: past instances of the meeting ID (a recurring meeting has one per date)
   const inst = ((await zoom(db, a, `/past_meetings/${mid}/instances`).catch(() => ({ meetings: [] }))).meetings as Row[]) ?? []
@@ -113,95 +246,8 @@ async function runSource(db: SupabaseClient, src: Row, sinceDays: number) {
   const seen = new Set((done ?? []).map((r) => String(r.meeting_uuid)))
   const todo = due.filter((m) => !seen.has(String(m.uuid)))
   if (!todo.length) return { source: src.name, sessions: 0 }
-  // the meeting's registrants (name, email, phone): one list for every date
-  const regs = await zoomAll(db, a, `/meetings/${mid}/registrants?status=approved`, 'registrants').catch(() => [] as Row[])
-  const regById = new Map(regs.map((r) => [String(r.id ?? ''), r]))
-  const regByEmail = new Map(regs.map((r) => [low(r.email), r]))
   const out: Row[] = []
-  for (const m of todo) {
-    const uuid = String(m.uuid)
-    let parts: Row[]
-    try {
-      parts = await zoomAll(db, a, `/report/meetings/${uuidPath(uuid)}/participants`, 'participants').catch((e) =>
-        e instanceof ZoomError && /scope/i.test(e.message) ? zoomAll(db, a, `/past_meetings/${uuidPath(uuid)}/participants`, 'participants') : Promise.reject(e),
-      )
-    } catch (e) {
-      // 3001: no report yet (try at the next run)
-      out.push({ session: m.start_time, error: (e as Error).message })
-      continue
-    }
-    // one person per registrant / email / name, minutes added up over rejoins
-    const people = new Map<string, { name: string; email: string; phone: string; secs: number; join: string | null; leave: string | null }>()
-    for (const p of parts) {
-      const reg = regById.get(String(p.registrant_id ?? '')) ?? regByEmail.get(low(p.user_email))
-      const email = low(p.user_email) || low(reg?.email)
-      const phone = phone10(reg?.phone)
-      const name = reg ? [reg.first_name, reg.last_name].filter(Boolean).join(' ').trim() || String(p.name ?? '') : String(p.name ?? '').trim()
-      const key = phone || email || `name:${low(name)}`
-      const cur = people.get(key) ?? { name, email, phone, secs: 0, join: null, leave: null }
-      cur.secs += Number(p.duration) || 0
-      const j = p.join_time ? String(p.join_time) : null
-      const l = p.leave_time ? String(p.leave_time) : null
-      if (j && (!cur.join || j < cur.join)) cur.join = j
-      if (l && (!cur.leave || l > cur.leave)) cur.leave = l
-      if (!cur.email && email) cur.email = email
-      if (!cur.phone && phone) cur.phone = phone
-      people.set(key, cur)
-    }
-    const list = [...people.values()]
-    const { data: hits } = await db.rpc('zoom_session_match', {
-      p_tenant: String(src.tenant_id),
-      p_phones: list.map((p) => p.phone).filter(Boolean),
-      p_emails: list.map((p) => p.email).filter(Boolean),
-    })
-    const byPhone = new Map<string, string>()
-    const byEmail = new Map<string, string>()
-    for (const h of (hits ?? []) as { lead_id: string; phone10: string; email: string }[]) {
-      if (h.phone10) byPhone.set(h.phone10, h.lead_id)
-      if (h.email) byEmail.set(h.email, h.lead_id)
-    }
-    const topic = String(src.name)
-    const day = istDate(String(m.start_time))
-    const { data: run, error: runErr } = await db
-      .from('zoom_session_runs')
-      .insert({ tenant_id: src.tenant_id, source_id: src.id, meeting_uuid: uuid, start_time: m.start_time, topic, participants: list.length })
-      .select('id')
-      .single()
-    if (runErr) {
-      out.push({ session: m.start_time, error: runErr.message })
-      continue
-    }
-    let matched = 0
-    let created = 0
-    let noPhone = 0
-    const rows: Row[] = []
-    for (const p of list) {
-      const minutes = Math.round(p.secs / 60)
-      const note = `Attended the Zoom session “${topic}” on ${day} · ${minutes} min`
-      let leadId = (p.phone && byPhone.get(p.phone)) || (p.email && byEmail.get(p.email)) || null
-      let isNew = false
-      if (leadId) {
-        matched++
-        await db.from('lead_activities').insert({ tenant_id: src.tenant_id, lead_id: leadId, kind: 'note', note })
-      } else if (p.phone) {
-        const { data: res, error } = await db.rpc('zoom_session_add_lead', {
-          p_business: String(src.business_id),
-          p_data: { name: p.name || 'Zoom guest', phone: p.phone, email: p.email || null, tags: ((src.tags as string[]) ?? ['Zoom']).join(','), lead_source: 'Zoom', note },
-        })
-        if (!error && res?.lead_id) {
-          leadId = String(res.lead_id)
-          isNew = res.status === 'created'
-          if (isNew) created++
-          else matched++
-          byPhone.set(p.phone, leadId)
-        }
-      } else noPhone++
-      rows.push({ tenant_id: src.tenant_id, run_id: run.id, lead_id: leadId, is_new: isNew, name: p.name || null, email: p.email || null, phone: p.phone || null, minutes, join_time: p.join, leave_time: p.leave })
-    }
-    for (let i = 0; i < rows.length; i += 500) await db.from('zoom_session_people').insert(rows.slice(i, i + 500))
-    await db.from('zoom_session_runs').update({ matched, created_leads: created, no_phone: noPhone }).eq('id', run.id)
-    out.push({ session: m.start_time, people: list.length, matched, created, no_phone: noPhone })
-  }
+  for (const m of todo) out.push({ session: m.start_time, ...(await doSession(db, src, a, mid, [String(m.uuid)], String(m.start_time), String(src.name), null, dry)) })
   return { source: src.name, sessions: out }
 }
 
@@ -215,7 +261,7 @@ Deno.serve(async (req) => {
     if (b.action === 'run') {
       const { data: src } = await db.from('zoom_session_sources').select('*').eq('id', String(b.source_id ?? '')).maybeSingle()
       if (!src) return json({ error: 'No such source' }, 404)
-      return json(await runSource(db, src, Number(b.since_days) || 14))
+      return json(await runSource(db, src, Number(b.since_days) || 14, b.dry === true))
     }
     const { data: srcs } = await db.from('zoom_session_sources').select('*').eq('is_active', true)
     const out: unknown[] = []
