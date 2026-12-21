@@ -13,6 +13,22 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.93',
+    date: '2026-12-21',
+    title: 'Webinars: one recurring Zoom meeting, move a lead between sessions, CSV participants; Callyzer calls fast',
+    new: [
+      'Zoom: webinar_series: a weekly webinar (workspaces with the webinar-recurring flag) as one recurring Zoom meeting, each date an occurrence (registration per occurrence, rescheduled / deleted dates follow, attendance per session); unregister cancels a registrant.',
+      'webinar_move_lead / webinar_board: a lead moves between webinar sessions (old one taken off, registration workflow runs for the new one); leads_page_tagged board values no_webinar:<date> and webinar:<event>.',
+      'Webinar audience from a CSV (webinar_audience_people), registered on the coming date.',
+      'Workflow runner: Register for webinar registers on the run’s own date when it has one.',
+    ],
+    improved: [
+      'Moved registrations: no reminders or after-webinar runs for the old session; left out of the per-date counts.',
+      'callyzer_team_calls_of: lead match by the phone index, transcript check indexed (seconds → under a second).',
+      'Tenant domains: one domain can serve several folders (pride.viralsakhiya.com/happy-os/).',
+    ],
+  },
+  {
     version: '0.92',
     date: '2026-12-20',
     title: 'Bulk WhatsApp sends in bulk, and campaigns of different workspaces go side by side',

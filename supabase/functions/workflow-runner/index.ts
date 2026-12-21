@@ -1359,8 +1359,17 @@ async function registerWebinar(admin: SupabaseClient, run: Run, wf: Row, d: Reco
   if (!webinarId) throw new Error('Pick the webinar to register for.')
   const { data: w } = await admin.from('webinars').select('id, title, tenant_id, archived_at').eq('id', webinarId).maybeSingle()
   if (!w || w.tenant_id !== run.tenant_id || w.archived_at) throw new Error('The webinar was deleted.')
-  const { data: eventId, error } = await admin.rpc('webinar_upcoming', { p_webinar: webinarId })
-  if (error) throw new Error(error.message)
+  // Leads → Webinars board: the run is for one session (the lead was moved to it); otherwise the coming date
+  let eventId: string | null = null
+  if (run.event_id) {
+    const { data: pick } = await admin.from('events').select('id, webinar_id, is_cancelled').eq('id', run.event_id).maybeSingle()
+    if (pick && pick.webinar_id === webinarId && !pick.is_cancelled) eventId = String(pick.id)
+  }
+  if (!eventId) {
+    const { data: up, error } = await admin.rpc('webinar_upcoming', { p_webinar: webinarId })
+    if (error) throw new Error(error.message)
+    eventId = up ? String(up) : null
+  }
   if (!eventId) throw new Error(`“${w.title}” has no coming date to register for.`)
   const { data: ev } = await admin.from('events').select('*').eq('id', String(eventId)).maybeSingle()
   if (!ev) throw new Error('The webinar date was deleted.')
@@ -1372,7 +1381,8 @@ async function registerWebinar(admin: SupabaseClient, run: Run, wf: Row, d: Reco
 
   let { data: reg } = await admin.from('webinar_registrations').select('*').eq('event_id', ev.id).eq('lead_id', run.lead_id).maybeSingle()
   let fresh = false
-  if (!reg) {
+  // moved back to a session they were taken off: registered on Zoom afresh
+  if (!reg || !reg.join_url) {
     const { data: lead } = await admin.from('leads').select('first_name, last_name, email, phone').eq('id', run.lead_id).maybeSingle()
     // no email: the Zoom function registers them with <phone>@noemail.bizdock.in
     const email = String(lead?.email ?? '').trim()
