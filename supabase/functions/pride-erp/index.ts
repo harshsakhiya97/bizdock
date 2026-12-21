@@ -6,7 +6,8 @@
 //        → { rows, total, month, sums }
 //   POST { tenant_id, action: 'report_count', report_id }  → { total, parts, tags }
 //   POST { tenant_id, action: 'start_report', workflow_id } → { started }   (workflow "From a report": a run per person, no lead)
-//   POST { tenant_id, action: 'sync_reports' } + x-cron-secret (every 15 min): new people in a report start, people who left stop
+//   POST { tenant_id, action: 'sync_reports' } + x-cron-secret (every 5 min): a workflow with a start time (trigger start_at) is queued
+//        just before it, every run due at that exact time (later waits count from it); after it, new people start, people who left stop
 // Reports (public.erp_reports) keep only a name and the ERP ids ticked, or a filter (the default reports),
 // plus lead tags: BizDock leads with one of those tags (imported / pasted lists) are in the report too.
 // Who may: a member whose Leads visibility isn't "none" (public.erp_can); starting a workflow: workflows edit. Pride workspace only.
@@ -246,7 +247,13 @@ Deno.serve(async (req) => {
       const want = new Map(people.map((m) => [String(m.erp_id), m]))
       const { data: had } = await admin.from('workflow_runs').select('id, status, payload').eq('workflow_id', wf.id).eq('is_test', false)
       const seen = new Set((had ?? []).map((x) => String((x.payload as Record<string, unknown> | null)?.erp_id ?? '')))
-      const fresh = [...want.entries()].filter(([id]) => !seen.has(id)).map(([, m]) => ({ tenant_id: wf.tenant_id, workflow_id: wf.id, lead_id: null, payload: payloadOf(m, r) }))
+      // the start time: runs queued before it wait for it (the runner picks a run up at its next_at)
+      const startAt = typeof trig.start_at === 'string' && !isNaN(Date.parse(trig.start_at)) ? new Date(trig.start_at) : null
+      const due = startAt && startAt.getTime() > Date.now() ? startAt.toISOString() : new Date().toISOString()
+      const fresh = [...want.entries()].filter(([id]) => !seen.has(id)).map(([, m]) => ({ tenant_id: wf.tenant_id, workflow_id: wf.id, lead_id: null, payload: payloadOf(m, r), next_at: due }))
+      // start time changed before it came: runs not begun yet move to it
+      if (startAt && startAt.getTime() > Date.now())
+        await admin.from('workflow_runs').update({ next_at: due }).eq('workflow_id', wf.id).eq('is_test', false).eq('status', 'queued').eq('node_id', 'trigger').neq('next_at', due)
       for (let i = 0; i < fresh.length; i += 500) {
         const { error } = await admin.from('workflow_runs').insert(fresh.slice(i, i + 500))
         if (error) throw new Error(error.message)
@@ -309,9 +316,16 @@ Deno.serve(async (req) => {
       const { data: wfs } = await admin.from('workflows').select('id, tenant_id, nodes').eq('tenant_id', PRIDE_TENANT).eq('trigger_type', 'erp_report').eq('is_active', true).is('archived_at', null)
       const out: unknown[] = []
       for (const wf of wfs ?? []) {
-        // only once it has been started (its Start button)
-        const { count } = await admin.from('workflow_runs').select('id', { count: 'exact', head: true }).eq('workflow_id', wf.id).eq('is_test', false)
-        if (!count) continue
+        const trig = ((wf.nodes as { id: string; data?: Record<string, unknown> }[]) ?? []).find((n) => n.id === 'trigger')?.data ?? {}
+        const at = typeof trig.start_at === 'string' ? Date.parse(trig.start_at) : NaN
+        if (!isNaN(at)) {
+          // queued 10 minutes ahead, so every run is waiting when the start time comes
+          if (at - Date.now() > 10 * 60_000) continue
+        } else {
+          // no start time (older workflows): only once started with the Start button
+          const { count } = await admin.from('workflow_runs').select('id', { count: 'exact', head: true }).eq('workflow_id', wf.id).eq('is_test', false)
+          if (!count) continue
+        }
         out.push({ workflow: wf.id, ...(await runReport(wf, true)) })
       }
       return json({ synced: out })
