@@ -13,6 +13,18 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '1.06',
+    date: '2026-12-22',
+    title: 'Webinars: Need registration?',
+    new: [
+      'webinars.needs_registration (default yes). No: a plain Zoom meeting (separate dates and recurring), webinar_reg_event gives no date (nobody registered), no Zoom-form registrant pulls (event_regs_due) and no attendance / Q&A pulls (zoom_due); changing it re-syncs the coming dates.',
+    ],
+    improved: [
+      'Pride and Parikshit Sir: zoom-reg-leads (registrations on a date’s Zoom form become leads), as Amiett.',
+      'workflow-runner: Register for webinar says when the webinar has no registration.',
+    ],
+  },
+  {
     version: '1.05',
     date: '2026-12-22',
     title: 'Webinars: who joins each date, instant registration',

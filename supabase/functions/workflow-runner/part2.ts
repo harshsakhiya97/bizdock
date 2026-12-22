@@ -313,7 +313,7 @@ export async function registerWebinar(admin: SupabaseClient, run: Run, wf: Row, 
     webinarId = (data?.id as string | undefined) ?? ''
   }
   if (!webinarId) throw new Error('Pick the webinar to register for.')
-  const { data: w } = await admin.from('webinars').select('id, title, tenant_id, archived_at, reg_mode').eq('id', webinarId).maybeSingle()
+  const { data: w } = await admin.from('webinars').select('id, title, tenant_id, archived_at, reg_mode, needs_registration').eq('id', webinarId).maybeSingle()
   if (!w || w.tenant_id !== run.tenant_id || w.archived_at) throw new Error('The webinar was deleted.')
   // Leads → Webinars board: the run is for one session (the lead was moved to it); otherwise the coming date
   let eventId: string | null = null
@@ -327,6 +327,7 @@ export async function registerWebinar(admin: SupabaseClient, run: Run, wf: Row, 
     if (error) throw new Error(error.message)
     eventId = up ? String(up) : null
   }
+  if (!eventId && w.needs_registration === false) throw new Error(`“${w.title}” has no registration (Need registration? is off): people join with its join link.`)
   if (!eventId && w.reg_mode === 'day1') throw new Error(`Registration for “${w.title}” is closed: only Day 1’s people join it.`)
   if (!eventId) throw new Error(`“${w.title}” has no coming date to register for.`)
   const { data: ev } = await admin.from('events').select('*').eq('id', String(eventId)).maybeSingle()

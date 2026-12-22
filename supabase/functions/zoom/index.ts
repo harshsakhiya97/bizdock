@@ -571,7 +571,13 @@ async function syncEvent(admin: SupabaseClient, id: string) {
   if (!a) return { skipped: true }
   try {
     const topic = ev.topic ? `${ev.title} — ${ev.topic}` : ev.title
-    const z = await upsertZoom(a, ev.zoom_kind === 'webinar' ? 'webinar' : 'meeting', ev.zoom_webinar_id, topic, ev.event_date, ev.start_time, ev.end_time, !!ev.webinar_id)
+    // a webinar date has Zoom registration, unless the webinar's "Need registration?" is off (a plain meeting)
+    let reg = !!ev.webinar_id
+    if (reg) {
+      const { data: w } = await admin.from('webinars').select('needs_registration').eq('id', String(ev.webinar_id)).maybeSingle()
+      if (w && w.needs_registration === false) reg = false
+    }
+    const z = await upsertZoom(a, ev.zoom_kind === 'webinar' ? 'webinar' : 'meeting', ev.zoom_webinar_id, topic, ev.event_date, ev.start_time, ev.end_time, reg)
     await admin
       .from('events')
       .update({ zoom_webinar_id: z.id, meeting_link: z.join_url || ev.meeting_link, zoom_start_url: z.start_url, zoom_password: z.password, zoom_error: null, zoom_pull_count: 0, zoom_pulled_at: null })
@@ -593,6 +599,9 @@ const evKey = (e: Row) => `${e.event_date}|${e.start_time}|${e.end_time}`
  * rescheduled date, gives a date moved to a day the repeat doesn't cover its own meeting, removes the occurrences of
  * deleted dates, and keeps each date's occurrence id / links on its event.
  */
+/** a recurring webinar's registration: each date (occurrence) on its own, or none when "Need registration?" is off */
+const seriesReg = (w: Row) => (w.needs_registration === false ? { approval_type: 2 } : { approval_type: 0, registration_type: 2 })
+
 async function syncWebinarSeries(admin: SupabaseClient, webinarId: string, rule: string | null) {
   const { data: w } = await admin.from('webinars').select('*').eq('id', webinarId).maybeSingle()
   if (!w || w.archived_at || w.repeat !== 'weekly') return { skipped: true }
@@ -639,9 +648,8 @@ async function syncWebinarSeries(admin: SupabaseClient, webinarId: string, rule:
           recurrence: recurrence(),
           settings: {
             // people are registered by the workflow for one date (occurrence) each, approved straight away, each with
-            // their own link; Zoom's own emails off
-            approval_type: 0,
-            registration_type: 2,
+            // their own link; Zoom's own emails off. "Need registration?" off: no registration (join with the plain link)
+            ...seriesReg(w),
             registrants_email_notification: false,
             registrants_confirmation_email: false,
             auto_recording: a.cloud_record ? 'cloud' : 'none',
@@ -653,10 +661,12 @@ async function syncWebinarSeries(admin: SupabaseClient, webinarId: string, rule:
       }
       zid = String(made.id)
       await admin.from('webinars').update({ zoom_series_id: zid }).eq('id', webinarId)
-      try {
-        await zoom(a, 'PATCH', `/meetings/${zid}/registrants/questions`, { questions: [{ field_name: 'last_name', required: true }, { field_name: 'phone', required: true }] })
-      } catch (e) {
-        console.log('zoom registrant questions', zid, (e as Error).message)
+      if (w.needs_registration !== false) {
+        try {
+          await zoom(a, 'PATCH', `/meetings/${zid}/registrants/questions`, { questions: [{ field_name: 'last_name', required: true }, { field_name: 'phone', required: true }] })
+        } catch (e) {
+          console.log('zoom registrant questions', zid, (e as Error).message)
+        }
       }
     } else if (rule == null || w.zoom_series_rule !== rule) {
       // the schedule / name changed: the whole recurring meeting
@@ -666,6 +676,7 @@ async function syncWebinarSeries(admin: SupabaseClient, webinarId: string, rule:
           topic,
           duration,
           timezone: 'Asia/Kolkata',
+          settings: seriesReg(w),
           ...(first ? { start_time: `${first.event_date}T${hms(String(w.start_time))}`, recurrence: recurrence() } : {}),
         })
       } catch (e) {
@@ -2821,6 +2832,7 @@ Deno.serve(async (req) => {
     const { data: w } = await asCaller.from('webinars').select('id, tenant_id, title, audience, audience_courses, archived_at').eq('id', String(b.webinar_id ?? '')).maybeSingle()
     if (!w || w.archived_at) return fail('Webinar not found.', 404)
     if (w.audience !== 'csv' && w.audience !== 'courses') return json({ registered: 0 })
+    // "Need registration?" off: nobody is registered (webinar_reg_event gives no date)
     try {
       return json(await audienceNow(admin, w as Row))
     } catch (e) {
