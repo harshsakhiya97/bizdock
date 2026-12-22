@@ -4,6 +4,7 @@
 //   POST { tenant_id, action: 'meta' }  → { branches, statuses, types, courses }
 //   POST { tenant_id, action: 'enquiries' | 'students', from, to, branches[], exclude[], status, type, lead, course, q, report_id, page, per }
 //        → { rows, total, month, sums }
+//   POST { tenant_id, action: 'audience', kinds: ('enquiries' | 'students')[], courses[], branches[] | report_ids[] } → { total, rows: [{ name, phone, email }] }
 //   POST { tenant_id, action: 'report_count', report_id }  → { total, parts, tags }
 //   POST { tenant_id, action: 'start_report', workflow_id } → { started }   (workflow "From a report": a run per person, no lead)
 //   POST { tenant_id, action: 'sync_reports' } + x-cron-secret (every 5 min): a workflow with a start time (trigger start_at) is queued
@@ -277,6 +278,62 @@ Deno.serve(async (req) => {
       return { started: fresh.length, stopped, people: want.size }
     }
 
+    // Webinar → Participants → Pride Student: the people of the ERP's Enquiry and / or Student lists (of some courses and
+    // branches; none = all), or of some workflow reports, with what a webinar registration needs. Only reads, as everything here.
+    if (body.action === 'audience') {
+      const people: { name: string; phone: string; email: string }[] = []
+      const seen = new Set<string>()
+      const add = (name: unknown, phone: unknown, email: unknown) => {
+        const ph = String(phone ?? '').replace(/\D/g, '').slice(-10)
+        const em = String(email ?? '').trim().toLowerCase()
+        const k = em || ph
+        if (!k || seen.has(`e:${em}`) || seen.has(`p:${ph}`)) return
+        if (em) seen.add(`e:${em}`)
+        if (ph) seen.add(`p:${ph}`)
+        if (people.length < MAX_MEMBERS) people.push({ name: clean(name), phone: String(phone ?? ''), email: em })
+      }
+      const reportIds = (Array.isArray(body.report_ids) ? body.report_ids : []).map(String).filter(Boolean)
+      if (reportIds.length) {
+        for (const id of reportIds) {
+          const r = await loadReport(id)
+          if (!r) continue
+          for (const m of await members(r)) add(m.name, m.phone, m.email)
+        }
+        return json({ total: people.length, rows: people })
+      }
+      const kinds = (Array.isArray(body.kinds) ? body.kinds : [body.kind]).filter((k) => k === 'enquiries' || k === 'students') as ('enquiries' | 'students')[]
+      const courses = nums(body.courses)
+      const branches = brs.length ? nums(body.branches).filter((x) => brs.some((b) => b.id === x)) : []
+      let total = 0
+      for (const kind of kinds.length ? kinds : (['students'] as const)) {
+        const enq = kind === 'enquiries'
+        const [w, p] = enq ? enqWhere({ branches }) : stuWhere({ branches })
+        let cw = courses.length ? ` AND (${courses.map(() => `FIND_IN_SET(?, s.${enq ? 'enquiry_course_master_ids' : 'course_master_ids'})`).join(' OR ')})` : ''
+        let cp: unknown[] = courses.map(String)
+        let tot: { n: number }[]
+        try {
+          tot = await q<{ n: number }>(`SELECT COUNT(*) AS n FROM student_master_dashboard s WHERE ${w}${cw}`, [...p, ...cp])
+        } catch (e) {
+          if (!enq || !/unknown column/i.test((e as Error).message)) throw e
+          // no course ids on an enquiry: matched by the course's name in its course list (joined with <br>)
+          const names = await q<{ name: string }>(`SELECT course_name AS name FROM course_master WHERE course_master_id IN (${courses.map(() => '?').join(',')})`, courses)
+          cw = names.length
+            ? ` AND (${names.map(() => "CONCAT('<br>', REPLACE(COALESCE(s.enquiry_course_full_names, ''), '<br />', '<br>'), '<br>', REPLACE(COALESCE(s.enquiry_course_names, ''), '<br />', '<br>'), '<br>') LIKE ?").join(' OR ')})`
+            : ' AND 1=0'
+          cp = names.map((n) => `%<br>${n.name.trim()}<br>%`)
+          tot = await q<{ n: number }>(`SELECT COUNT(*) AS n FROM student_master_dashboard s WHERE ${w}${cw}`, [...p, ...cp])
+        }
+        total += Number(tot[0]?.n ?? 0)
+        if (body.count) continue
+        const rows = await q<{ name: string | null; phone: string | null; whatsapp: string | null; email: string | null }>(
+          `SELECT s.student_name AS name, s.phone, s.whatsapp, s.email
+             FROM student_master_dashboard s WHERE ${w}${cw} ORDER BY s.student_master_id LIMIT ?`,
+          [...p, ...cp, MAX_MEMBERS],
+        )
+        for (const r of rows) add(r.name, r.phone || r.whatsapp, r.email)
+      }
+      return json({ total, rows: people })
+    }
     if (body.action === 'meta') {
       const [types, courses] = await Promise.all([
         q<{ name: string }>(`SELECT DISTINCT enquiry_type AS name FROM student_master_dashboard WHERE is_delete ${ND} AND enquiry_type IS NOT NULL AND enquiry_type <> '' ORDER BY name`),

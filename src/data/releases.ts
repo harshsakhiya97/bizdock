@@ -13,6 +13,14 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '1.07',
+    date: '2026-12-22',
+    title: 'Pride ERP: webinar participants from several lists, branches and reports',
+    improved: [
+      'pride-erp audience (Webinar → Participants → Pride Student): the Enquiry and / or Student lists together, filtered by courses and branches, or the people of some workflow reports; each person once (by email / phone). Read-only, as before.',
+    ],
+  },
+  {
     version: '1.06',
     date: '2026-12-22',
     title: 'Webinars: Need registration?',
