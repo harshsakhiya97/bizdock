@@ -13,6 +13,17 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.98',
+    date: '2026-12-22',
+    title: 'AI summary falls back to Claude when Gemini fails',
+    fixed: [
+      'Zoom recordings: when Gemini fails (for example its quota is used up), BizDock writes the AI Transcript and AI Summary with Claude from Zoom\'s own transcript, using the Claude key in Connections, and adds the lead note as before. Needs "Create audio transcript" on in the Zoom account.',
+    ],
+    improved: [
+      'Dr. Amiett Kumar: Zoom recordings play from BizDock Drive (workspace flag rec-drive-player).',
+    ],
+  },
+  {
     version: '0.97',
     date: '2026-12-22',
     title: 'Reports find courses by TagMango id, Inner Circle sheet export',

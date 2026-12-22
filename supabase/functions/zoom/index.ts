@@ -1155,6 +1155,37 @@ async function claudeCheck(admin: SupabaseClient, tenantId: string, transcript: 
   return { transcript: t, summary: String(out.summary ?? '').trim() }
 }
 
+/**
+ * Gemini didn't work (no key, quota used up, an error): Claude reads Zoom's own transcript (when Zoom made one: Zoom
+ * account → Recording → "Create audio transcript"), names the speakers, fixes spellings and writes the summary.
+ * Claude can't listen to audio, so without Zoom's transcript there is nothing to fall back on. false = not done.
+ */
+async function claudeFromZoom(admin: SupabaseClient, r: Row, deadline: number): Promise<boolean> {
+  const zt = String(r.zoom_transcript ?? '').trim()
+  if (!zt) return false
+  const { data: att } = await admin
+    .from('zoom_attendance')
+    .select('name')
+    .eq(r.meeting_id ? 'meeting_id' : 'event_id', r.meeting_id ?? r.event_id)
+    .limit(200)
+  const names = [...new Set(((att ?? []) as { name: string | null }[]).map((x) => String(x.name ?? '').trim()).filter((n) => n && !n.includes('@')))]
+  const fixed = await claudeCheck(admin, String(r.tenant_id), zt, names, deadline)
+  if (!fixed?.summary) return false
+  await admin
+    .from('meeting_recordings')
+    .update({ transcript: fixed.transcript || null, summary: fixed.summary, ai_status: 'done', ai_error: null, ai_at: new Date().toISOString() })
+    .eq('id', String(r.id))
+  if (r.meeting_id && !r.note_added) {
+    const { data: m } = await admin.from('meetings').select('lead_id, meeting_date, kind').eq('id', r.meeting_id).maybeSingle()
+    if (m?.lead_id && m.kind !== 'team') {
+      const day = new Date(`${m.meeting_date}T00:00:00`).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' })
+      await admin.from('lead_activities').insert({ tenant_id: r.tenant_id, lead_id: m.lead_id, kind: 'note', note: `Meeting summary (${day}, from the recording)\n\n${fixed.summary}` })
+      await admin.from('meeting_recordings').update({ note_added: true }).eq('id', String(r.id))
+    }
+  }
+  return true
+}
+
 /** one claimed recording: copy its files, then the transcript and summary (and the note on the lead) */
 /**
  * A meeting made from an imported Zoom recording (Auto-import recordings): its title becomes "<client> - <purpose>"
@@ -1260,6 +1291,8 @@ async function workRecording(admin: SupabaseClient, id: string, deadline: number
   if (r.copy_status !== 'done' || r.ai_status !== 'waiting' || Date.now() > deadline - 150_000) return
   const g = await geminiFor(admin, r.tenant_id)
   if ('error' in g) {
+    // no Gemini: Claude from Zoom's own transcript, when there is one
+    if (await claudeFromZoom(admin, r, deadline).catch((e) => (console.log('claude from zoom', (e as Error).message), false))) return
     await admin.from('meeting_recordings').update({ ai_status: 'skipped', ai_error: g.error }).eq('id', id)
     return
   }
@@ -1333,6 +1366,8 @@ async function workRecording(admin: SupabaseClient, id: string, deadline: number
       }
     }
   } catch (e) {
+    // Gemini failed (quota used up, key, the file): Claude from Zoom's own transcript, when there is one
+    if (await claudeFromZoom(admin, r, deadline).catch((e2) => (console.log('claude from zoom', (e2 as Error).message), false))) return
     const tries = Number(r.ai_tries) + 1
     await admin.from('meeting_recordings').update({ ai_tries: tries, ai_error: (e as Error).message.slice(0, 300), ai_status: tries >= 3 ? 'error' : 'waiting' }).eq('id', id)
   } finally {
