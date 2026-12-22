@@ -13,6 +13,14 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '1.03',
+    date: '2026-12-22',
+    title: 'Webinar registration counts leave out moved registrations',
+    improved: [
+      'webinar_reg_counts: a registration moved to another session (Leads → Webinars board) counts on its new session only.',
+    ],
+  },
+  {
     version: '1.02',
     date: '2026-12-22',
     title: 'Webinar registration counts worked out in the database',
