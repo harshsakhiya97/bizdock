@@ -13,6 +13,17 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.97',
+    date: '2026-12-22',
+    title: 'Reports find courses by TagMango id, Inner Circle sheet export',
+    fixed: [
+      'Reports (Dr. Amiett Kumar): Method and Vision Board 2027 went empty, and Advanced NLP fell out of Advanced courses (into Other courses), when TagMango renamed those courses. They now go by the TagMango id: private.mgmt_group_courses keeps each id with its current name, updated by a trigger on a rename.',
+    ],
+    improved: [
+      'Database: ic_sheet_export(tenant, year), the CRM\'s copy of the "Inner Circle - Payments Tracker" tab of a year in its columns (Payable, Old Due, Due Till Date, Renewal Amount, Paid Till Date, Pending, Bank / Amount / Date), to check the import against the sheet.',
+    ],
+  },
+  {
     version: '0.96',
     date: '2026-12-22',
     title: 'Zoom recordings play from BizDock Drive',
