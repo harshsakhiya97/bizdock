@@ -13,6 +13,16 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '1.00',
+    date: '2026-12-22',
+    title: 'Report lists ready sooner, and synced again when opened',
+    improved: [
+      'Reports (people behind a number): a list opened once is kept ready for 30 days (was 3), and the background refresh may spend 4 minutes a run on them (was 2), oldest first.',
+      'mgmt_people_warm: opening one tab of a box gets its other tabs ready in the background (queue report_people_queue, cron reports-people-warm every minute).',
+      'mgmt_people_synced (when a list was last worked out) and mgmt_people_resync (work it out again now), for "Last synced" and the sync on opening.',
+    ],
+  },
+  {
     version: '0.99',
     date: '2026-12-22',
     title: 'Client apps say “Admin Drive”',
