@@ -13,6 +13,14 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '1.02',
+    date: '2026-12-22',
+    title: 'Webinar registration counts worked out in the database',
+    new: [
+      'webinar_reg_counts(p_tenant): registrations per webinar date, access checked once per date; used by the calendar\'s "X registered" (Amiett 0.86).',
+    ],
+  },
+  {
     version: '1.01',
     date: '2026-12-22',
     title: 'Amiett: simpler webinar form',
