@@ -13,6 +13,14 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '0.99',
+    date: '2026-12-22',
+    title: 'Client apps say “Admin Drive”',
+    improved: [
+      'Pride and Dr. Amiett Kumar apps: the recording panel and Connections → Zoom now say “Admin Drive” instead of “BizDock Drive” (From Admin Drive, being saved to Admin Drive). The admin app keeps the name BizDock Drive.',
+    ],
+  },
+  {
     version: '0.98',
     date: '2026-12-22',
     title: 'AI summary falls back to Claude when Gemini fails',
