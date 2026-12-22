@@ -13,6 +13,14 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '1.04',
+    date: '2026-12-22',
+    title: 'Parikshit: Zoom webhook in the Add form and the prompt',
+    improved: [
+      'Parikshit Sir: Connections → Zoom shows the webhook address before Connect (the connection id is made when the form opens), the Zoom prompt adds the webhook too, and the site gets api/zoom-webhook.php.',
+    ],
+  },
+  {
     version: '1.03',
     date: '2026-12-22',
     title: 'Webinar registration counts leave out moved registrations',
