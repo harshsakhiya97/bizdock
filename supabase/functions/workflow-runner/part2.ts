@@ -302,6 +302,8 @@ export async function runEvent(admin: SupabaseClient, run: Run, wf: Row, state: 
 /**
  * Register for webinar: the lead on the webinar's coming date (the next one; if one is on now, the one after), on Zoom
  * with their own join link (and a short link of it). Registering again for the same date gives the same link.
+ * "Who joins each date?" (webinars.reg_mode): "Day 1's people only" always Day 1, until its registration closes;
+ * "Day 1's people + new registrations" the coming date. The zoom function's day1_copy then puts them on the later dates.
  */
 export async function registerWebinar(admin: SupabaseClient, run: Run, wf: Row, d: Record<string, unknown>, ctx: Ctx): Promise<{ wait: string } | { eventId: string; vars: Record<string, string>; detail: string }> {
   if (!run.lead_id) throw new Error(run.is_test ? 'A test run has no lead to register: try it with a real form post.' : 'No lead to register: add a Get lead details step before this one.')
@@ -311,7 +313,7 @@ export async function registerWebinar(admin: SupabaseClient, run: Run, wf: Row, 
     webinarId = (data?.id as string | undefined) ?? ''
   }
   if (!webinarId) throw new Error('Pick the webinar to register for.')
-  const { data: w } = await admin.from('webinars').select('id, title, tenant_id, archived_at').eq('id', webinarId).maybeSingle()
+  const { data: w } = await admin.from('webinars').select('id, title, tenant_id, archived_at, reg_mode').eq('id', webinarId).maybeSingle()
   if (!w || w.tenant_id !== run.tenant_id || w.archived_at) throw new Error('The webinar was deleted.')
   // Leads → Webinars board: the run is for one session (the lead was moved to it); otherwise the coming date
   let eventId: string | null = null
@@ -320,10 +322,12 @@ export async function registerWebinar(admin: SupabaseClient, run: Run, wf: Row, 
     if (pick && pick.webinar_id === webinarId && !pick.is_cancelled) eventId = String(pick.id)
   }
   if (!eventId) {
-    const { data: up, error } = await admin.rpc('webinar_upcoming', { p_webinar: webinarId })
+    // the coming date; "Day 1's people only": Day 1 (the later dates follow by themselves), none once it closed
+    const { data: up, error } = await admin.rpc('webinar_reg_event', { p_webinar: webinarId })
     if (error) throw new Error(error.message)
     eventId = up ? String(up) : null
   }
+  if (!eventId && w.reg_mode === 'day1') throw new Error(`Registration for “${w.title}” is closed: only Day 1’s people join it.`)
   if (!eventId) throw new Error(`“${w.title}” has no coming date to register for.`)
   const { data: ev } = await admin.from('events').select('*').eq('id', String(eventId)).maybeSingle()
   if (!ev) throw new Error('The webinar date was deleted.')

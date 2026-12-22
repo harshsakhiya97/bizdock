@@ -171,6 +171,152 @@ const placeholderEmail = (phone: unknown) => {
   if (d.length === 10) d = `91${d}`
   return d.length >= 11 ? `${d}@noemail.bizdock.in` : ''
 }
+/**
+ * "Who joins each date?" = Day 1's people only / + new registrations: a registrant onto the webinar's later dates too. One Zoom call per Zoom
+ * meeting: a recurring meeting's dates go together, with all their occurrence ids (Zoom allows only 3 registrations a
+ * day per person per meeting, so one call a date would stop after 3). The dates of a meeting share its join link.
+ */
+async function copyDay1(admin: SupabaseClient, d: { tenant_id: string; webinar_id: string; lead_id: string; event_ids: string[] }) {
+  const { data: lead } = await admin.from('leads').select('first_name, last_name, email, phone').eq('id', d.lead_id).maybeSingle()
+  if (!lead) throw new Error('Lead not found.')
+  let email = String(lead.email ?? '').trim().toLowerCase()
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) email = placeholderEmail(lead.phone)
+  if (!email) throw new Error('The lead has no email or phone: Zoom needs one to register them.')
+  const body: Row = {
+    email,
+    first_name: String(lead.first_name ?? '').trim().slice(0, 64) || 'Guest',
+    last_name: String(lead.last_name ?? '').trim().slice(0, 64) || '-',
+    phone: String(lead.phone ?? '').trim() || '-',
+  }
+  const { data: evs } = await admin.from('events').select('id, title, event_date, zoom_webinar_id, zoom_occurrence_id, zoom_kind, zoom_account_id').in('id', d.event_ids)
+  const groups = new Map<string, Row[]>()
+  for (const e of (evs ?? []) as Row[]) {
+    const k = `${e.zoom_account_id}|${e.zoom_kind}|${e.zoom_webinar_id}`
+    groups.set(k, [...(groups.get(k) ?? []), e])
+  }
+  const added: Row[] = []
+  const errors: string[] = []
+  for (const list of groups.values()) {
+    const e0 = list[0]
+    const acc = await loadAccount(admin, e0.zoom_account_id)
+    if (!acc) {
+      errors.push('The webinar’s Zoom account was removed or switched off.')
+      continue
+    }
+    const occs = list.map((e) => String(e.zoom_occurrence_id ?? '')).filter(Boolean)
+    const q = occs.length ? `?occurrence_ids=${encodeURIComponent(occs.join(','))}` : ''
+    try {
+      const r = await zoom(acc, 'POST', `/${e0.zoom_kind === 'webinar' ? 'webinars' : 'meetings'}/${e0.zoom_webinar_id}/registrants${q}`, body)
+      if (!r.join_url) throw new Error('Zoom gave no join link for the registration.')
+      const rows = list.map((e) => ({ tenant_id: d.tenant_id, webinar_id: d.webinar_id, event_id: e.id, lead_id: d.lead_id, registrant_id: String(r.registrant_id ?? r.id ?? '') || null, join_url: String(r.join_url) }))
+      const { error } = await admin.from('webinar_registrations').upsert(rows, { onConflict: 'event_id,lead_id', ignoreDuplicates: true })
+      if (error) throw new Error(error.message)
+      added.push(...list)
+    } catch (e) {
+      errors.push((e as Error).message)
+    }
+  }
+  if (added.length) {
+    const days = added
+      .map((e) => String(e.event_date))
+      .sort()
+      .map((x) => new Date(`${x}T00:00:00Z`).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', timeZone: 'UTC' }))
+    await admin.from('lead_activities').insert({
+      tenant_id: d.tenant_id,
+      lead_id: d.lead_id,
+      kind: 'note',
+      note: `Registered for the later dates of the webinar “${String(added[0].title ?? '')}” too: ${days.join(', ')}`,
+    })
+  }
+  if (errors.length) throw new Error(errors.join(' · '))
+  return { added: added.length }
+}
+
+/** a person registered on one webinar date in Zoom (the date's occurrence on a recurring meeting) → their own join link */
+async function registerOn(acc: Account, ev: Row, p: { email?: unknown; first_name?: unknown; last_name?: unknown; phone?: unknown }) {
+  let email = String(p.email ?? '').trim().toLowerCase()
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) email = placeholderEmail(p.phone)
+  if (!email) throw new Error('No email or phone: Zoom needs one to register them.')
+  const body: Row = {
+    email,
+    first_name: String(p.first_name ?? '').trim().slice(0, 64) || 'Guest',
+    last_name: String(p.last_name ?? '').trim().slice(0, 64) || '-',
+    phone: String(p.phone ?? '').trim() || '-',
+  }
+  const occ = ev.zoom_occurrence_id ? `?occurrence_ids=${encodeURIComponent(String(ev.zoom_occurrence_id))}` : ''
+  const r = await zoom(acc, 'POST', `/${ev.zoom_kind === 'webinar' ? 'webinars' : 'meetings'}/${ev.zoom_webinar_id}/registrants${occ}`, body)
+  if (!r.join_url) throw new Error('Zoom gave no join link for the registration.')
+  return { registrant_id: String(r.registrant_id ?? r.id ?? ''), join_url: String(r.join_url) }
+}
+
+/**
+ * On saving a webinar with participants (an uploaded list / course students): its registration date made on Zoom and
+ * everyone registered on it straight away, instead of by the every-minute jobs (up to ~100 s, 5 at a time; the jobs
+ * do the rest). Each new registration starts the copy to the later dates ("Who joins each date?").
+ */
+async function audienceNow(admin: SupabaseClient, w: Row) {
+  const deadline = Date.now() + 100_000
+  const { data: evId } = await admin.rpc('webinar_reg_event', { p_webinar: w.id })
+  if (!evId) return { registered: 0, note: 'no date to register for' }
+  // the date's Zoom meeting is made by the database right after saving: wait for it (up to ~45 s)
+  let ev: Row | null = null
+  while (Date.now() < deadline - 55_000) {
+    const { data } = await admin.from('events').select('*').eq('id', String(evId)).maybeSingle()
+    ev = data as Row | null
+    if (!ev || ev.zoom_webinar_id || ev.zoom_error) break
+    await new Promise((r) => setTimeout(r, 2000))
+  }
+  if (!ev?.zoom_webinar_id) return { registered: 0, note: ev?.zoom_error ? `Zoom: ${ev.zoom_error}` : 'the Zoom meeting is still being made' }
+  const acc = await loadAccount(admin, ev.zoom_account_id)
+  if (!acc) return { registered: 0, note: 'the webinar’s Zoom account was removed or switched off' }
+  // who: the uploaded list's leads, or the active students of its courses
+  type P = { id: string; first_name: string | null; last_name: string | null; email: string | null; phone: string | null }
+  let people: P[] = []
+  if (w.audience === 'csv') {
+    const { data } = await admin.from('webinar_audience_people').select('lead:leads!inner(id, first_name, last_name, email, phone, is_archived)').eq('webinar_id', String(w.id)).not('lead_id', 'is', null)
+    people = ((data ?? []) as unknown as { lead: P & { is_archived: boolean } }[]).map((x) => x.lead).filter((l) => l && !l.is_archived)
+  } else if (w.audience === 'courses' && Array.isArray(w.audience_courses) && w.audience_courses.length) {
+    const { data } = await admin
+      .from('purchases')
+      .select('lead:leads!inner(id, first_name, last_name, email, phone, is_archived)')
+      .eq('tenant_id', String(w.tenant_id))
+      .eq('status', 'active')
+      .in('product_id', w.audience_courses as string[])
+      .limit(5000)
+    people = ((data ?? []) as unknown as { lead: P & { is_archived: boolean } }[]).map((x) => x.lead).filter((l) => l && !l.is_archived)
+  }
+  const seen = new Set<string>()
+  people = people.filter((p) => (p.email || p.phone) && !seen.has(p.id) && seen.add(p.id))
+  // not already on the date (the every-minute jobs leave a webinar alone for 3 minutes after it's saved)
+  const { data: have } = await admin.from('webinar_registrations').select('lead_id').eq('event_id', String(ev.id))
+  const done = new Set(((have ?? []) as { lead_id: string }[]).map((x) => x.lead_id))
+  const todo = people.filter((p) => !done.has(p.id))
+  let registered = 0
+  const errors: string[] = []
+  const via = w.audience === 'csv' ? ' (from its uploaded list)' : ' (a student of its courses)'
+  const day = new Date(`${String(ev.event_date)}T00:00:00Z`).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric', timeZone: 'UTC' })
+  for (let i = 0; i < todo.length && Date.now() < deadline; i += 5) {
+    await Promise.all(
+      todo.slice(i, i + 5).map(async (p) => {
+        try {
+          const z = await registerOn(acc, ev!, p)
+          const { data: ins } = await admin
+            .from('webinar_registrations')
+            .upsert({ tenant_id: w.tenant_id, webinar_id: w.id, event_id: ev!.id, lead_id: p.id, registrant_id: z.registrant_id || null, join_url: z.join_url }, { onConflict: 'event_id,lead_id', ignoreDuplicates: true })
+            .select('id')
+          if (ins?.length) {
+            registered++
+            await admin.from('lead_activities').insert({ tenant_id: w.tenant_id, lead_id: p.id, kind: 'note', note: `Registered for the webinar “${String(ev!.title)}” on ${day}${via}` })
+          }
+        } catch (e) {
+          errors.push((e as Error).message)
+        }
+      }),
+    )
+  }
+  return { registered, left: Math.max(0, todo.length - registered - errors.length), errors: errors.slice(0, 3) }
+}
+
 const hostOf = (a: Account) => encodeURIComponent((a.host_email ?? '').trim() || 'me')
 const hms = (t: string) => (t.length === 5 ? `${t}:00` : t.slice(0, 8))
 const minutesBetween = (a: string, b: string) => {
@@ -2310,6 +2456,32 @@ Deno.serve(async (req) => {
       }
       return json({ done })
     }
+    if (action === 'day1_copy') {
+      // "Who joins each date?" = Day 1's people (+ new registrations): registrants onto the later dates (up to ~25 s a call)
+      const deadline = Date.now() + 25_000
+      const { data: due } = await admin.rpc('webinar_day1_due', { p_limit: 30 })
+      const done = []
+      for (const d of (due ?? []) as { reg_id: string; tenant_id: string; webinar_id: string; lead_id: string; event_ids: string[] }[]) {
+        if (Date.now() > deadline) break
+        // claimed: two runs at once (a registration's start + the every-minute job) never register the same person twice
+        // (Zoom allows 3 a day per person per meeting)
+        const { data: claimed } = await admin
+          .from('webinar_registrations')
+          .update({ copy_tried_at: new Date().toISOString(), copy_error: null })
+          .eq('id', d.reg_id)
+          .or(`copy_tried_at.is.null,copy_tried_at.lt.${new Date(Date.now() - 20 * 3600_000).toISOString()}`)
+          .select('id')
+        if (!claimed?.length) continue
+        try {
+          done.push({ reg: d.reg_id, ...(await copyDay1(admin, d)) })
+        } catch (e) {
+          const m = (e as Error).message.slice(0, 300)
+          await admin.from('webinar_registrations').update({ copy_error: m }).eq('id', d.reg_id)
+          done.push({ reg: d.reg_id, error: m })
+        }
+      }
+      return json({ done })
+    }
     if (action === 'rec_titles') {
       // imported recordings' meetings still named after Zoom's topic → "<client> - <purpose>" (up to 15 a call)
       const { data: recs } = await admin
@@ -2643,6 +2815,18 @@ Deno.serve(async (req) => {
   })
   const { data: me } = await asCaller.auth.getUser()
   if (!me.user) return fail('Please log in again.', 401)
+
+  if (action === 'audience_now') {
+    // the webinar is saved in the app: its participants registered on Zoom straight away (only someone who can see it)
+    const { data: w } = await asCaller.from('webinars').select('id, tenant_id, title, audience, audience_courses, archived_at').eq('id', String(b.webinar_id ?? '')).maybeSingle()
+    if (!w || w.archived_at) return fail('Webinar not found.', 404)
+    if (w.audience !== 'csv' && w.audience !== 'courses') return json({ registered: 0 })
+    try {
+      return json(await audienceNow(admin, w as Row))
+    } catch (e) {
+      return fail((e as Error).message)
+    }
+  }
 
   if (action === 'test') {
     // only people who can read the keys (row security)

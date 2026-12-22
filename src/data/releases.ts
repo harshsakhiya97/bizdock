@@ -13,6 +13,20 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '1.05',
+    date: '2026-12-22',
+    title: 'Webinars: who joins each date, instant registration',
+    new: [
+      'webinars.reg_mode (each / day1 / carry) with webinar_reg_event, webinar_day1_due and the zoom function’s day1_copy: registrants put on the later dates in one Zoom call per meeting (Zoom allows 3 registrations a day per person per meeting).',
+    ],
+    improved: [
+      'zoom function audience_now: on saving a webinar its uploaded list / course students are registered straight away; the every-minute jobs leave a just-saved webinar alone for 3 minutes.',
+      'A new registration starts the copy to the later dates at once (trigger, at most every 10 s), claimed so no one is registered twice.',
+      'workflow-runner: Register for webinar follows reg_mode (Day 1 only, closed after Day 1).',
+      'Pride: the webinar-recurring flag.',
+    ],
+  },
+  {
     version: '1.04',
     date: '2026-12-22',
     title: 'Parikshit: Zoom webhook in the Add form and the prompt',
