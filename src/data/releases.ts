@@ -13,6 +13,14 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '1.01',
+    date: '2026-12-22',
+    title: 'Amiett: simpler webinar form',
+    removed: [
+      'Amiett app (0.85): the Business field, the "Webinar" / "WhatsApp group link" / "Lead categories" headings and the Host note removed from the webinar form.',
+    ],
+  },
+  {
     version: '1.00',
     date: '2026-12-22',
     title: 'Report lists ready sooner, and synced again when opened',
