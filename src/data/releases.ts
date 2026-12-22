@@ -13,6 +13,14 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '1.08',
+    date: '2026-12-22',
+    title: 'Pride 1.02: side menu in sections',
+    improved: [
+      'Pride: side menu in sections (Overview, Leads, Studio, Billing, Growth, Utility, Team, Settings) with a new look for the selected page; Access Control follows the same sections.',
+    ],
+  },
+  {
     version: '1.07',
     date: '2026-12-22',
     title: 'Pride ERP: webinar participants from several lists, branches and reports',
