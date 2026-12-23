@@ -13,6 +13,15 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '1.17',
+    date: '2026-12-23',
+    title: 'New client: OnO Creators; default password for new clients',
+    new: [
+      'New client OnO Creators (Akhil): workspace, theme and its own app at /ono-crm/.',
+      'Every new client starts with the standard default password for new logins (it can be changed per client). Existing clients are unchanged.',
+    ],
+  },
+  {
     version: '1.16',
     date: '2026-12-23',
     title: 'Webinars for every team member (Pride, Amiett, Parikshit)',
