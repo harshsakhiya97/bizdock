@@ -13,6 +13,14 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '1.12',
+    date: '2026-12-23',
+    title: 'Pride: Leads Webinars board removed',
+    removed: [
+      'Pride app: the Leads → Webinars board view (Parikshit keeps it).',
+    ],
+  },
+  {
     version: '1.11',
     date: '2026-12-23',
     title: 'Amiett: recurring dates as chips',
