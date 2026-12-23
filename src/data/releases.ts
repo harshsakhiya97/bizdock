@@ -13,6 +13,14 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '1.13',
+    date: '2026-12-23',
+    title: 'Parikshit: own domain crm.joinpj.com',
+    fixed: [
+      'Parikshit app (0.70): .htaccess serves the /happy-os/ files from the folder on the own domain (crm.joinpj.com), as Amiett’s does.',
+    ],
+  },
+  {
     version: '1.12',
     date: '2026-12-23',
     title: 'Pride: Leads Webinars board removed',
