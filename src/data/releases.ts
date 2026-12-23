@@ -13,6 +13,15 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '1.15',
+    date: '2026-12-23',
+    title: 'Owners: several per workspace; only Owners and support edit them',
+    improved: [
+      'guard_member_level: an Owner can add an Owner, make someone Owner and edit an Owner while the role stays Owner (before only support could, so an Owner couldn’t fix their own details); only support takes the Owner role away; everyone else is refused as before. All workspaces.',
+      'Parikshit app (0.72): the Owner card’s “+ Owner”, no Teams section for Owners, Owner rows editable only by Owners and support.',
+    ],
+  },
+  {
     version: '1.14',
     date: '2026-12-23',
     title: 'Parikshit: pages open on crm.joinpj.com',
