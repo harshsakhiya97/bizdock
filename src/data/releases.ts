@@ -13,6 +13,19 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '1.09',
+    date: '2026-12-23',
+    title: 'Webinars: Workflow config, recording link, WhatsApp group / channel',
+    new: [
+      'workflow-runner: Get recording link step (wait_recording) → {{webinar_recording_link}}: the webinar date’s recording as a watch link (recording_share_links, video only, never expiring), waiting up to 6 hours after the end.',
+      'webinars.wf_config (Workflow config) and reg_add_leads; webinar-lead-tags (Pride, Amiett, Parikshit): a lead registered for a webinar is tagged with its name.',
+      'webinars.wa_kind (group / channel) and wa_link: one WhatsApp link for a channel, or a group when the same people are on every date; group links may be channels too.',
+    ],
+    fixed: [
+      'zoom_account_busy leaves out cancelled dates and deleted webinars.',
+    ],
+  },
+  {
     version: '1.08',
     date: '2026-12-22',
     title: 'Pride 1.02: side menu in sections',

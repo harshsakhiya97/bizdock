@@ -17,7 +17,7 @@ import { interaktSend } from '../_shared/interakt.ts'
 import { waAccount } from '../_shared/wa_account.ts'
 import { hellorixSend } from '../_shared/hellorix_wa.ts'
 // the second half of the runner (one file was too big to deploy in one piece)
-import { WEEK_MS, appUrl, bulkBase, fill, istParts, makeZoomMeeting, nextWeekly, niceDate, niceTime, parseWhen, registerWebinar, runEvent, sendNotices, sendWhatsApp, varValue, waNumber, webinarAnalytics, webinarVars, weeklyRowMin } from './part2.ts'
+import { WEEK_MS, appUrl, bulkBase, fill, istParts, makeZoomMeeting, nextWeekly, niceDate, niceTime, parseWhen, recordingLink, registerWebinar, runEvent, sendNotices, sendWhatsApp, varValue, waNumber, webinarAnalytics, webinarVars, weeklyRowMin } from './part2.ts'
 
 export const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } })
 
@@ -426,6 +426,33 @@ async function advance(admin: SupabaseClient, run: Run) {
         const last = log[log.length - 1]
         if (!last || last.node_id !== n.id || last.status !== 'waiting') note(n, 'waiting', `Waiting for Zoom's data of “${ev.title}” (checked every minute after the end)`)
         // node_id stays on the step before, so the next run checks again
+        return save({ status: 'waiting', node_id: at, next_at: new Date(next).toISOString() })
+      }
+    } else if (n.type === 'wait_recording') {
+      // Get recording link: the webinar date has ended and its Zoom recording is in → {{webinar_recording_link}}
+      // (checked every 3 minutes); after 6 hours without one, it carries on with the link empty
+      const ev = await runEvent(admin, run, wf as Record<string, unknown>, state)
+      if (!ev) {
+        const msg = 'No webinar date for this lead: register them first (Register for webinar) or start from a Before / After webinar trigger.'
+        note(n, 'failed', msg)
+        return save({ status: 'failed', node_id: at, error: msg })
+      }
+      const endAt = Date.parse(`${ev.event_date}T${String(ev.end_time ?? ev.start_time ?? '23:00').slice(0, 5)}:00+05:30`)
+      let link: string | null = null
+      try {
+        link = await recordingLink(admin, ev)
+      } catch (e) {
+        console.log('recording link', (e as Error).message)
+      }
+      if (link || Date.now() > endAt + 6 * 3600_000) {
+        const vars = { webinar_recording_link: link ?? '' }
+        state.vars = { ...(state.vars ?? {}), ...vars }
+        Object.assign(ctx.vars, vars)
+        note(n, 'ok', link ? `Recording of “${ev.title}” (${ev.event_date}): ${link}` : `No recording of “${ev.title}” 6 hours after the end: carried on without it`)
+      } else {
+        const next = Math.max(Date.now() + 3 * 60_000, endAt + 20 * 60_000)
+        const last = log[log.length - 1]
+        if (!last || last.node_id !== n.id || last.status !== 'waiting') note(n, 'waiting', `Waiting for the recording of “${ev.title}” (checked every 3 minutes after the end)`)
         return save({ status: 'waiting', node_id: at, next_at: new Date(next).toISOString() })
       }
     } else if (n.type === 'webinar_analytics') {

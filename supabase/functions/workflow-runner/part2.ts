@@ -286,6 +286,39 @@ function webinarVarsOf(ev: Row, reg: { join_url?: string | null; short_link?: st
 }
 
 /** the webinar date of this run: its own (Before / After webinar), the one registered earlier in it, else the lead's latest */
+/**
+ * Get recording link: the webinar date's Zoom recording as a link anyone can open to watch it (<app>/zoom/<token>, the
+ * video only, never expiring; one link per recording, made once). Null while the recording isn't in yet.
+ */
+export async function recordingLink(admin: SupabaseClient, ev: Row): Promise<string | null> {
+  const { data: rec } = await admin
+    .from('meeting_recordings')
+    .select('id, tenant_id')
+    .eq('event_id', String(ev.id))
+    .eq('source', 'zoom')
+    .order('created_at')
+    .limit(1)
+    .maybeSingle()
+  if (!rec) return null
+  const { data: had } = await admin
+    .from('recording_share_links')
+    .select('token')
+    .eq('recording_id', rec.id)
+    .is('created_by', null)
+    .is('expires_at', null)
+    .eq('show_video', true)
+    .limit(1)
+    .maybeSingle()
+  let token = (had?.token as string | undefined) ?? ''
+  if (!token) {
+    const { data: made, error } = await admin.from('recording_share_links').insert({ tenant_id: rec.tenant_id, recording_id: rec.id, show_video: true, created_by: null }).select('token').single()
+    if (error) throw new Error(error.message)
+    token = String(made.token)
+  }
+  const base = await appUrl(admin, String(rec.tenant_id))
+  return base ? `${base}/zoom/${token}` : null
+}
+
 export async function runEvent(admin: SupabaseClient, run: Run, wf: Row, state: NonNullable<Run['state']>): Promise<Row | null> {
   let id = run.event_id ?? state.event_id ?? null
   if (!id && run.lead_id) {
