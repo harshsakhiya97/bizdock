@@ -13,6 +13,14 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '1.14',
+    date: '2026-12-23',
+    title: 'Parikshit: pages open on crm.joinpj.com',
+    fixed: [
+      'Parikshit app (0.71): the app’s folder follows the address it’s opened on (APP_BASE, as in Amiett), so crm.joinpj.com opens its pages.',
+    ],
+  },
+  {
     version: '1.13',
     date: '2026-12-23',
     title: 'Parikshit: own domain crm.joinpj.com',
