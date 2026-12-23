@@ -13,6 +13,14 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '1.10',
+    date: '2026-12-23',
+    title: 'Webinars: lead owner without a funnel',
+    new: [
+      'webinars.assign_cursor and trigger webinar_registrations_owner (private.webinar_reg_owner): a webinar with no funnel gives its registered leads that have no owner the lead owner from wf_config (assign_mode, assign_members; one person / round robin among active members).',
+    ],
+  },
+  {
     version: '1.09',
     date: '2026-12-23',
     title: 'Webinars: Workflow config, recording link, WhatsApp group / channel',
