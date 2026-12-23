@@ -13,6 +13,14 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '1.18',
+    date: '2026-12-23',
+    title: 'wa_chats: no more statement timeout',
+    fixed: [
+      'wa_chats (WhatsApp logs → Chats, Live chat count) timed out on big workspaces: the last message is read for the shown page only, and a member’s visible numbers are worked out once and hash-matched. Same result, 5–12× faster.',
+    ],
+  },
+  {
     version: '1.17',
     date: '2026-12-23',
     title: 'New client: OnO Creators; default password for new clients',
