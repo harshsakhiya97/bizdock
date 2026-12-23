@@ -13,6 +13,14 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '1.11',
+    date: '2026-12-23',
+    title: 'Amiett: recurring dates as chips',
+    fixed: [
+      'Amiett app: the recurring schedule’s dates (sched-dates) show as chips, as in Pride and Parikshit.',
+    ],
+  },
+  {
     version: '1.10',
     date: '2026-12-23',
     title: 'Webinars: lead owner without a funnel',
