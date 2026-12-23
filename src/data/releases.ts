@@ -13,6 +13,14 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '1.16',
+    date: '2026-12-23',
+    title: 'Webinars for every team member (Pride, Amiett, Parikshit)',
+    new: [
+      'Workspace flag webinars-all (Pride, Amiett, Parikshit): private.has_permission gives every active member the webinars permission (view / add / edit; view-only accounts stay view-only).',
+    ],
+  },
+  {
     version: '1.15',
     date: '2026-12-23',
     title: 'Owners: several per workspace; only Owners and support edit them',
