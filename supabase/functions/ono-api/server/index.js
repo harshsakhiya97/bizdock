@@ -1,6 +1,7 @@
 // OnO Creators: the server of the public creator site (/ono-in) and of its pages in the CRM.
 //   /ono-api/oi/*        public site (no login)
 //   /ono-api/oi-panel/*  CRM pages (the CRM's login, see team.js)
+//   /ono-api/oi-social/* the site's Listening page, opened with a PIN (social.js)
 //   /ono-api/internal/*  background work (own key, see secrets.js)
 import express from 'express';
 import crypto from 'node:crypto';
@@ -42,7 +43,7 @@ app.use('/api', (req, res, next) => {
 });
 
 const closed = (_req, _res, next) => next(new HttpError(404, 'Not found.')); // the old platform's admin and company logins
-app.use(['/api/oi', '/api/oi-panel'], onoScope);
+app.use(['/api/oi', '/api/oi-panel', '/api/oi-social'], onoScope);
 registerOnoIn(app, { admin: closed, owner: closed, wrap, HttpError });
 app.get('/api/health', wrap(async (_req, res) => res.json({ ok: !!(await get('SELECT 1 AS x')) })));
 

@@ -15,6 +15,7 @@ import { CATEGORIES, LANGUAGES, CPV, FMCG_ALSO, SCORE_PARTS, TIER2, cityName, ci
 import { registerListen, listenTick } from './onoin-listen.js';
 import { recordScores, registerRecords, leadSaved, audit } from './onoin-records.js';
 import { registerTeam } from './team.js';
+import { registerSocial } from './social.js';
 import { registerIclub } from './onoin-iclub.js';
 
 const now = () => Math.floor(Date.now() / 1000);
@@ -914,7 +915,7 @@ Rules:
   const { panel, owner: oiOwner } = registerTeam(app, { admin, HttpError, ensure, pub });
   const TEAMS = [['/api/admin/oi', [admin]], ['/api/oi-team', [owner, ownerOk]], ['/api/oi-panel', [panel]]];
   registerRecords(app, { teams: TEAMS, pub, HttpError, ensure, shown, card, CARD, liveSql, addIg: async (u) => { const m = await src.metaProfiles([u]); return { limited: m.limited || m.error, p: src.normProfile(m.found[0]) }; }, addCreator, fromIg });
-  registerListen(app, { teams: TEAMS, pub, HttpError, ensure });
+  registerListen(app, { teams: [...TEAMS, ['/api/oi-social', [registerSocial(app, { pub, HttpError })]]], pub, HttpError, ensure });
 
   // Add creators from a list (found on Google, an Excel sheet, a team member's notes). They are saved as new; the usual steps
   // then sort them (AI) and read their posts and numbers from Instagram when Meta's limit allows. Nothing is invented.
