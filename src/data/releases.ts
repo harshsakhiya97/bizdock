@@ -13,6 +13,15 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '1.24',
+    date: '2026-12-24',
+    title: 'Amiett: Video Editing module',
+    new: [
+      'Tables ve_settings, ve_editors, ve_types, ve_slabs (point tables by version), ve_targets, ve_videos, ve_changes (correction history) and notifications (the bell); functions ve_people, ve_videos_list, ve_offdays, ve_history, ve_points; cron ve-reminders (19:00 India: week on Saturday, 1st–15th on the 16th, month on its last day, only after the team started). Access enforced in the database: Video Editing leads, Owner, Admin / HR see all; editors only their own.',
+      'Amiett app (0.94): the Video Editing pages, and the Owner changes from Parikshit 0.72.',
+    ],
+  },
+  {
     version: '1.23',
     date: '2026-12-24',
     title: 'Creators and brand deals (OnO Creators)',
