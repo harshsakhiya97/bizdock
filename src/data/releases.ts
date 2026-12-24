@@ -13,6 +13,14 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '1.22',
+    date: '2026-12-24',
+    title: 'Razorpay payments page function (no more timeouts)',
+    new: [
+      'razorpay_payments_page(tenant, from, to, offset, limit): payments with their lead name, access checked once (Payments view or Funnels view), up to 1,000 a page. The apps’ History logs, Funnel → Payments and Funnel Ads report read through it, so they no longer time out on large accounts.',
+    ],
+  },
+  {
     version: '1.21',
     date: '2026-12-24',
     title: 'Razorpay: one run per account, and a new account starts at once',
