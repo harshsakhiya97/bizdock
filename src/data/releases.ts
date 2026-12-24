@@ -13,6 +13,15 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '1.29',
+    date: '2026-12-24',
+    title: 'Amiett: Post Calendar',
+    new: [
+      'Table sm_posts (posts planned per account and platform, with status; read with social_posts view, changed with social_posts edit); the page switched on for Amiett (extra_pages /social-posts); the client’s Post Tracker sheet imported (1,899 posts, source = sheet).',
+      'Amiett app (0.98): Post Calendar.',
+    ],
+  },
+  {
     version: '1.28',
     date: '2026-12-24',
     title: 'Amiett: tasks by team',
