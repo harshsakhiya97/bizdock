@@ -13,6 +13,12 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '1.28',
+    date: '2026-12-24',
+    title: 'Amiett: tasks by team',
+    improved: ['Amiett app (0.97): Tasks show a lead’s own teams and the teams under them (Admin / HR too); only an Owner sees an Owner. No database change.'],
+  },
+  {
     version: '1.27',
     date: '2026-12-24',
     title: 'Video Editing: times, yearly target, old points',
