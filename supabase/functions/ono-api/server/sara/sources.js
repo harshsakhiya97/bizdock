@@ -305,6 +305,15 @@ async function cmRead(username, fields) {
   const e = r.json?.error || {};
   return { row: null, code: e.code || r.status || -1, error: `${e.message || `Meta error ${r.status || r.err}`}${e.code ? ` (code ${e.code})` : ''}`, fatal: [10, 190, 200].includes(e.code) || RATE_CODES.has(e.code) };
 }
+// Is this Creator Marketplace token good? (asks about one well-known account)
+export async function metaCmTest(token, igId = cfg('meta_cm_ig_id')) {
+  if (!igId) throw new Error('Add the Instagram account ID too.');
+  const r = await http(`${GRAPH}/${encodeURIComponent(igId)}/creator_marketplace_creators?${new URLSearchParams({ username: 'virat.kohli', fields: 'id,username', access_token: token })}`, { timeoutMs: 30000 });
+  const e = r.json?.error;
+  if (r.ok || e?.code === 210) return 'Creator Marketplace works';
+  if (e && RATE_CODES.has(e.code)) return "the token is accepted. Meta's hourly limit is used up right now.";
+  throw new Error(e?.message || `Meta error ${r.status || r.err}`);
+}
 const HIDDEN = 210; // "User not visible": this creator is not shown to us, asking in another way does not help
 // Latest posts of one creator from the creator marketplace: views, likes, comments, and the brand tagged as partner.
 export async function metaCreatorMedia(username, posts = 30) {
