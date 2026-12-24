@@ -13,6 +13,14 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '1.20',
+    date: '2026-12-24',
+    title: 'Razorpay history import no longer times out in big workspaces',
+    fixed: [
+      'Razorpay: matching a payment to its lead uses the phone index and a new email index; in a workspace with ~1 lakh leads a batch of 100 timed out, so the history import stopped.',
+    ],
+  },
+  {
     version: '1.19',
     date: '2026-12-24',
     title: 'Razorpay: the full payment history comes in, not only the last 90 days',
