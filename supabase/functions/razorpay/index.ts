@@ -1,7 +1,8 @@
 // razorpay: a workspace's Razorpay payments (System Connections → Razorpay: Key ID + Key Secret), pulled from Razorpay's
 // API into razorpay_payments (Side menu → Payments → History logs).
 //
-//   POST { action: 'cron' } + header x-cron-secret   every 5 minutes: each connected account, from its last sync
+//   POST { action: 'cron', id? } + header x-cron-secret   every 5 minutes, one call per account (id; the database
+//                                                    sends them side by side, so each account gets a whole run): from its last sync
 //                                                    (7 days back again, so refunds / captures update) — first time 90 days;
 //                                                    payments still "authorized" are captured (auto-capture, once each);
 //                                                    then the history before that, 100 a run, back to the account's first
@@ -227,7 +228,10 @@ Deno.serve(async (req) => {
   if (cron) {
     const { data: secret } = await admin.rpc('workflow_cron_secret')
     if (!secret || cron !== secret) return fail('Not allowed', 401)
-    const { data } = await admin.from('integrations').select('id, tenant_id, config, is_enabled').eq('provider', 'razorpay').eq('is_enabled', true)
+    // one account (the database calls once per account, side by side), else every account in turn
+    let q = admin.from('integrations').select('id, tenant_id, config, is_enabled').eq('provider', 'razorpay').eq('is_enabled', true)
+    if (b.id) q = q.eq('id', String(b.id))
+    const { data } = await q
     const out = []
     for (const r of (data ?? []) as Row[]) {
       if (Date.now() - started > RUN_MS) break
@@ -257,6 +261,8 @@ Deno.serve(async (req) => {
     try {
       await rz(r as Row, '/payments?count=1')
       await admin.from('integrations').update({ status: 'connected', last_error: null }).eq('id', r.id)
+      // just connected: its payments start coming in now (the last 90 days, then the older history), not at the next run
+      await admin.rpc('razorpay_kick_account', { p_id: r.id })
       return json({ ok: true })
     } catch (e) {
       await admin.from('integrations').update({ status: 'error', last_error: (e as Error).message }).eq('id', r.id)

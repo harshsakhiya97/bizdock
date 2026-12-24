@@ -13,6 +13,15 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '1.21',
+    date: '2026-12-24',
+    title: 'Razorpay: one run per account, and a new account starts at once',
+    improved: [
+      'Razorpay cron: one call per account, side by side (razorpay_kick_account), so each account gets a whole run for its new payments and its older history: at least a year of history within the hour of connecting.',
+      'Connecting a Razorpay account (test action) starts its sync at once.',
+    ],
+  },
+  {
     version: '1.20',
     date: '2026-12-24',
     title: 'Razorpay history import no longer times out in big workspaces',
