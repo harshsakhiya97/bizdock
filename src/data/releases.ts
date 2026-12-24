@@ -13,6 +13,14 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '1.30',
+    date: '2026-12-24',
+    title: 'Pride 1.10: AI Automation bookings are deals',
+    improved: [
+      'Pride: AI Automation (Editing) bookings are deals — the form without date, purpose, time, studio and status; Bookings is called Deals when AI Automation is picked.',
+    ],
+  },
+  {
     version: '1.29',
     date: '2026-12-24',
     title: 'Amiett: Post Calendar',
