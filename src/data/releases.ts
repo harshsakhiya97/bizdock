@@ -13,6 +13,15 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '1.25',
+    date: '2026-12-24',
+    title: 'Video Editing: editors from the team',
+    new: [
+      'Function ve_sync_editors: the Video Editing team’s members (not its leads) are its editors; anyone who leaves the team becomes inactive (kept, not deleted). Run on each page load and before the daily reminders. Leads, the Owner and support can edit points rows in place.',
+      'Amiett app (0.95): simpler Video Editing pages.',
+    ],
+  },
+  {
     version: '1.24',
     date: '2026-12-24',
     title: 'Amiett: Video Editing module',
