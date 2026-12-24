@@ -54,7 +54,8 @@ const xToken = () => getSetting('ol_x_token') || '';
 export const channels = () => [
   ['News', 'on', 'Google News, English and Indian languages'], ['YouTube', !src.ytReady() ? 'key' : 'on', 'Videos and comments, official API'],
   ['Instagram', 'part', 'Hashtags once a day (Meta allows 30 hashtags in 7 days), creators and campaign posts. No official search for all public posts'],
-  ['Reddit', src.redditReady() ? 'on' : 'key', 'Official API, needs a free Reddit app key in Admin > Sara'], ['X', xToken() || (apifyListen() && getSetting('ol_apify_x') !== '0') ? 'on' : 'key', xToken() ? 'Official API' : apifyListen() ? 'Public posts by keyword through Apify, once a day for each watchlist' : 'Needs a paid X token, or Apify'],
+  ...(src.redditReady() ? [['Reddit', 'on', 'Official API']] : []), // Reddit gives no new keys since 31 Oct 2026
+  ['X', xToken() || (apifyListen() && getSetting('ol_apify_x') !== '0') ? 'on' : 'key', xToken() ? 'Official API' : apifyListen() ? 'Public posts by keyword through Apify, once a day for each watchlist' : 'Needs a paid X token, or Apify'],
   ['Facebook', apifyListen() && getSetting('ol_apify_fb') !== '0' ? 'on' : 'paste', apifyListen() ? 'Public posts by keyword through Apify, once a day for each watchlist' : 'No official search for public posts. Add exported posts by hand, or turn on Apify'], ['Telegram', 'on', 'Public channels you name in the watchlist, from their own web page. Groups and private channels: by hand'], ['LinkedIn', 'paste', 'No official listening API. Add posts by hand'],
 ];
 // The same words from different accounts: used to see copy-paste activity.
