@@ -13,6 +13,16 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '1.23',
+    date: '2026-12-24',
+    title: 'Creators and brand deals (OnO Creators)',
+    new: [
+      'Tables creators, brand_deals, brand_deal_creators and brand_deal_payments: a brand deal is an order of a Brand Deals business plus its brand, agency, creators and payment entries.',
+      'brand_deal_save, brand_deal_payment_add / decide / delete: approving a payment entry makes the invoice if there is none and records the payment on it.',
+      'creator_deal_rows and creators_notify_sales; a cron on the 12th of each month tells the team which creators have no deal that month.',
+    ],
+  },
+  {
     version: '1.22',
     date: '2026-12-24',
     title: 'Razorpay payments page function (no more timeouts)',
