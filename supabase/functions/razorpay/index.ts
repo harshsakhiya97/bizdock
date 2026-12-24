@@ -3,7 +3,9 @@
 //
 //   POST { action: 'cron' } + header x-cron-secret   every 5 minutes: each connected account, from its last sync
 //                                                    (7 days back again, so refunds / captures update) — first time 90 days;
-//                                                    payments still "authorized" are captured (auto-capture, once each)
+//                                                    payments still "authorized" are captured (auto-capture, once each);
+//                                                    then the history before that, 100 a run, back to the account's first
+//                                                    payment (config.history_to / history_skip / history_done)
 //   POST { action: 'test', id }      from the app (System Connections): check the keys
 //   POST { action: 'sync', tenant_id } from the app (Payments page): sync now
 //   POST { action: 'capture', tenant_id, payment_id } from the app (Payments → Razorpay): capture an authorized payment
@@ -172,6 +174,47 @@ async function syncOne(admin: SupabaseClient, row: Row, started: number) {
   }
 }
 
+/**
+ * the account's history before its first sync window: every older payment, newest first, 100 at a time, until Razorpay
+ * has no more (config.history_to: the fixed end of the walk; history_skip: how far it got; history_done). Old payments
+ * are only saved (no auto-capture); ones already saved are just updated.
+ */
+async function historyOne(admin: SupabaseClient, row: Row, started: number) {
+  if (row.config.history_done === 'yes') return { history: 'done' }
+  const fresh = (await admin.from('integrations').select('config').eq('id', row.id).maybeSingle()).data?.config as Record<string, string> | undefined
+  const cfg = { ...(fresh ?? row.config) }
+  const to = Number(cfg.history_to || Math.floor(Date.now() / 1000) - FIRST_DAYS * DAY)
+  let skip = Number(cfg.history_skip || 0)
+  let saved = 0
+  try {
+    for (;;) {
+      if (Date.now() - started > RUN_MS) break
+      const page = await rz(row, `/payments?to=${to}&count=100&skip=${skip}`)
+      const items = page.items ?? []
+      if (items.length) {
+        const { error } = await admin.from('razorpay_payments').upsert(items.map((p) => toRow(row, p)), { onConflict: 'tenant_id,payment_id' })
+        if (error) throw new Error(error.message)
+        saved += items.length
+      }
+      skip += items.length
+      const done = items.length < 100
+      cfg.history_to = String(to)
+      cfg.history_skip = String(skip)
+      if (done) {
+        cfg.history_done = 'yes'
+        cfg.history_done_at = new Date().toISOString()
+      }
+      await admin.from('integrations').update({ config: cfg }).eq('id', row.id)
+      if (done) break
+    }
+    return { history_saved: saved, history_done: cfg.history_done === 'yes' }
+  } catch (e) {
+    // not fatal: the sync of new payments goes on; the walk is tried again next run
+    await admin.from('integrations').update({ config: { ...cfg, history_error: (e as Error).message.slice(0, 300) } }).eq('id', row.id)
+    return { history_error: (e as Error).message }
+  }
+}
+
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: cors })
   if (req.method !== 'POST') return fail('Use POST', 405)
@@ -190,7 +233,14 @@ Deno.serve(async (req) => {
       if (Date.now() - started > RUN_MS) break
       out.push({ id: r.id, ...(await syncOne(admin, r, started)) })
     }
-    return json({ ok: true, accounts: out })
+    // time left: the older history of accounts not walked to the end yet
+    const hist = []
+    for (const r of (data ?? []) as Row[]) {
+      if (Date.now() - started > RUN_MS) break
+      if (r.config?.history_done === 'yes') continue
+      hist.push({ id: r.id, ...(await historyOne(admin, r, started)) })
+    }
+    return json({ ok: true, accounts: out, history: hist })
   }
 
   // ---- from the app ----

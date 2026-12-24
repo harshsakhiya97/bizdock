@@ -13,6 +13,14 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '1.19',
+    date: '2026-12-24',
+    title: 'Razorpay: the full payment history comes in, not only the last 90 days',
+    improved: [
+      'Razorpay sync: after the new payments, each run imports the account’s older payments, 100 at a time, back to its first payment, then stops for that account (config history_to / history_skip / history_done). Old payments are saved only (no auto-capture); ones already saved are updated, not duplicated. Every workspace with Razorpay connected.',
+    ],
+  },
+  {
     version: '1.18',
     date: '2026-12-23',
     title: 'wa_chats: no more statement timeout',
