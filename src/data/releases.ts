@@ -13,6 +13,16 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '1.26',
+    date: '2026-12-24',
+    title: 'OnO Creators: creator site server and Listening with a PIN',
+    new: [
+      'Function ono-api and schema ono: the server and data of OnO Creators’ public site and its CRM pages.',
+      'ono-api /oi-social: Listening for the site’s /ono-social page, opened with a PIN (kept only as a salted hash), only for reading; table ono.social_tries stops guessing.',
+      'OnO app (1.12): the Listening page with a PIN.',
+    ],
+  },
+  {
     version: '1.25',
     date: '2026-12-24',
     title: 'Video Editing: editors from the team',
