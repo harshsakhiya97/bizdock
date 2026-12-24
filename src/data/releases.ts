@@ -13,6 +13,16 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '1.27',
+    date: '2026-12-24',
+    title: 'Video Editing: times, yearly target, old points',
+    new: [
+      've_videos: assigned_at, deadline_at, submitted_at (the date columns follow them, India time; the submitted time is stamped when it’s submitted). ve_targets: yearly (Amiett 1200).',
+      'Table ve_past_points: monthly totals from before the module (Amiett: the editors’ sheet, Jan–Nov 2026, 13 people, 5 of them left); read by the team’s leads, the Owner and Admin / HR, or by the editor for their own.',
+      'Amiett app (0.96): month view, old points, Login / Logout, leads see the teams under them.',
+    ],
+  },
+  {
     version: '1.26',
     date: '2026-12-24',
     title: 'OnO Creators: creator site server and Listening with a PIN',
