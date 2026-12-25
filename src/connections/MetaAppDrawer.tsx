@@ -2,6 +2,7 @@ import { useEffect, useState, type FormEvent } from 'react'
 import { Button } from '@/components/Button'
 import { Drawer } from '@/components/Drawer'
 import { Label, PasswordInput, TextInput } from '@/components/Field'
+import { CopySavedKey } from './CopySavedKey'
 import { FormPromptTabs, PromptBox } from './PromptBox'
 import { CopyUrl } from './ZoomAppDrawer'
 import { META_APP_PROMPT, META_REDIRECT_URL, saveMetaApp, type MetaKey, type MetaKeyStatus } from './metaApp'
@@ -89,13 +90,18 @@ export function MetaAppDrawer({ open, status, onClose, onSaved }: { open: boolea
             <Label htmlFor="ma-secret" required={!st('META_SOCIAL_APP_SECRET')?.is_set}>
               App Secret
             </Label>
-            <PasswordInput
-              id="ma-secret"
-              autoComplete="new-password"
-              placeholder={st('META_SOCIAL_APP_SECRET')?.is_set ? `Saved ${st('META_SOCIAL_APP_SECRET')?.preview} · empty keeps it` : 'App settings → Basic → App secret (Show)'}
-              value={f.META_SOCIAL_APP_SECRET}
-              onChange={(e) => set('META_SOCIAL_APP_SECRET', e.target.value)}
-            />
+            <div className="row nowrap" style={{ gap: 8 }}>
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <PasswordInput
+                  id="ma-secret"
+                  autoComplete="new-password"
+                  placeholder={st('META_SOCIAL_APP_SECRET')?.is_set ? `Saved ${st('META_SOCIAL_APP_SECRET')?.preview} · empty keeps it` : 'App settings → Basic → App secret (Show)'}
+                  value={f.META_SOCIAL_APP_SECRET}
+                  onChange={(e) => set('META_SOCIAL_APP_SECRET', e.target.value)}
+                />
+              </div>
+              <CopySavedKey k="META_SOCIAL_APP_SECRET" isSet={st('META_SOCIAL_APP_SECRET')?.is_set} />
+            </div>
           </div>
           <CopyUrl label="Valid OAuth Redirect URI" url={META_REDIRECT_URL} hint="Facebook Login for Business → Settings → Valid OAuth Redirect URIs (already added on the BizDock app)." />
         </form>

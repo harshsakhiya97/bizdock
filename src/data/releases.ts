@@ -13,6 +13,17 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '1.32',
+    date: '2026-12-26',
+    title: 'Copy saved keys; reports refresh in batches',
+    new: [
+      'System Connections (Zoom, Google, Meta): a Copy button beside each saved key copies its full value without showing it. BizDock admins only; every copy is logged (platform_secret_reads, admin_reveal_platform_secret).',
+    ],
+    fixed: [
+      'Management reports refresh (reports-refresh) ran 5–10 minutes every 10 minutes and froze the database on 25 Dec. Now private.mgmt_report_refresh_batch runs every 5 minutes for about 60 seconds: changed reports first, then the oldest, each saved on its own; people lists only if opened in the last 2 days.',
+    ],
+  },
+  {
     version: '1.31',
     date: '2026-12-25',
     title: 'Pride 1.11: template media, Red Alerts, daily ads report, webinar reminders to the whole list',

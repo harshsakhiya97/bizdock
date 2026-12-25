@@ -2,6 +2,7 @@ import { useEffect, useState, type FormEvent } from 'react'
 import { Button } from '@/components/Button'
 import { Drawer } from '@/components/Drawer'
 import { Label, PasswordInput, TextInput } from '@/components/Field'
+import { CopySavedKey } from './CopySavedKey'
 import { FormPromptTabs, PromptBox } from './PromptBox'
 import { CopyUrl } from './ZoomAppDrawer'
 import { GOOGLE_APP_PROMPT, GOOGLE_REDIRECT_URL, YOUTUBE_REDIRECT_URL, saveGoogleApp, type GoogleKey, type GoogleKeyStatus } from './googleApp'
@@ -91,23 +92,33 @@ export function GoogleAppDrawer({
             <Label htmlFor="ga-secret" required={!st('GOOGLE_OAUTH_CLIENT_SECRET')?.is_set}>
               OAuth Client Secret
             </Label>
-            <PasswordInput
-              id="ga-secret"
-              autoComplete="new-password"
-              placeholder={saved('GOOGLE_OAUTH_CLIENT_SECRET', 'Google Cloud → Clients → BizDock')}
-              value={f.GOOGLE_OAUTH_CLIENT_SECRET}
-              onChange={(e) => set('GOOGLE_OAUTH_CLIENT_SECRET', e.target.value)}
-            />
+            <div className="row nowrap" style={{ gap: 8 }}>
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <PasswordInput
+                  id="ga-secret"
+                  autoComplete="new-password"
+                  placeholder={saved('GOOGLE_OAUTH_CLIENT_SECRET', 'Google Cloud → Clients → BizDock')}
+                  value={f.GOOGLE_OAUTH_CLIENT_SECRET}
+                  onChange={(e) => set('GOOGLE_OAUTH_CLIENT_SECRET', e.target.value)}
+                />
+              </div>
+              <CopySavedKey k="GOOGLE_OAUTH_CLIENT_SECRET" isSet={st('GOOGLE_OAUTH_CLIENT_SECRET')?.is_set} />
+            </div>
           </div>
           <div className="span-2">
             <Label htmlFor="ga-yt">YouTube API key</Label>
-            <PasswordInput
-              id="ga-yt"
-              autoComplete="new-password"
-              placeholder={saved('YOUTUBE_API_KEY', 'Optional · Credentials → API key (YouTube Data API v3)')}
-              value={f.YOUTUBE_API_KEY}
-              onChange={(e) => set('YOUTUBE_API_KEY', e.target.value)}
-            />
+            <div className="row nowrap" style={{ gap: 8 }}>
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <PasswordInput
+                  id="ga-yt"
+                  autoComplete="new-password"
+                  placeholder={saved('YOUTUBE_API_KEY', 'Optional · Credentials → API key (YouTube Data API v3)')}
+                  value={f.YOUTUBE_API_KEY}
+                  onChange={(e) => set('YOUTUBE_API_KEY', e.target.value)}
+                />
+              </div>
+              <CopySavedKey k="YOUTUBE_API_KEY" isSet={st('YOUTUBE_API_KEY')?.is_set} />
+            </div>
           </div>
           <CopyUrl label="Authorized redirect URI" url={GOOGLE_REDIRECT_URL} hint="Paste in Google Cloud: Clients → BizDock (Web application) → Authorized redirect URIs." />
           <CopyUrl label="Authorized redirect URI (YouTube)" url={YOUTUBE_REDIRECT_URL} hint="Add it to the same client too: the Social Media Tracker’s Sign in with Google comes back here." />

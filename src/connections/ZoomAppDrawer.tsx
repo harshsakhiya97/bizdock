@@ -3,6 +3,7 @@ import { Check, Copy } from 'lucide-react'
 import { Button } from '@/components/Button'
 import { Drawer } from '@/components/Drawer'
 import { Hint, Label, PasswordInput, TextInput } from '@/components/Field'
+import { CopySavedKey } from './CopySavedKey'
 import { FormPromptTabs, PromptBox } from './PromptBox'
 import { ZOOM_APP_PROMPT, ZOOM_EVENT_URL, ZOOM_REDIRECT_URL, saveZoomApp, type SecretKey, type SecretStatus } from './zoomApp'
 
@@ -116,25 +117,35 @@ export function ZoomAppDrawer({
             <Label htmlFor="za-secret" required={!st('ZOOM_OAUTH_CLIENT_SECRET')?.is_set}>
               Client Secret
             </Label>
-            <PasswordInput
-              id="za-secret"
-              autoComplete="new-password"
-              placeholder={st('ZOOM_OAUTH_CLIENT_SECRET')?.is_set ? `Saved ${st('ZOOM_OAUTH_CLIENT_SECRET')?.preview} · empty keeps it` : 'App Credentials → Client Secret'}
-              value={f.ZOOM_OAUTH_CLIENT_SECRET}
-              onChange={(e) => set('ZOOM_OAUTH_CLIENT_SECRET', e.target.value)}
-            />
+            <div className="row nowrap" style={{ gap: 8 }}>
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <PasswordInput
+                  id="za-secret"
+                  autoComplete="new-password"
+                  placeholder={st('ZOOM_OAUTH_CLIENT_SECRET')?.is_set ? `Saved ${st('ZOOM_OAUTH_CLIENT_SECRET')?.preview} · empty keeps it` : 'App Credentials → Client Secret'}
+                  value={f.ZOOM_OAUTH_CLIENT_SECRET}
+                  onChange={(e) => set('ZOOM_OAUTH_CLIENT_SECRET', e.target.value)}
+                />
+              </div>
+              <CopySavedKey k="ZOOM_OAUTH_CLIENT_SECRET" isSet={st('ZOOM_OAUTH_CLIENT_SECRET')?.is_set} />
+            </div>
           </div>
           <div>
             <Label htmlFor="za-token" required={!st('ZOOM_WEBHOOK_SECRET')?.is_set}>
               Secret Token
             </Label>
-            <PasswordInput
-              id="za-token"
-              autoComplete="new-password"
-              placeholder={st('ZOOM_WEBHOOK_SECRET')?.is_set ? `Saved ${st('ZOOM_WEBHOOK_SECRET')?.preview} · empty keeps it` : 'Features → Access → Secret Token'}
-              value={f.ZOOM_WEBHOOK_SECRET}
-              onChange={(e) => set('ZOOM_WEBHOOK_SECRET', e.target.value)}
-            />
+            <div className="row nowrap" style={{ gap: 8 }}>
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <PasswordInput
+                  id="za-token"
+                  autoComplete="new-password"
+                  placeholder={st('ZOOM_WEBHOOK_SECRET')?.is_set ? `Saved ${st('ZOOM_WEBHOOK_SECRET')?.preview} · empty keeps it` : 'Features → Access → Secret Token'}
+                  value={f.ZOOM_WEBHOOK_SECRET}
+                  onChange={(e) => set('ZOOM_WEBHOOK_SECRET', e.target.value)}
+                />
+              </div>
+              <CopySavedKey k="ZOOM_WEBHOOK_SECRET" isSet={st('ZOOM_WEBHOOK_SECRET')?.is_set} />
+            </div>
           </div>
           <CopyUrl label="OAuth Redirect URL" url={ZOOM_REDIRECT_URL} hint="Paste in the Zoom app: OAuth Redirect URL and OAuth Allow List." />
           <CopyUrl label="Event notification endpoint URL" url={ZOOM_EVENT_URL} hint="Paste in the Zoom app: Features → Event Subscription, and as the Deauthorization Notification Endpoint URL." />
