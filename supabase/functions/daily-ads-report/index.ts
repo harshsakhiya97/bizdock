@@ -143,11 +143,16 @@ async function sendReport(admin: SupabaseClient, rep: Report, day: string, onlyP
   if (cfg.vendor !== 'hellorix') throw new Error('The report’s WhatsApp account is not a HelloRix account.')
   const sent: { phone: string; id?: string; error?: string }[] = []
   for (const phone of onlyPhone ? [onlyPhone] : rep.phones) {
+    // kept in WhatsApp logs too, so it shows in Individual chat for that number (sent / delivered / read by HelloRix's webhook)
+    const digits = String(phone).replace(/\D/g, '')
+    const log = { tenant_id: rep.tenant_id, account_id: rep.wa_account_id, direction: 'out', phone: digits.length === 10 ? `91${digits}` : digits, lead_id: null, template: rep.template, params: built.params, source: 'app' }
     try {
       const r = await hellorixSend(cfg, phone, rep.template, built.params, { language: rep.language ?? 'en', reference: `ads-report:${day}` })
       sent.push({ phone, id: r.id })
+      await admin.from('whatsapp_logs').insert({ ...log, body: r.text || null, status: 'sent', wati_id: r.id })
     } catch (e) {
       sent.push({ phone, error: (e as Error).message })
+      await admin.from('whatsapp_logs').insert({ ...log, status: 'failed', error: (e as Error).message.slice(0, 300) })
     }
   }
   await admin.from('ads_daily_report_runs').insert({ report_id: rep.id, tenant_id: rep.tenant_id, day, params: built.params, sent, errors: built.errors, is_test: !!onlyPhone })
