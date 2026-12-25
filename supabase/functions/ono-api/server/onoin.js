@@ -800,20 +800,24 @@ Rules:
     brandCache = { at: Date.now(), map };
     return map;
   };
-  const brandSum = (b) => { const posts = b.creators.flatMap((c) => c.posts), cpv = cpvTable(), cost = b.creators.reduce((n, c) => n + c.posts.reduce((m, p) => m + p.v * (cpv[c.category] || 0.6), 0), 0); return { name: b.name, creators: b.creators.length, posts: posts.length, views: posts.reduce((n, p) => n + p.v, 0), last: posts.length ? Math.max(...posts.map((p) => p.t)) : null, spend: cost ? [Math.round(cost * 0.7 / 1000) * 1000, Math.round(cost * 1.3 / 1000) * 1000] : null, categories: [...new Set(b.creators.map((c) => c.category))].slice(0, 4) }; };
+  const brandSum = (b) => { const posts = b.creators.flatMap((c) => c.posts), cpv = cpvTable(), cost = b.creators.reduce((n, c) => n + c.posts.reduce((m, p) => m + p.v * (cpv[c.category] || 0.6), 0), 0); return { name: b.name, creators: b.creators.length, reels: b.creators.reduce((n, c) => n + c.reels.length, 0), posts: posts.length, views: posts.reduce((n, p) => n + p.v, 0), last: posts.length ? Math.max(...posts.map((p) => p.t)) : null, spend: cost ? [Math.round(cost * 0.7 / 1000) * 1000, Math.round(cost * 1.3 / 1000) * 1000] : null, categories: [...new Set(b.creators.map((c) => c.category))].slice(0, 4) }; };
+  const brandList = async (text) => {
+    const q = clip(text, 60).toLowerCase().replace(/^@/, '');
+    return [...(await brandMap()).entries()].filter(([k, b]) => !q || k.includes(brandKey(q)) || b.name.toLowerCase().includes(q)).map(([, b]) => brandSum(b)).sort((a, b) => b.creators - a.creators || b.views - a.views || (a.name < b.name ? -1 : 1));
+  };
+  const brandOne = async (name, max) => {
+    const b = (await brandMap()).get(brandKey(clip(name, 60)));
+    if (!b) throw new HttpError(404, 'We have not seen a paid post for this brand yet.');
+    const cats = new Map(), months = new Map(), views = (c) => c.reels.reduce((n, p) => n + p.v, 0);
+    for (const c of b.creators) { cats.set(c.category, (cats.get(c.category) || 0) + 1); for (const p of c.posts) { const k = new Date(p.t * 1000).toISOString().slice(0, 7); months.set(k, (months.get(k) || 0) + 1); } }
+    return { ...brandSum(b), byCategory: [...cats].sort((x, y) => y[1] - x[1]), months: [...months].sort(), list: [...b.creators].sort((x, y) => views(y) - views(x)).slice(0, max) };
+  };
   app.get('/api/oi/brands', pub(async (req, res) => {
-    const m = await brandMap(), q = clip(req.query.q, 60).toLowerCase().replace(/^@/, '');
-    const list = [...m.entries()].filter(([k, b]) => !q || k.includes(brandKey(q)) || b.name.toLowerCase().includes(q)).map(([, b]) => brandSum(b)).sort((a, b) => b.creators - a.creators || b.views - a.views);
+    const list = await brandList(req.query.q);
     res.set('Cache-Control', 'public, max-age=60');
     res.json({ total: list.length, brands: list.slice(0, 40) });
   }));
-  app.get('/api/oi/brand', pub(async (req, res) => {
-    const b = (await brandMap()).get(brandKey(clip(req.query.name, 60)));
-    if (!b) throw new HttpError(404, 'We have not seen a paid post for this brand yet.');
-    const cats = new Map(), months = new Map();
-    for (const c of b.creators) { cats.set(c.category, (cats.get(c.category) || 0) + 1); for (const p of c.posts) { const k = new Date(p.t * 1000).toISOString().slice(0, 7); months.set(k, (months.get(k) || 0) + 1); } }
-    res.json({ ...brandSum(b), byCategory: [...cats].sort((x, y) => y[1] - x[1]), months: [...months].sort(), reels: b.creators.reduce((n, c) => n + c.reels.length, 0), list: [...b.creators].sort((x, y) => y.reels.reduce((n, p) => n + p.v, 0) - x.reels.reduce((n, p) => n + p.v, 0)).slice(0, 60) });
-  }));
+  app.get('/api/oi/brand', pub(async (req, res) => res.json(await brandOne(req.query.name, 60))));
 
   // Instagram photo links expire, so a small copy is kept in our storage. YouTube photos load from YouTube.
   app.get('/api/oi/img/:id', pub(async (req, res) => {
@@ -933,6 +937,13 @@ Rules:
   registerIclub(app, { teams: [['/api/admin/oi', [admin]], ['/api/oi-panel', [panel, oiOwner]]], pub, HttpError, importCreators, audienceFrom, topAge });
   registerOiKeys(app, { teams: [['/api/admin/oi', [admin]], ['/api/oi-panel', [panel, oiOwner]]], pub, HttpError });
   registerOiCost(app, { teams: [['/api/admin/oi', [admin]], ['/api/oi-panel', [panel, oiOwner]]], pub, HttpError });
+
+  // CRM > Operations > Public Brands: every brand of the site's Brand research, 50 on a page
+  app.get('/api/oi-panel/brands', panel, pub(async (req, res) => {
+    const list = await brandList(req.query.q), page = Math.max(0, Math.floor(Number(req.query.page)) || 0);
+    res.json({ total: list.length, reels: list.reduce((n, b) => n + b.reels, 0), brands: list.slice(page * 50, page * 50 + 50) });
+  }));
+  app.get('/api/oi-panel/brand', panel, pub(async (req, res) => res.json(await brandOne(req.query.name, 1000))));
 
   // Creator rates entered by the team: the actual rate a post wins over the category estimate
   for (const [base, mw] of [['/api/admin/oi', [admin]], ['/api/oi-panel', [panel]]]) {
