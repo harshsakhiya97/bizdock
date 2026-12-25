@@ -22,6 +22,7 @@ import { createClient, type SupabaseClient } from 'npm:@supabase/supabase-js@2.4
 import { interaktSend } from '../_shared/interakt.ts'
 import { waAccount } from '../_shared/wa_account.ts'
 import { hellorix, hellorixList, hellorixSend } from '../_shared/hellorix_wa.ts'
+import { templateMedia } from '../_shared/template_media.ts'
 
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } })
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
@@ -87,6 +88,8 @@ async function sendCampaign(admin: SupabaseClient, c: Campaign, started: number)
     return 0
   }
   const broadcast = `bizdock_${c.name}`.replace(/[^a-zA-Z0-9_]+/g, '_').slice(0, 60)
+  // HelloRix: the template's header file for numbers that have none (Replace image / video, else its sample)
+  if (wati.hellorix) wati.media = await templateMedia(admin, c.tenant_id, wati.account, c.template)
   const size = wati.hellorix ? HELLORIX_CHUNK : wati.interakt ? INTERAKT_WORKERS * 10 : WATI_CHUNK
   const timeLeft = () => RUN_MS - GAP_MS - (Date.now() - started)
 
@@ -128,7 +131,7 @@ async function sendCampaign(admin: SupabaseClient, c: Campaign, started: number)
 
     let results: Result[]
     if (wati.hellorix) {
-      results = await bulkHellorix(wati.hellorix, c.template, c.template_language ?? undefined, list, `campaign:${c.id}`, `${c.id}:${list[0].id}:${list.length}`)
+      results = await bulkHellorix(wati.hellorix, c.template, c.template_language ?? undefined, list, `campaign:${c.id}`, `${c.id}:${list[0].id}:${list.length}`, wati.media)
     } else {
       const res = await bulkWati(wati, c.template, broadcast, list)
       if (res === null) {
@@ -206,7 +209,7 @@ async function saveResults(admin: SupabaseClient, wati: Wati, c: Campaign, list:
 
 /** HelloRix: one call for many numbers, each with its own values; our recipient id goes as the reference */
 const hrxText = new Map<string, { at: number; body: string }>()
-async function bulkHellorix(cfg: Record<string, string>, template: string, language: string | undefined, list: Recipient[], campaign: string, requestId: string): Promise<Result[]> {
+async function bulkHellorix(cfg: Record<string, string>, template: string, language: string | undefined, list: Recipient[], campaign: string, requestId: string, media?: string | null): Promise<Result[]> {
   const phoneOf = (raw: string) => {
     let p = String(raw ?? '').replace(/\D/g, '')
     if (p.length === 10) p = `91${p}`
@@ -214,6 +217,8 @@ async function bulkHellorix(cfg: Record<string, string>, template: string, langu
   }
   const to = list.map((r) => {
     const v = cleanValues(r.params)
+    // (kept on the recipient too, so the log shows the file that went)
+    if ((!v.header_url || v.header_url === '-') && media) (v.header_url = media), (r.params = { ...(r.params ?? {}), header_url: media })
     const variables = Object.fromEntries(Object.entries(v).filter(([k]) => /^\d+$/.test(k)))
     const buttons = Object.keys(v)
       .filter((k) => /^button_\d+$/.test(k))
@@ -330,14 +335,15 @@ async function testSend(admin: SupabaseClient, b: Record<string, unknown>) {
     return { vendor, results }
   }
   if (wati.hellorix) {
-    const results = await bulkHellorix(wati.hellorix, template, b.language ? String(b.language) : undefined, list, 'bizdock_test', `test:${crypto.randomUUID()}`)
+    const media = await templateMedia(admin, tenant, wati.account, template)
+    const results = await bulkHellorix(wati.hellorix, template, b.language ? String(b.language) : undefined, list, 'bizdock_test', `test:${crypto.randomUUID()}`, media)
     return { vendor, results }
   }
   const results = await bulkWati(wati, template, 'bizdock_test', list)
   return { vendor, results: results ?? 'WATI refused the bulk call' }
 }
 
-type Wati = { base: string; token: string; account: string; interakt?: Record<string, string>; hellorix?: Record<string, string> }
+type Wati = { base: string; token: string; account: string; interakt?: Record<string, string>; hellorix?: Record<string, string>; media?: string | null }
 /** the campaign's WhatsApp account (none saved = the default account) */
 async function connect(admin: SupabaseClient, tenantId: string, accountId?: string | null): Promise<Wati> {
   const acc = await waAccount(admin, tenantId, accountId)
@@ -370,6 +376,7 @@ async function sendOne(admin: SupabaseClient, wati: Wati, c: Campaign, r: Recipi
   try {
     if (wati.hellorix) {
       // HelloRix: {{1}}, {{2}}… from the recipient's values; delivered / read / replies come by its webhook (HelloRix → Settings → Webhooks)
+      if ((!values.header_url || values.header_url === '-') && wati.media) values.header_url = wati.media
       const sent = await hellorixSend(wati.hellorix, r.phone, c.template, values, { language: c.template_language ?? undefined, reference: `campaign:${c.id}` })
       const { data: log } = await admin.from('whatsapp_logs').insert({ ...logRow, body: sent.text || body || null, status: 'sent', wati_id: sent.id }).select('id').single()
       await admin.from('wa_campaign_recipients').update({ status: 'sent', log_id: log?.id ?? null, sent_at: new Date().toISOString() }).eq('id', r.id)

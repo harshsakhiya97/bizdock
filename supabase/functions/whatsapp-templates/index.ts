@@ -18,6 +18,7 @@ import { createClient } from 'npm:@supabase/supabase-js@2.49.4'
 import { interaktCreate, interaktList, interaktSend, interaktText } from '../_shared/interakt.ts'
 import { waAccount, type WaAccount } from '../_shared/wa_account.ts'
 import { hellorix, hellorixList, hellorixSend } from '../_shared/hellorix_wa.ts'
+import { templateMedia } from '../_shared/template_media.ts'
 
 const cors = {
   'Access-Control-Allow-Origin': '*',
@@ -136,6 +137,11 @@ Deno.serve(async (req) => {
           const template = String(body.template ?? '').trim()
           if (!template) return fail('Pick a template.')
           const params = Object.fromEntries(Object.entries((body.params ?? {}) as Record<string, unknown>).map(([k, v]) => [k, String(v ?? '').trim()]))
+          // no header file given: the template's own (Replace image / video, else its sample)
+          if (!params.header_url) {
+            const media = await templateMedia(admin, tenantId, row.id, template)
+            if (media) params.header_url = media
+          }
           const { data: member } = await admin.from('tenant_members').select('id').eq('tenant_id', tenantId).eq('user_id', me.user.id).maybeSingle()
           const leadId = typeof body.lead_id === 'string' && body.lead_id ? body.lead_id : null
           let to = String(body.phone ?? '').replace(/\D/g, '')
