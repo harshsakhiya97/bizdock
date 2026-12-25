@@ -1,17 +1,18 @@
-// Claude (Anthropic) as the backup AI. Gemini stays the main AI; when a Gemini call fails (quota, overload, no key,
-// unreadable answer) the same request goes to Claude. Claude also does web search when Gemini's Google Search is not
+// Claude (Anthropic), key from System Connections > Claude API. It works first on the fact check, reports and briefings
+// (CLAUDE_FIRST) and is the backup for other small jobs. Bulk jobs (GEMINI_ONLY) never use it, and it stops for the month at its US$ limit. Claude also does web search when Gemini's Google Search is not
 // available on the key, so research and dates stay grounded.
 // Claude cannot listen to audio or watch video: those requests (Sara breakdowns) stay Gemini-only.
 import { env } from './runtime.js';
-import { run, getSetting } from './db.js';
+import { run, all, getSetting } from './db.js';
+import { inOno } from './keyscope.js';
 
 const BASE = env('ANTHROPIC_BASE_URL') || 'https://api.anthropic.com';
 export const CLAUDE_MODELS = [
-  ['claude-sonnet-5-5', 'Claude Sonnet 5.5 (recommended: good and fast)'],
+  ['claude-sonnet-5-6', 'Claude Sonnet 5.6 (recommended: good and fast)'],
   ['claude-haiku-5-5', 'Claude Haiku 5.5 (cheapest)'],
-  ['claude-opus-5-5', 'Claude Opus 5.5 (best, costs more)'],
+  ['claude-opus-5-6', 'Claude Opus 5.6 (best, costs more)'],
 ];
-export const DEFAULT_CLAUDE = 'claude-sonnet-5-5';
+export const DEFAULT_CLAUDE = 'claude-sonnet-5-6';
 
 export class ClaudeError extends Error {}
 // Admin switch (claude_backup = '0'): Claude is not called at all, by any part of the platform (Yash too). Off since 22 Dec 2026.
@@ -20,6 +21,23 @@ export const claudeKey = () => (claudeOff() ? '' : getSetting('claude_api_key') 
 export const claudeModel = () => getSetting('claude_model') || DEFAULT_CLAUDE;
 // Backup is on when a key is saved and the admin has not switched it off.
 export const claudeReady = () => !!claudeKey() && getSetting('claude_backup') !== '0';
+
+export const CLAUDE_FIRST = new Set(['ol_check', 'ol_report', 'ol_brief', 'ol_campaign']);
+export const GEMINI_ONLY = new Set(['ol_read', 'oi_tag', 'oi_gender']); // thousands of calls
+// Anthropic's list price, US$ for 1 million tokens (25 Dec 2026); older models cost more, unknown ones are counted at the highest price
+const price = (m) => (/haiku-5/.test(m) ? [0.1, 0.5] : /haiku/.test(m) ? [1, 5] : /sonnet-5/.test(m) ? [2, 10] : /sonnet/.test(m) ? [3, 15] : /opus-5-[5-9]/.test(m) ? [4, 20] : /opus-(5|4-[5-8])/.test(m) ? [5, 25] : /fable/.test(m) ? [10, 50] : [15, 75]);
+export const claudeUsd = (model, i, o) => { const [a, b] = price(String(model)); return (Number(i) * a + Number(o) * b) / 1e6; };
+export const claudeLimit = () => { const v = getSetting('claude_month_usd'), n = Number(v); return v && Number.isFinite(n) && n >= 0 ? n : 5; };
+/** US$ used this month (India time), from our own log */
+export async function claudeSpent() {
+  const rows = await all("SELECT model, COALESCE(SUM(input_tokens),0) AS i, COALESCE(SUM(output_tokens),0) AS o FROM sara_ai_usage WHERE model LIKE 'claude:%' AND to_char(created_at::timestamp + interval '330 minutes', 'YYYY-MM') = ? GROUP BY model", [new Date(Date.now() + 330 * 60000).toISOString().slice(0, 7)]);
+  return rows.reduce((t, r) => t + claudeUsd(r.model, r.i, r.o), 0);
+}
+/** a key is saved and this month's limit is not used up */
+export async function claudeOpen() {
+  if (!claudeReady()) return false;
+  try { return (await claudeSpent()) < claudeLimit(); } catch { return false; }
+}
 
 // Gemini schema (type: 'STRING' ...) -> JSON Schema for Claude's tool input.
 export function toJsonSchema(s) {
@@ -112,8 +130,8 @@ export async function claudeAsk({ system, prompt, messages, parts = [], schema =
   let outTok = 0;
   const log = async (ok, error) => {
     try {
-      await run('INSERT INTO sara_ai_usage (company_id, task, model, input_tokens, output_tokens, search, ms, ok, error) VALUES (?,?,?,?,?,?,?,?,?)',
-        [companyId, task, `claude:${model}`, inTok, outTok, search ? 1 : 0, Date.now() - t0, ok ? 1 : 0, error ? String(error).slice(0, 300) : null]);
+      await run('INSERT INTO sara_ai_usage (company_id, task, model, input_tokens, output_tokens, search, ms, ok, error, oi) VALUES (?,?,?,?,?,?,?,?,?,?)',
+        [companyId, task, `claude:${model}`, inTok, outTok, search ? 1 : 0, Date.now() - t0, ok ? 1 : 0, error ? String(error).slice(0, 300) : null, inOno() ? 1 : 0]);
     } catch {}
   };
   try {

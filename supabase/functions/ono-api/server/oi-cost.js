@@ -3,6 +3,7 @@
 import { all, run, getSetting, setSetting } from './db.js';
 import { inOno, ownKey } from './keyscope.js';
 import { JobError } from './jobs.js';
+import { claudeUsd, claudeSpent, claudeLimit } from './claude.js';
 
 const APIFY = process.env.SARA_APIFY_BASE || 'https://api.apify.com';
 const num = (k, d) => { const v = Number(getSetting(k)); return Number.isFinite(v) && getSetting(k) !== '' && getSetting(k) != null ? v : d; };
@@ -60,7 +61,7 @@ export async function costReport(days = 30) {
   const ai = await all(`SELECT ${IST} AS day, model, task, COUNT(*) AS calls, COALESCE(SUM(input_tokens),0) AS inp, COALESCE(SUM(output_tokens),0) AS outp, COUNT(*) FILTER (WHERE ok=0) AS errors FROM sara_ai_usage WHERE ${ONO_AI} AND ${IST} >= ? GROUP BY 1, 2, 3`, [since]);
   const tasks = new Map();
   for (const x of ai) {
-    const usd = geminiUsd(x.model, x.inp, x.outp, r), d = row(x.day);
+    const usd = /^claude/.test(x.model) ? claudeUsd(x.model, x.inp, x.outp) : geminiUsd(x.model, x.inp, x.outp, r), d = row(x.day);
     d.gemini += usd; d.calls += Number(x.calls); d.tokens += Number(x.inp) + Number(x.outp);
     const t = tasks.get(x.task) || { task: x.task, label: LABEL[x.task] || x.task, calls: 0, tokens: 0, usd: 0, errors: 0, today: 0 };
     t.calls += Number(x.calls); t.tokens += Number(x.inp) + Number(x.outp); t.usd += usd; t.errors += Number(x.errors);
@@ -81,6 +82,8 @@ export async function costReport(days = 30) {
 
 export function registerOiCost(app, { teams, pub, HttpError }) {
   for (const [base, mw] of teams) {
+    // System Connections > Claude API: what Listening used this month
+    app.get(`${base}/claude`, ...mw, pub(async (_req, res) => res.json({ usd: await claudeSpent(), limit: claudeLimit() })));
     app.get(`${base}/cost`, ...mw, pub(async (req, res) => res.json(await costReport(Math.min(90, Math.max(7, Number(req.query.days) || 30))))));
     app.post(`${base}/cost/settings`, ...mw, pub(async (req, res) => {
       const b = req.body || {}, n = (v, max) => { const x = Number(v); if (!Number.isFinite(x) || x < 0 || x > max) throw new HttpError(400, 'Enter a number from 0 up.'); return String(x); };

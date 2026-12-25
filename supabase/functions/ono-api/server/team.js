@@ -22,7 +22,7 @@ export function needs(path, method, body) {
   if (p === '/status' && read) return ['cpv', 'data'];
   if (p === '/settings') return Object.keys(body || {}).every((k) => k === 'cpv') ? ['cpv_edit'] : ['data_edit'];
   if (p === '/run' || /^\/(creators|apify-read|iclub)/.test(p)) return [read ? 'data' : 'data_edit'];
-  if (/^\/keys(\/|$)/.test(p)) return ['keys'];
+  if (/^\/keys(\/|$)/.test(p) || (p === '/claude' && read)) return ['keys'];
   return [];
 }
 
