@@ -626,7 +626,9 @@ export async function oiTick(force = false) {
   const asked = fastOn && (await get("SELECT 1 AS x FROM oi_creators WHERE platform='ig' AND source='search' AND synced_at=0 AND status='new' AND category IS NOT NULL LIMIT 1"));
   if ((!fastOn || asked) && src.metaReady() && Number(getSetting('meta_cooldown_until') || 0) < Date.now() && (await every('ig', 840))) await job('oi_ig');
   if (src.creatorApiReady() && num('oi_cm_wait', 0) < now() && !limited() && (await every('cm', 280))) await job('oi_cm');
-  if (ytOn() && (await every('yt', 1800))) await job('oi_yt');
+  // while channels wait for their first reading: every 10 minutes (about 2 quota units a channel), then every half hour
+  const ytNew = ytOn() && (await get("SELECT 1 AS x FROM oi_creators WHERE platform='yt' AND status='new' AND category IS NOT NULL AND synced_at=0 LIMIT 1"));
+  if (ytOn() && (await every('yt', ytNew ? 580 : 1800))) await job('oi_yt');
   if (src.creatorApiReady() && !limited() && !(fill && left > 0) && (await every('aud', 600))) await job('oi_audience');
   if (getSetting('oi_dirty') === '1' && (await every('score', 600))) await job('oi_score');
   if ((await get("SELECT 1 AS x FROM oi_creators WHERE gender_by='none' AND status='ok' LIMIT 1")) && (await every('gender', 1200))) await job('oi_gender');
