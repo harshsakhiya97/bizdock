@@ -311,6 +311,26 @@ async function advance(admin: SupabaseClient, run: Run) {
         note(n, 'failed', (e as Error).message)
         return save({ status: 'failed', node_id: at, error: (e as Error).message })
       }
+    } else if (n.type === 'ads_report') {
+      // Get ads report: yesterday's Meta ads numbers (India time) for later messages ({{ads_spend}}, {{ads_cpl}}…)
+      try {
+        const { data: secret } = await admin.rpc('workflow_cron_secret')
+        const r = await fetch(`${Deno.env.get('SUPABASE_URL')}/functions/v1/daily-ads-report`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-cron-secret': String(secret ?? '') },
+          body: JSON.stringify({ action: 'build', tenant_id: run.tenant_id }),
+        })
+        const out = (await r.json().catch(() => ({}))) as { day?: string; params?: Record<string, string>; errors?: string[]; error?: string }
+        if (!r.ok || !out.params) throw new Error(out.error ?? `The ads report couldn’t be made (${r.status}).`)
+        const p = out.params
+        const got: Record<string, string> = { ads_day: p['1'], ads_spend: p['2'], ads_spend_gst: p['3'], ads_funnels: p['4'], ads_cpl: p['5'], ads_changes: p['6'] }
+        state.vars = { ...(state.vars ?? {}), ...got }
+        Object.assign(ctx.vars, got)
+        note(n, 'ok', `${got.ads_day}: spend ₹${got.ads_spend} (+GST ₹${got.ads_spend_gst}) · ${got.ads_funnels}${out.errors?.length ? ` · ${out.errors.join('; ')}` : ''}`)
+      } catch (e) {
+        note(n, 'failed', (e as Error).message)
+        return save({ status: 'failed', node_id: at, error: (e as Error).message })
+      }
     } else if (n.type === 'lead_lookup') {
       // Get lead details: the newest lead of this workflow's sub-business with that phone / email; from here on the run is that lead's
       try {

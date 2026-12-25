@@ -2,6 +2,7 @@
 // set in ads_daily_reports. Read only on Meta and the CRM; writes only its own log (ads_daily_report_runs).
 //
 //   cron (pg_cron 00:15 IST, header x-cron-secret):  { action: 'cron' }   → every active report not yet sent for yesterday
+//   numbers only (workflow step Get ads report):  { action: 'build', tenant_id, day? }
 //   test (header x-cron-secret):  { action: 'send', report_id, day?: 'YYYY-MM-DD', phone?, dry?: true }
 //
 // The 4 points, for the day (India time):
@@ -163,6 +164,11 @@ Deno.serve(async (req) => {
   const yesterday = addDays(istToday(), -1)
   const cols = 'id, tenant_id, phones, wa_account_id, template, language'
   try {
+    // the numbers only (a workflow's Get ads report step): { action: 'build', tenant_id, day? }
+    if (b.action === 'build') {
+      const day = /^\d{4}-\d{2}-\d{2}$/.test(String(b.day ?? '')) ? String(b.day) : yesterday
+      return json({ day, ...(await build(admin, String(b.tenant_id ?? ''), day)) })
+    }
     if (b.action === 'send') {
       const { data: rep } = await admin.from('ads_daily_reports').select(cols).eq('id', String(b.report_id ?? '')).maybeSingle()
       if (!rep) return json({ error: 'Report not found' }, 404)
