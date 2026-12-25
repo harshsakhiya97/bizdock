@@ -28,7 +28,7 @@ const DB = {
 const BRANCH_TYPES = ['Pride Internal', 'Pride Franchise']
 const IST = (col: string) => `DATE_ADD(${col}, INTERVAL 330 MINUTE)`
 const ND = "IN ('N','n')"
-const MAX_MEMBERS = 20000
+const MAX_MEMBERS = 100000
 
 const cors = {
   'Access-Control-Allow-Origin': '*',
