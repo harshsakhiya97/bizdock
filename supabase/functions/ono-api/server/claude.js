@@ -1,5 +1,5 @@
-// Claude (Anthropic), key from System Connections > Claude API. It works first on the fact check, reports and briefings
-// (CLAUDE_FIRST) and is the backup for other small jobs. Bulk jobs (GEMINI_ONLY) never use it, and it stops for the month at its US$ limit. Claude also does web search when Gemini's Google Search is not
+// Claude (Anthropic), key from System Connections > Claude API. The fact check, reports and briefings (ORDERED)
+// follow System Connections > AI order (Gemini first, then Claude, unless changed there); it is the backup for other small jobs. Bulk jobs (GEMINI_ONLY) never use it, and it stops for the month at its US$ limit. Claude also does web search when Gemini's Google Search is not
 // available on the key, so research and dates stay grounded.
 // Claude cannot listen to audio or watch video: those requests (Sara breakdowns) stay Gemini-only.
 import { env } from './runtime.js';
@@ -22,8 +22,16 @@ export const claudeModel = () => getSetting('claude_model') || DEFAULT_CLAUDE;
 // Backup is on when a key is saved and the admin has not switched it off.
 export const claudeReady = () => !!claudeKey() && getSetting('claude_backup') !== '0';
 
-export const CLAUDE_FIRST = new Set(['ol_check', 'ol_report', 'ol_brief', 'ol_campaign']);
+export const ORDERED = new Set(['ol_check', 'ol_report', 'ol_brief', 'ol_campaign']);
 export const GEMINI_ONLY = new Set(['ol_read', 'oi_tag', 'oi_gender']); // thousands of calls
+/** the Listening row of System Connections > AI order, copied to settings by a database trigger; not saved yet = Gemini, then Claude */
+export function listeningOrder() {
+  let r = {}; try { r = JSON.parse(getSetting('ai_order_listening') || '{}') || {}; } catch {}
+  const levels = (Array.isArray(r.levels) ? r.levels : []).filter((l) => l?.provider === 'gemini' || l?.provider === 'claude');
+  return { enabled: r.enabled !== false, levels: levels.length ? levels : [{ provider: 'gemini' }, { provider: 'claude' }], failOn: Array.isArray(r.fail_on) ? r.fail_on : ['busy', 'error', 'bad_answer', 'not_connected'] };
+}
+/** why a call failed, in AI order's words */
+export const failKind = (e) => { const m = String(e?.message || ''), s = Number(e?.status) || 0; return /not set/i.test(m) ? 'not_connected' : /unreadable|empty answer/i.test(m) ? 'bad_answer' : [429, 503, 529].includes(s) || /quota|high demand|overloaded/i.test(m) ? 'busy' : 'error'; };
 // Anthropic's list price, US$ for 1 million tokens (25 Dec 2026); older models cost more, unknown ones are counted at the highest price
 const price = (m) => (/haiku-5/.test(m) ? [0.1, 0.5] : /haiku/.test(m) ? [1, 5] : /sonnet-5/.test(m) ? [2, 10] : /sonnet/.test(m) ? [3, 15] : /opus-5-[5-9]/.test(m) ? [4, 20] : /opus-(5|4-[5-8])/.test(m) ? [5, 25] : /fable/.test(m) ? [10, 50] : [15, 75]);
 export const claudeUsd = (model, i, o) => { const [a, b] = price(String(model)); return (Number(i) * a + Number(o) * b) / 1e6; };
@@ -103,11 +111,11 @@ async function call(body, timeoutMs) {
  * claudeAsk({ system, prompt, messages, parts, schema, json, search, temperature, task, companyId, timeoutMs })
  * Same shape as Sara's ask(): returns { data | text, sources, provider: 'claude' }.
  */
-export async function claudeAsk({ system, prompt, messages, parts = [], schema = null, json = true, search = false, temperature, task = 'ai', companyId = null, timeoutMs = 170000, maxTokens = 8000 }) {
+export async function claudeAsk({ system, prompt, messages, parts = [], schema = null, json = true, search = false, temperature, task = 'ai', companyId = null, timeoutMs = 170000, maxTokens = 8000, model: want = '' }) {
   if (!claudeKey()) throw new ClaudeError('Claude API key is not set.');
   const blocks = toBlocks(parts);
   if (!blocks) throw new ClaudeError('Claude cannot read audio or video.');
-  const model = claudeModel();
+  const model = /^claude/.test(want || '') ? want : claudeModel();
   const msgs = messages?.length
     ? messages.map((m) => ({ role: m.role === 'assistant' ? 'assistant' : 'user', content: m.content }))
     : [{ role: 'user', content: [...blocks, { type: 'text', text: prompt }] }];

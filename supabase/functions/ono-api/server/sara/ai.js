@@ -6,7 +6,7 @@ import { run, getSetting } from '../db.js';
 import { keyFor, inOno } from '../keyscope.js';
 import { cfg } from './config.js';
 import { JobError } from '../jobs.js';
-import { claudeOpen, canClaude, claudeAsk, CLAUDE_FIRST, GEMINI_ONLY } from '../claude.js';
+import { claudeOpen, canClaude, claudeAsk, ORDERED, GEMINI_ONLY, listeningOrder, failKind } from '../claude.js';
 import { order, good, busy, isBusy, isGoneModel } from '../geminiModels.js';
 
 const BASE = env('GEMINI_BASE_URL') || 'https://generativelanguage.googleapis.com/v1beta';
@@ -72,11 +72,8 @@ const PLAIN_TASKS = /^(breakdown_|analysis_|rank_topics|pattern_report|plan$|res
 const PLAIN = '\nWRITING RULE: every explanation, reason, rule and summary you write must be in plain, simple English that a class 8 student understands: short sentences, common everyday words, no jargon or fancy words (never words like leverage, ubiquitous, algorithmic, paradigm, synergy, narrative arc). Lines meant to be spoken on camera (hooks, scripts, transcripts, quotes) stay exactly in the creator\'s own language.';
 export async function ask(opts) {
   if (opts?.task && PLAIN_TASKS.test(opts.task) && opts.system && !opts.system.includes('WRITING RULE')) opts = { ...opts, system: opts.system + PLAIN };
+  if (ORDERED.has(opts?.task)) return askInOrder(opts);
   const backup = !GEMINI_ONLY.has(opts.task) && canClaude(opts.parts || []) && (await claudeOpen());
-  // Fact check, reports and briefings: Claude first; if it fails (no credit, busy), Gemini does the same request.
-  if (backup && CLAUDE_FIRST.has(opts.task)) {
-    try { return tidy(await claudeAsk(opts)); } catch { return geminiAsk(opts, false); }
-  }
   // Google Search is blocked on the Gemini key for now: Claude searches the web instead.
   if (opts.search && blocked.search > Date.now() && backup) {
     try { return await claudeAsk({ ...opts, search: true, task: opts.task || 'sara' }); } catch {}
@@ -94,6 +91,24 @@ export async function ask(opts) {
       throw err;
     }
   }
+}
+
+// Fact check, reports, briefings: the levels of System Connections > AI order, one after the other
+async function askInOrder(opts) {
+  const { enabled, levels, failOn } = listeningOrder();
+  if (!enabled) throw new JobError('AI for Listening is turned off in System Connections > AI order.');
+  let last;
+  for (const l of levels) {
+    if (l.provider === 'claude' && !(await claudeOpen())) { last ||= new JobError("Claude is not connected, or this month's limit is used up."); continue; }
+    try {
+      return l.provider === 'claude' ? tidy(await claudeAsk({ ...opts, model: l.model })) : await geminiAsk({ ...opts, model: l.model || opts.model }, false);
+    } catch (e) {
+      last = e;
+      if (!failOn.includes(failKind(e))) break;
+    }
+  }
+  if (last instanceof JobError) throw last;
+  throw Object.assign(new JobError(String(last?.message || last), { retry: true }), { status: last?.status });
 }
 
 async function geminiAsk(opts, backup) {
