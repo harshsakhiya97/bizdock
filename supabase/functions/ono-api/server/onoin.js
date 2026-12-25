@@ -362,19 +362,20 @@ export async function jobSyncYt({ progress }) {
   if (!rows.length) return { synced: 0 };
   progress(`Reading ${rows.length} YouTube channels`);
   const info = new Map((await src.ytChannelsById(rows.map((r) => r.handle))).map((c) => [c.channel_id, c]));
-  let n = 0, full = false;
+  const t0 = Date.now();
+  let n = 0;
   for (const row of rows) {
+    if (Date.now() - t0 > BUDGET()) break; // YouTube is slow: the rest comes with the next run
     const c = info.get(row.handle);
     if (!c) { await failOne(row.id); continue; }
     if (c.country && c.country !== 'IN') { await run("UPDATE oi_creators SET status='skip', indian=0, synced_at=? WHERE id=?", [now(), row.id]); continue; }
     let vids;
     try { vids = c.uploads ? await src.ytUploadsSince(c.uploads, now() - 180 * DAY, 50) : [];
       // uploads many times a day: go further back until there are enough posts older than 3 days
-      if (vids.length >= 45 && vids.filter((v) => now() - v.published_at >= RIPE).length < 15) vids = await src.ytUploadsSince(c.uploads, now() - 180 * DAY, 150); } catch (e) { if (/quota/i.test(e.message)) { await setSetting('oi_yt_error', `${istDay()} ${e.message}`); full = true; break; } await failOne(row.id); continue; }
+      if (vids.length >= 45 && vids.filter((v) => now() - v.published_at >= RIPE).length < 15) vids = await src.ytUploadsSince(c.uploads, now() - 180 * DAY, 150); } catch (e) { if (/quota/i.test(e.message)) { await setSetting('oi_yt_error', `${istDay()} ${e.message}`); break; } await failOne(row.id); continue; }
     await savePosts(row, vids.map((v) => ({ u: v.duration_sec <= 180 ? `https://www.youtube.com/shorts/${v.video_id}` : `https://www.youtube.com/watch?v=${v.video_id}`, k: v.duration_sec <= 180 ? 'short' : 'video', t: v.published_at, v: v.views, l: v.likes, c: v.comments, p: PAID.test(`${v.title} ${v.description}`) ? 1 : 0, x: v.title.slice(0, 130), at: [] })), { followers: c.subscribers || null, posts: c.videos, name: c.title, bio: c.description, pic: c.thumb });
-    n++;
+    if (!n++ && getSetting('oi_yt_error')) await setSetting('oi_yt_error', ''); // YouTube answers again: the old message goes away
   }
-  if (n && !full && getSetting('oi_yt_error')) await setSetting('oi_yt_error', ''); // YouTube answers again: the old message goes away
   await setSetting('oi_dirty', '1');
   return { synced: n };
 }
