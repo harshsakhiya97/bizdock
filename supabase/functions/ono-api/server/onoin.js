@@ -11,6 +11,7 @@ import * as src from './sara/sources.js';
 import { ask } from './sara/ai.js';
 import { cfg } from './sara/config.js';
 import { S } from './gemini.js';
+import { brandKey, keepBrandPosts, reelsFor } from './onoin-brands.js';
 import { CATEGORIES, LANGUAGES, CPV, FMCG_ALSO, SCORE_PARTS, TIER2, cityName, cityTier, productRe, topicsRe } from './onoin-tax.js';
 import { registerListen, listenTick } from './onoin-listen.js';
 import { recordScores, registerRecords, leadSaved, audit } from './onoin-records.js';
@@ -226,10 +227,11 @@ async function savePosts(row, raw, prof = {}) {
   const m = postNumbers(raw, followers), posts = m.use.slice(0, 12); // the chart shows the same posts the numbers come from
   const old = (J(row.brands, []) || []).filter((b) => b.from === 'meta');
   const brands = [...old, ...brandsOf(raw, row.username).filter((b) => !old.some((o) => o.name.toLowerCase() === b.name.toLowerCase()))];
+  const kept = keepBrandPosts((await get('SELECT brand_posts FROM oi_creators WHERE id=?', [row.id]))?.brand_posts, raw, brands); // the reels made for brands
   const caps = raw.slice(0, 6).map((p) => p.x).filter(Boolean).join(' // ').slice(0, 800) || null;
   await run(`UPDATE oi_creators SET status=CASE WHEN status='hidden' THEN 'hidden' ELSE 'ok' END, followers=?, following=COALESCE(?, following), posts_count=COALESCE(?, posts_count), name=COALESCE(NULLIF(?,''), name), bio=COALESCE(NULLIF(?,''), bio), pic=COALESCE(NULLIF(?,''), pic),
-      posts=?, caps=COALESCE(?, caps), median_views=?, avg_views=?, median_inter=?, engagement=?, brands=?, formats=?, synced_at=?, tries=0 WHERE id=?`,
-  [followers, prof.following ?? null, prof.posts ?? null, clip(prof.name, 160), clip(prof.bio, 700), prof.pic || '', JSON.stringify(posts.map(({ at, b, ...p }) => ({ ...p, x: p.x.slice(0, 220), ...(p.p && (b || at?.find((m) => m !== row.username)) ? { b: b || at.find((m) => m !== row.username) } : {}) }))), caps, m.median_views, m.avg_views, m.median_inter, m.engagement, brands.length ? JSON.stringify(brands) : null, m.formats ? JSON.stringify(m.formats) : null, m.main ? now() : now() - (num('oi_refresh_days', 7) - 3) * DAY, row.id]); // too few older posts: look again in 3 days
+      posts=?, caps=COALESCE(?, caps), median_views=?, avg_views=?, median_inter=?, engagement=?, brands=?, brand_posts=?, formats=?, synced_at=?, tries=0 WHERE id=?`,
+  [followers, prof.following ?? null, prof.posts ?? null, clip(prof.name, 160), clip(prof.bio, 700), prof.pic || '', JSON.stringify(posts.map(({ at, b, ...p }) => ({ ...p, x: p.x.slice(0, 220), ...(p.p && (b || at?.find((m) => m !== row.username)) ? { b: b || at.find((m) => m !== row.username) } : {}) }))), caps, m.median_views, m.avg_views, m.median_inter, m.engagement, brands.length ? JSON.stringify(brands) : null, kept, m.formats ? JSON.stringify(m.formats) : null, m.main ? now() : now() - (num('oi_refresh_days', 7) - 3) * DAY, row.id]); // too few older posts: look again in 3 days
   // the rate is ready at once, so a new creator shows up in budget searches before the next scoring
   await run('UPDATE oi_creators SET rate=? WHERE id=? AND NOT no_paid', [rateFrom(m.median_views, row.category), row.id]); // public figures never get a rate
   if (followers) await run('INSERT INTO oi_snaps (creator_id, day, followers) VALUES (?,?,?) ON CONFLICT (creator_id, day) DO UPDATE SET followers=excluded.followers', [row.id, istDay(), followers]);
@@ -782,32 +784,35 @@ Rules:
   const brandMap = async () => {
     if (brandCache.map && Date.now() - brandCache.at < 300e3) return brandCache.map;
     const map = new Map(), people = new Set((await all('SELECT username FROM oi_creators WHERE username IS NOT NULL')).map((r) => String(r.username).toLowerCase())); // another creator is not a brand
-    for (const c of await all(`SELECT ${CARD}, brands, posts FROM oi_creators WHERE ${liveSql()} AND brands IS NOT NULL`)) {
-      const posts = (J(c.posts, []) || []).filter((p) => p.p);
+    for (const c of await all(`SELECT ${CARD}, brands, posts, brand_posts FROM oi_creators WHERE ${liveSql()} AND brands IS NOT NULL`)) {
       for (const b of J(c.brands, []) || []) {
-        const key = String(b.name || '').toLowerCase().trim();
-        if (key.length < 3 || people.has(key)) continue;
-        const mine = posts.filter((p) => (p.b ? p.b === key : String(p.x || '').toLowerCase().includes('@' + key))).map((p) => ({ u: p.u, t: p.t, v: p.v, l: p.l, c: p.c }));
-        if (!map.has(key)) map.set(key, { name: b.name, creators: [] });
-        map.get(key).creators.push({ ...card(c), posts: mine, seen: b.from === 'meta' ? 'Past partner, from Instagram' : 'Paid post' });
+        const low = String(b.name || '').toLowerCase().trim(), key = brandKey(b.name), meta = b.from === 'meta';
+        if (low.length < 3 || people.has(low)) continue;
+        const reels = reelsFor(b, c);
+        if (!map.has(key)) map.set(key, { name: b.name, meta, by: new Map() });
+        const e = map.get(key), was = e.by.get(c.id);
+        if (meta && !e.meta) { e.name = b.name; e.meta = true; } // the name as Instagram writes it
+        const every = was ? [...was.reels, ...reels.filter((p) => !was.reels.some((o) => o.u === p.u))] : reels;
+        e.by.set(c.id, { ...(was || card(c)), reels: every, posts: every.filter((p) => p.paid), seen: meta || was?.seen === 'Past partner, from Instagram' ? 'Past partner, from Instagram' : 'Paid post' });
       }
     }
+    for (const e of map.values()) { e.creators = [...e.by.values()]; delete e.by; }
     brandCache = { at: Date.now(), map };
     return map;
   };
   const brandSum = (b) => { const posts = b.creators.flatMap((c) => c.posts), cpv = cpvTable(), cost = b.creators.reduce((n, c) => n + c.posts.reduce((m, p) => m + p.v * (cpv[c.category] || 0.6), 0), 0); return { name: b.name, creators: b.creators.length, posts: posts.length, views: posts.reduce((n, p) => n + p.v, 0), last: posts.length ? Math.max(...posts.map((p) => p.t)) : null, spend: cost ? [Math.round(cost * 0.7 / 1000) * 1000, Math.round(cost * 1.3 / 1000) * 1000] : null, categories: [...new Set(b.creators.map((c) => c.category))].slice(0, 4) }; };
   app.get('/api/oi/brands', pub(async (req, res) => {
     const m = await brandMap(), q = clip(req.query.q, 60).toLowerCase().replace(/^@/, '');
-    const list = [...m.entries()].filter(([k]) => !q || k.includes(q)).map(([, b]) => brandSum(b)).sort((a, b) => b.creators - a.creators || b.views - a.views);
+    const list = [...m.entries()].filter(([k, b]) => !q || k.includes(brandKey(q)) || b.name.toLowerCase().includes(q)).map(([, b]) => brandSum(b)).sort((a, b) => b.creators - a.creators || b.views - a.views);
     res.set('Cache-Control', 'public, max-age=60');
     res.json({ total: list.length, brands: list.slice(0, 40) });
   }));
   app.get('/api/oi/brand', pub(async (req, res) => {
-    const b = (await brandMap()).get(clip(req.query.name, 60).toLowerCase().replace(/^@/, ''));
+    const b = (await brandMap()).get(brandKey(clip(req.query.name, 60)));
     if (!b) throw new HttpError(404, 'We have not seen a paid post for this brand yet.');
     const cats = new Map(), months = new Map();
     for (const c of b.creators) { cats.set(c.category, (cats.get(c.category) || 0) + 1); for (const p of c.posts) { const k = new Date(p.t * 1000).toISOString().slice(0, 7); months.set(k, (months.get(k) || 0) + 1); } }
-    res.json({ ...brandSum(b), byCategory: [...cats].sort((x, y) => y[1] - x[1]), months: [...months].sort(), list: b.creators.sort((x, y) => y.posts.reduce((n, p) => n + p.v, 0) - x.posts.reduce((n, p) => n + p.v, 0)).slice(0, 60) });
+    res.json({ ...brandSum(b), byCategory: [...cats].sort((x, y) => y[1] - x[1]), months: [...months].sort(), reels: b.creators.reduce((n, c) => n + c.reels.length, 0), list: [...b.creators].sort((x, y) => y.reels.reduce((n, p) => n + p.v, 0) - x.reels.reduce((n, p) => n + p.v, 0)).slice(0, 60) });
   }));
 
   // Instagram photo links expire, so a small copy is kept in our storage. YouTube photos load from YouTube.
