@@ -13,6 +13,21 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '1.33',
+    date: '2026-12-26',
+    title: 'Parikshit 0.77: Batches, leave requests, Lead Status & lead ownership, webinar types',
+    new: [
+      'webinars.audience_exclude_courses + webinar_audience_count_ex; webinar_audience_tick and zoom audience_now leave those buyers out.',
+      'Leave requests on the calendar: private.leave_visible, calendar_leaves, hr_leave_edit.',
+      'Batches: webinars.is_batch, tagmango_upload / _course_id / _mode / _section / _prefix; batch_tm_uploads + batch_tm_retry; tagmango cron batchRun (chapter upload pending TagMango Cloud); zoom action tm_link.',
+      'Lead Status & ownership (workspace flag lead-claim): lead_statuses, leads.lead_status_id, lead_claim triggers on follow_ups / calls, lead_scope own → team with my_team_ids; leads_page_tagged gets p_statuses, p_webinars, p_wtypes.',
+      'Webinar types: webinars.webinar_type_id, webinar_types.match_tags; Parikshit gets Parenting Webinar / Parenting Coach Webinar.',
+    ],
+    improved: [
+      'webinar_move_lead: no longer needs the registration workflow on; without it the lead is put on the session (no Zoom / messages) and the reply says workflow: false.',
+    ],
+  },
+  {
     version: '1.32',
     date: '2026-12-26',
     title: 'Copy saved keys; reports refresh in batches',

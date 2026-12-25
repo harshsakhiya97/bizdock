@@ -21,6 +21,7 @@
 //   { action: 'past_import', integration_id, zoom_meeting_id, uuids }  import the picked ones (like the webhook)
 //   { action: 'link_check', id }                              a meeting with a pasted Zoom link: find its cloud recording on the
 //                                                             workspace's Zoom accounts (that meeting ID, that day) and attach it
+//   { action: 'tm_link', id } + x-cron-secret                 a recording's video link for TagMango (7 days; Batches upload)
 //   { action: 'rec_ai', id, copy? }                           make a recording's transcript / summary again (and copy again)
 //   { action: 'rec_play', id }                                a recording's player / download links (6 hours): BizDock Drive for
 //                                                             workspaces with the 'rec-drive-player' flag, else BizDock's storage
@@ -284,6 +285,17 @@ async function audienceNow(admin: SupabaseClient, w: Row) {
       .in('product_id', w.audience_courses as string[])
       .limit(5000)
     people = ((data ?? []) as unknown as { lead: P & { is_archived: boolean } }[]).map((x) => x.lead).filter((l) => l && !l.is_archived)
+    // without the students who also have one of its left-out courses
+    const ex = Array.isArray(w.audience_exclude_courses) ? (w.audience_exclude_courses as string[]) : []
+    if (ex.length) {
+      const out = new Set<string>()
+      for (let from = 0; ; from += 1000) {
+        const { data: rows } = await admin.from('purchases').select('lead_id').eq('tenant_id', String(w.tenant_id)).eq('status', 'active').in('product_id', ex).order('id').range(from, from + 999)
+        for (const r of (rows ?? []) as { lead_id: string | null }[]) if (r.lead_id) out.add(r.lead_id)
+        if (!rows || rows.length < 1000) break
+      }
+      people = people.filter((p) => !out.has(p.id))
+    }
   }
   const seen = new Set<string>()
   people = people.filter((p) => (p.email || p.phone) && !seen.has(p.id) && seen.add(p.id))
@@ -2442,6 +2454,21 @@ Deno.serve(async (req) => {
     if (!secret || cronHeader !== secret) return fail('Not allowed', 401)
     if (action === 'sync') return json(b.kind === 'event' ? await syncEvent(admin, String(b.id)) : await syncMeeting(admin, String(b.id)))
     if (action === 'delete') return json(await removeZoom(admin, b))
+    // Batches → TagMango: a link TagMango can download the recording's video from (7 days): BizDock storage when it's
+    // there, else a signed BizDock link that streams it from BizDock Drive / Zoom
+    if (action === 'tm_link') {
+      const { data: rec } = await admin.from('meeting_recordings').select('*').eq('id', String(b.id ?? '')).maybeSingle()
+      if (!rec) return json({ url: null, error: 'Recording not found.' })
+      const src = await playSource(admin, rec, 'video')
+      if (!src) return json({ url: null, error: 'No video in this recording yet.' })
+      const ttl = 7 * 86400
+      if (src.kind === 'storage') {
+        const { data } = await admin.storage.from(REC_BUCKET).createSignedUrl(src.path, ttl)
+        return json({ url: data?.signedUrl ?? null })
+      }
+      const tok = await playToken({ r: String(rec.id), k: 'video', e: Math.floor(Date.now() / 1000) + ttl, d: 1 })
+      return json({ url: `${SUPA_URL}/functions/v1/zoom?play=${tok}` })
+    }
     if (action === 'cron') {
       const { data: due } = await admin.rpc('zoom_due', { p_limit: 10 })
       const done = []
@@ -2829,7 +2856,7 @@ Deno.serve(async (req) => {
 
   if (action === 'audience_now') {
     // the webinar is saved in the app: its participants registered on Zoom straight away (only someone who can see it)
-    const { data: w } = await asCaller.from('webinars').select('id, tenant_id, title, audience, audience_courses, archived_at').eq('id', String(b.webinar_id ?? '')).maybeSingle()
+    const { data: w } = await asCaller.from('webinars').select('id, tenant_id, title, audience, audience_courses, audience_exclude_courses, archived_at').eq('id', String(b.webinar_id ?? '')).maybeSingle()
     if (!w || w.archived_at) return fail('Webinar not found.', 404)
     if (w.audience !== 'csv' && w.audience !== 'courses') return json({ registered: 0 })
     // "Need registration?" off: nobody is registered (webinar_reg_event gives no date)

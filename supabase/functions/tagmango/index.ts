@@ -23,6 +23,7 @@
 //                                                 the workflows with a TagMango trigger for it (Workflows → TagMango); the person
 //                                                 is found by phone / email, else added as an enquiry. Students and purchases
 //                                                 still come from the 15-minute sync.
+//   cron also: Batches → Upload on TagMango (batchRun): each session's Zoom recording → a chapter "Day N" on the course
 //   POST { action: 'register', id }               from the app: ask TagMango to send its events here (the Platform
 //                                                 Integrations key, TagMango → Automation → Platform Integrations)
 import { createClient, type SupabaseClient } from 'npm:@supabase/supabase-js@2.49.4'
@@ -639,6 +640,166 @@ async function registerHooks(admin: SupabaseClient, row: Row) {
 }
 
 
+// ---------------- Batches → Upload on TagMango ----------------
+// After each session of a batch (webinars.is_batch, tagmango_upload, tagmango_course_id), its Zoom recording becomes a
+// chapter named by tagmango_prefix ({N} = day number, default "Day {N}") on the TagMango course: in a new section of that name (tagmango_mode 'section') or in the
+// section named tagmango_section (mode 'chapter', made when the course doesn't have it). Day N counts the sessions that
+// happened (had a recording). Chapters are free. A split recording: "Day N – Part 1 / Part 2". A course that drips by date /
+// enrolment gets the new section in its schedule. Each part is a row in batch_tm_uploads; a few parts a minute.
+type BatchW = {
+  id: string
+  tenant_id: string
+  title: string
+  tagmango_course_id: string | null
+  tagmango_mode: string | null
+  tagmango_section: string | null
+  tagmango_prefix: string | null
+  created_at: string
+}
+type BatchE = { id: string; event_date: string; end_time: string | null; start_time: string }
+type Rec = { id: string; recorded_at: string | null; video_path: string | null; zoom_files: unknown }
+
+const TM_PARTS_PER_RUN = 3
+
+async function tmLink(admin: SupabaseClient, recId: string): Promise<{ url: string | null; error?: string }> {
+  const { data: secret } = await admin.rpc('workflow_cron_secret')
+  const res = await fetch(`${Deno.env.get('SUPABASE_URL')}/functions/v1/zoom`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-cron-secret': String(secret ?? ''), Authorization: `Bearer ${Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')}` },
+    body: JSON.stringify({ action: 'tm_link', id: recId }),
+  })
+  const d = (await res.json().catch(() => ({}))) as { url?: string | null; error?: string }
+  return { url: d.url ?? null, error: d.error }
+}
+
+/** the course's sections now, and its drip (to add a new section to a date / enrolment schedule) */
+async function tmCourse(row: Row, ref: string) {
+  const c = (await tm(row, 'GET', `/api/v1/external/courses/${ref}`)) as P
+  return {
+    modules: ((c.modules ?? []) as P[]).map((m) => ({ id: String(m._id ?? ''), title: String(m.title ?? '') })),
+    drip: (c.drip ?? null) as { type?: string | null; modules?: P[] } | null,
+  }
+}
+
+/** a new section in the course (and in its drip schedule, when it drips by date / enrolment) */
+async function tmNewModule(row: Row, courseRef: string, title: string, openOn: string) {
+  const before = await tmCourse(row, courseRef)
+  const m = (await tm(row, 'POST', `/api/v1/external/courses/${courseRef}/modules`, { title })) as P
+  let id = String((m as P)?._id ?? '')
+  if (!id) {
+    // not sent back: find it by its title among the course's sections now
+    const after = await tmCourse(row, courseRef)
+    id = after.modules.filter((x) => x.title === title && !before.modules.some((b) => b.id === x.id)).pop()?.id ?? ''
+  }
+  if (!id) throw new Error('TagMango didn’t return the new section.')
+  const type = before.drip?.type ?? null
+  if (type === 'by_date' || type === 'by_enrollment') {
+    const old = (before.drip?.modules ?? []).map((x) => ({ moduleId: String(x.moduleId ?? ''), ...(type === 'by_date' ? { openOnDate: x.openOnDate ?? null } : { openAfterDays: x.openAfterDays ?? 0 }) }))
+    const add = type === 'by_date' ? { moduleId: id, openOnDate: new Date(`${openOn}T00:00:00+05:30`).toISOString() } : { moduleId: id, openAfterDays: 0 }
+    await tm(row, 'PATCH', `/api/v1/external/courses/${courseRef}`, { drip: { type, modules: [...old, add] } })
+  }
+  return id
+}
+
+async function batchRun(admin: SupabaseClient) {
+  const { data: ws } = await admin
+    .from('webinars')
+    .select('id, tenant_id, title, tagmango_course_id, tagmango_mode, tagmango_section, tagmango_prefix, created_at')
+    .eq('is_batch', true)
+    .eq('tagmango_upload', true)
+    .not('tagmango_course_id', 'is', null)
+    .is('archived_at', null)
+  let parts = 0
+  const out: P[] = []
+  for (const w of (ws ?? []) as BatchW[]) {
+    if (parts >= TM_PARTS_PER_RUN) break
+    const { data: course } = await admin.from('tm_courses').select('external_ref, title').eq('id', w.tagmango_course_id!).maybeSingle()
+    if (!course?.external_ref) continue
+    const { data: rowData } = await admin.from('integrations').select('id, tenant_id, config, is_enabled').eq('tenant_id', w.tenant_id).eq('provider', 'tagmango').order('connected_at', { ascending: true }).limit(1).maybeSingle()
+    const row = rowData as Row | null
+    if (!row || !hostOf(row) || !row.config.api_key) continue
+    // its sessions that are over (from the last 30 days), oldest first
+    const since = new Date(Date.now() - 30 * 86400000).toISOString().slice(0, 10)
+    const { data: evs } = await admin.from('events').select('id, event_date, start_time, end_time').eq('webinar_id', w.id).eq('is_cancelled', false).gte('event_date', since).order('event_date')
+    const now = Date.now()
+    const over = ((evs ?? []) as BatchE[]).filter((e) => Date.parse(`${e.event_date}T${(e.end_time ?? e.start_time).slice(0, 5)}:00+05:30`) < now)
+    if (!over.length) continue
+    // what's done already, and the sessions that happened (had a recording), for Day N
+    const { data: rows } = await admin.from('batch_tm_uploads').select('*').eq('webinar_id', w.id)
+    const ups = (rows ?? []) as P[]
+    const { data: allEv } = await admin.from('events').select('id, event_date').eq('webinar_id', w.id).eq('is_cancelled', false).order('event_date')
+    const evIds = ((allEv ?? []) as { id: string; event_date: string }[]).map((e) => e.id)
+    const { data: recsAll } = await admin.from('meeting_recordings').select('id, event_id, recorded_at, video_path, zoom_files').in('event_id', evIds.length ? evIds : ['00000000-0000-0000-0000-000000000000']).order('recorded_at')
+    const recsBy = new Map<string, Rec[]>()
+    for (const r of (recsAll ?? []) as (Rec & { event_id: string })[]) recsBy.set(r.event_id, [...(recsBy.get(r.event_id) ?? []), r])
+    const held = ((allEv ?? []) as { id: string; event_date: string }[]).filter((e) => (recsBy.get(e.id) ?? []).length)
+    // the name: {N} = the day number (no {N}: the number at the end); empty = "Day {N}"
+    const tpl = (w.tagmango_prefix ?? '').trim() || 'Day {N}'
+    const dayName = (n: number) => (tpl.includes('{N}') ? tpl.split('{N}').join(String(n)) : `${tpl} ${n}`)
+
+    for (const e of over) {
+      if (parts >= TM_PARTS_PER_RUN) break
+      const mine = ups.filter((u) => u.event_id === e.id)
+      if (mine.length && mine.every((u) => u.status === 'done' || u.status === 'no_recording' || (u.status === 'error' && Number(u.tries ?? 0) >= 3))) continue
+      const recs = recsBy.get(e.id) ?? []
+      const endedAt = Date.parse(`${e.event_date}T${(e.end_time ?? e.start_time).slice(0, 5)}:00+05:30`)
+      if (!recs.length) {
+        // no recording a day after it ended: nothing to upload
+        if (now - endedAt > 24 * 3600000 && !mine.some((u) => u.status === 'no_recording'))
+          await admin
+            .from('batch_tm_uploads')
+            .upsert({ tenant_id: w.tenant_id, webinar_id: w.id, event_id: e.id, part: 1, status: 'no_recording', error: 'No Zoom cloud recording for this session.', updated_at: new Date().toISOString() }, { onConflict: 'event_id,part' })
+        continue
+      }
+      const dayNo = held.findIndex((h) => h.id === e.id) + 1
+      const many = recs.length > 1
+      // the section for this session: made once (on its first part), then reused
+      let moduleRef = String(mine.find((u) => u.module_ref)?.module_ref ?? '')
+      for (let i = 0; i < recs.length && parts < TM_PARTS_PER_RUN; i++) {
+        const part = i + 1
+        const have = mine.find((u) => Number(u.part) === part)
+        if (have && (have.status === 'done' || (have.status === 'error' && Number(have.tries ?? 0) >= 3))) continue
+        const title = `${dayName(dayNo)}${many ? ` – Part ${part}` : ''}`
+        const base = { tenant_id: w.tenant_id, webinar_id: w.id, event_id: e.id, recording_id: recs[i].id, part, day_no: dayNo, title, course_ref: String(course.external_ref) }
+        parts++
+        try {
+          const link = await tmLink(admin, recs[i].id)
+          // the video isn't saved yet (BizDock copies it from Zoom first): next run
+          if (!link.url) {
+            if (now - endedAt > 48 * 3600000) throw new Error(link.error ?? 'The recording’s video isn’t available.')
+            parts--
+            continue
+          }
+          if (!moduleRef) {
+            if ((w.tagmango_mode ?? 'section') === 'chapter') {
+              const name = (w.tagmango_section ?? '').trim() || 'Recordings'
+              const c = await tmCourse(row, String(course.external_ref))
+              moduleRef = c.modules.find((m) => m.title.trim().toLowerCase() === name.toLowerCase())?.id ?? ''
+              if (!moduleRef) moduleRef = await tmNewModule(row, String(course.external_ref), name, e.event_date)
+            } else moduleRef = await tmNewModule(row, String(course.external_ref), dayName(dayNo), e.event_date)
+          }
+          const ch = (await tm(row, 'POST', `/api/v1/external/modules/${moduleRef}/chapters`, {
+            title,
+            description: `${w.title}: ${title} recording.`,
+            contentType: 'video',
+            content: link.url,
+            isFree: true,
+          })) as P
+          const row1 = { ...base, module_ref: moduleRef, chapter_ref: String(ch?._id ?? ''), status: 'done', error: null, tries: Number(have?.tries ?? 0) + 1, updated_at: new Date().toISOString() }
+          await admin.from('batch_tm_uploads').upsert(row1, { onConflict: 'event_id,part' })
+          out.push({ batch: w.id, event: e.id, title, ok: true })
+        } catch (err) {
+          await admin
+            .from('batch_tm_uploads')
+            .upsert({ ...base, module_ref: moduleRef || null, status: 'error', error: (err as Error).message.slice(0, 300), tries: Number(have?.tries ?? 0) + 1, updated_at: new Date().toISOString() }, { onConflict: 'event_id,part' })
+          out.push({ batch: w.id, event: e.id, title, error: (err as Error).message })
+        }
+      }
+    }
+  }
+  return out
+}
+
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: cors })
   if (req.method !== 'POST') return fail('Use POST', 405)
@@ -691,7 +852,14 @@ Deno.serve(async (req) => {
       }
       out.push({ id: r.id, ...res, ...(manual ? { manual } : {}), ...(coupon ? { coupon } : {}), ...(fx && !('idle' in fx) ? { fx } : {}), ...(given ? { given } : {}) })
     }
-    return json({ ok: true, runs: out })
+    // Batches → Upload on TagMango: the recordings of the sessions that are over (a few a minute)
+    let batches: P[] = []
+    try {
+      batches = await batchRun(admin)
+    } catch (e) {
+      batches = [{ error: (e as Error).message }]
+    }
+    return json({ ok: true, runs: out, ...(batches.length ? { batches } : {}) })
   }
 
   // ---- from the app ----
