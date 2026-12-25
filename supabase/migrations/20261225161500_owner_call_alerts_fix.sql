@@ -29,6 +29,7 @@ as $$
            'text', t.emp_name || ': ' ||
              concat_ws(' · ',
                case when t.calls = 0 then 'no calls today (is Callyzer running?)'
+                    when t.mins < 1 then t.calls || ' call' || case when t.calls = 1 then '' else 's' end || ' today but under 1 min of talk'
                     when t.mins < 30 then 'only ' || floor(t.mins)::int || ' min of calls today (under 30)' end,
                case when t.no_rec > 0 then t.no_rec || ' answered call' || case when t.no_rec = 1 then '' else 's' end || ' today without a recording' end),
            'to', '/callyzer/logs') order by t.mins), '[]'::jsonb)
