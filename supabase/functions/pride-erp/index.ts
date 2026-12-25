@@ -5,6 +5,7 @@
 //   POST { tenant_id, action: 'enquiries' | 'students', from, to, branches[], exclude[], status, type, lead, course, q, report_id, page, per }
 //        → { rows, total, month, sums }
 //   POST { tenant_id, action: 'audience', kinds: ('enquiries' | 'students')[], courses[], branches[] | report_ids[] } → { total, rows: [{ name, phone, email }] }
+//   POST { tenant_id, action: 'leave_alerts' }  → { rows: staff leave still Requested after its date (last 30 days) }
 //   POST { tenant_id, action: 'report_count', report_id }  → { total, parts, tags }
 //   POST { tenant_id, action: 'start_report', workflow_id } → { started }   (workflow "From a report": a run per person, no lead)
 //   POST { tenant_id, action: 'sync_reports' } + x-cron-secret (every 5 min): a workflow with a start time (trigger start_at) is queued
@@ -340,6 +341,26 @@ Deno.serve(async (req) => {
         q<{ id: number; name: string }>(`SELECT course_master_id AS id, course_name AS name FROM course_master WHERE is_delete ${ND} ORDER BY course_name`),
       ])
       return json({ branches: brs, statuses: ['Not Converted', 'Dis Satisfied'], types: types.map((x) => x.name), courses })
+    }
+
+    /** owner dashboard → Red Alerts: staff leave still "Requested" (not approved / rejected) after its date, last 30 days */
+    if (body.action === 'leave_alerts') {
+      const rows = await q<{ id: number; name: string; branch: string | null; leave_from: string; leave_to: string; applied: string; leave_type: string | null }>(
+        `SELECT l.staff_attendance_leave_master_id AS id, TRIM(CONCAT(COALESCE(u.first_name,''),' ',COALESCE(u.last_name,''))) AS name,
+                (SELECT GROUP_CONCAT(DISTINCT COALESCE(NULLIF(fm.branch_name,''), fm.short_name, fm.legal_name) ORDER BY sf.is_default DESC SEPARATOR ', ')
+                   FROM staff_franchise_master sf JOIN franchise_master fm ON fm.franchise_master_id = sf.franchise_master_id
+                  WHERE sf.staff_master_id = l.staff_master_id AND sf.is_delete ${ND}) AS branch,
+                DATE(${IST('l.leave_start_date')}) AS leave_from, DATE(${IST('l.leave_end_date')}) AS leave_to,
+                DATE(${IST('l.created_date')}) AS applied, l.leave_type
+           FROM staff_attendance_leave_master l
+           JOIN staff_master sm ON sm.staff_master_id = l.staff_master_id
+           LEFT JOIN user u ON u.id = sm.user_id
+          WHERE l.is_delete ${ND} AND l.status_id = 114
+            AND DATE(${IST('l.leave_end_date')}) < DATE(${IST('UTC_TIMESTAMP()')})
+            AND l.leave_end_date >= DATE_SUB(UTC_TIMESTAMP(), INTERVAL 30 DAY)
+          ORDER BY l.leave_start_date DESC LIMIT 100`,
+      )
+      return json({ rows })
     }
 
     if (body.action === 'report_count') {
