@@ -8,6 +8,7 @@ import * as src from './sara/sources.js';
 import { ask, youtubePart, inlinePart } from './sara/ai.js';
 import { S } from './gemini.js';
 import { audit, tellTeam, alertSettings } from './onoin-records.js';
+import { registerCheck, checkReport, checkTick, short as checkShort, view as checkView } from './onoin-check.js';
 
 const now = () => Math.floor(Date.now() / 1000), DAY = 86400;
 const J = (v, d = null) => { try { return v ? JSON.parse(v) : d; } catch { return d; } };
@@ -339,6 +340,7 @@ export async function jobReport({ payload, progress }) {
     prompt: `${title} for "${w.name}" (${w.kind}). ${w.about || ''}\nNUMBERS: ${JSON.stringify({ posts: n.n, previousPeriod: n.before, positive: n.pos, neutral: n.neu, negative: n.neg, support: n.support, oppose: n.oppose, languages: n.langs.slice(0, 6), states: n.states.slice(0, 6), topics: n.topics.slice(0, 10), stories: n.stories.slice(0, 8).map(({ start, ...x }) => x) })}\nPOSTS:\n${top.map((x) => `- [${SOURCE[x.source]}, ${x.sentiment}${x.risk ? `, ${x.risk}` : ''}] ${clip(x.t, 220)}`).join('\n')}\n\nReturn: "summary" 3 to 5 sentences; "good" up to 4 things people like; "concerns" up to 4 worries or complaints; "content" 3 content ideas with format and language; "engagement" 2 to 3 actions this week; "narrative" 2 to 3 ways to make the main positive story stronger or answer the main negative one with facts.` });
   const body = { numbers: { n: n.n, read: n.read, pos: n.pos, neu: n.neu, neg: n.neg, support: n.support, oppose: n.oppose, reach: n.reach, before: n.before, langs: n.langs.slice(0, 8), states: n.states.slice(0, 8), topics: n.topics.slice(0, 10), stories: n.stories.slice(0, 8), sources: n.sources, days: n.days }, text: r.data };
   const id = await run('INSERT INTO ol_reports (watch_id, kind, title, day_from, day_to, body) VALUES (?,?,?,?,?,?)', [w.id, payload.kind, `${title}: ${w.name}`, istDay(from * 1000), istDay(to * 1000), JSON.stringify(body)]);
+  await checkReport(id, w.id, payload.auto ? 'Automatic' : payload.by); // every report is fact-checked (onoin-check.js)
   if (payload.auto) await tellTeam(`${title}: ${w.name}`, (r.data?.summary || []).join(' '));
   return { n: 1, id };
 }
@@ -451,10 +453,15 @@ export async function listenTick() {
   // reports at 8 in the morning: every day, Mondays, and the 1st of the month
   if (hour >= 8 && getSetting('ol_report_day') !== day) {
     await setSetting('ol_report_day', day);
-    const kinds = ['day', ...(ist().getUTCDay() === 1 ? ['week'] : []), ...(day.endsWith('-01') ? ['month'] : [])];
     for (const w of await all('SELECT id, rules FROM ol_watch WHERE active=1')) if (J(w.rules, {})?.brief) await enqueue('ol_brief', { payload: { id: Number(w.id), days: 1, auto: 1 }, dedupeKey: `ol_brief_${w.id}_1`, priority: 7 });
-    for (const w of await all('SELECT id, reports FROM ol_watch WHERE active=1')) for (const k of kinds) if ((J(w.reports, []) || []).includes(k)) await enqueue('ol_report', { payload: { id: Number(w.id), kind: k, auto: 1 }, dedupeKey: `ol_report_${w.id}_${k}`, priority: 8 });
   }
+  // the reports of today that are not written yet: tried again every hour until 10 at night (the AI's daily limit can be used up at 8)
+  if (hour >= 8 && hour < 22 && num('ol_report_try', 0) < t - 3600) {
+    await setSetting('ol_report_try', String(t));
+    const kinds = ['day', ...(ist().getUTCDay() === 1 ? ['week'] : []), ...(day.endsWith('-01') ? ['month'] : [])];
+    for (const w of await all('SELECT id, reports FROM ol_watch WHERE active=1')) for (const k of kinds) if ((J(w.reports, []) || []).includes(k) && !(await get('SELECT 1 AS x FROM ol_reports WHERE watch_id=? AND kind=? AND day_to=?', [w.id, k, day]))) await enqueue('ol_report', { payload: { id: Number(w.id), kind: k, auto: 1 }, dedupeKey: `ol_report_${w.id}_${k}`, priority: 6 });
+  }
+  await checkTick();
 }
 
 /* ---------- pages ---------- */
@@ -612,9 +619,10 @@ export function registerListen(app, { teams, pub, HttpError, ensure }) {
     app.get(`${base}/alerts`, pub(async (req, res) => { const wid = Number(req.query.watch) || 0; res.json({ alerts: (await all(`SELECT a.*, w.name AS watch, i.url FROM ol_alerts a JOIN ol_watch w ON w.id=a.watch_id LEFT JOIN ol_items i ON i.id=a.item_id${wid ? ' WHERE a.watch_id=?' : ''} ORDER BY a.id DESC LIMIT 100`, wid ? [wid] : [])).map((a) => ({ ...a, id: Number(a.id) })) }); }));
     // one alert, or all unseen alerts of one watchlist (never other watchlists' alerts)
     app.post(`${base}/alerts/seen`, pub(async (req, res) => { const id = Number(req.body?.id) || 0, wid = Number(req.body?.watch) || 0; await run(`UPDATE ol_alerts SET seen_by=? WHERE seen_by IS NULL${id ? ' AND id=?' : ''}${wid ? ' AND watch_id=?' : ''}`, [who(req), ...(id ? [id] : []), ...(wid ? [wid] : [])]); res.json({ ok: true }); }));
-    app.get(`${base}/reports`, pub(async (req, res) => { const wid = Number(req.query.watch) || 0; res.json({ reports: (await all(`SELECT id, watch_id, campaign_id, kind, title, day_from, day_to, created_at FROM ol_reports WHERE ${req.social ? 'campaign_id IS NULL' : 'true'}${wid ? ' AND watch_id=?' : ''} ORDER BY id DESC LIMIT 100`, wid ? [wid] : [])).map((r) => ({ ...r, id: Number(r.id) })) }); }));
-    app.get(`${base}/reports/:id`, pub(async (req, res) => { const r = await get('SELECT * FROM ol_reports WHERE id=?', [idOf(req)]); if (!r || (req.social && r.campaign_id)) throw new HttpError(404, 'Report not found.'); res.json({ ...r, id: Number(r.id), body: J(r.body, {}) }); }));
-    app.post(`${base}/reports`, pub(async (req, res) => { const b = req.body || {}, p = b.campaign ? { campaign: Number(b.campaign) } : { id: Number(b.watch), kind: REPORT[b.kind] ? b.kind : 'week' }; await enqueue('ol_report', { payload: p, dedupeKey: `ol_report_${JSON.stringify(p)}`, priority: 3 }); res.status(202).json({ ok: true }); }));
+    app.get(`${base}/reports`, pub(async (req, res) => { const wid = Number(req.query.watch) || 0; const rows = await all(`SELECT id, watch_id, campaign_id, kind, title, day_from, day_to, created_at FROM ol_reports WHERE ${req.social ? 'campaign_id IS NULL' : 'true'}${wid ? ' AND watch_id=?' : ''} ORDER BY id DESC LIMIT 100`, wid ? [wid] : []), checks = new Map((await all('SELECT report_id, status, result FROM ol_checks WHERE report_id IS NOT NULL ORDER BY id')).map((c) => [Number(c.report_id), checkShort(c)])); res.json({ reports: rows.map((r) => ({ ...r, id: Number(r.id), check: checks.get(Number(r.id)) || null })) }); }));
+    app.get(`${base}/reports/:id`, pub(async (req, res) => { const r = await get('SELECT * FROM ol_reports WHERE id=?', [idOf(req)]); if (!r || (req.social && r.campaign_id)) throw new HttpError(404, 'Report not found.'); res.json({ ...r, id: Number(r.id), body: J(r.body, {}), check: checkView(await get('SELECT * FROM ol_checks WHERE report_id=? ORDER BY id DESC LIMIT 1', [r.id])) }); }));
+    registerCheck(app, { base, pub, HttpError, who, audit });
+    app.post(`${base}/reports`, pub(async (req, res) => { const b = req.body || {}, p = b.campaign ? { campaign: Number(b.campaign) } : { id: Number(b.watch), kind: REPORT[b.kind] ? b.kind : 'week' }; await enqueue('ol_report', { payload: { ...p, by: who(req) }, dedupeKey: `ol_report_${JSON.stringify(p)}`, priority: 3 }); res.status(202).json({ ok: true }); }));
     app.get(`${base}/campaigns`, pub(async (_req, res) => { const out = []; for (const c of await all('SELECT * FROM ol_campaigns ORDER BY id DESC LIMIT 40')) out.push(await campaignFull(c)); res.json({ campaigns: out }); }));
     const campBody = (b) => {
       const posts = String(b.posts || '').split(/\n+/).map((l) => l.trim()).filter(Boolean).slice(0, 60).map((l) => { const url = (l.match(/https?:\/\/\S+/) || [])[0]?.replace(/[,;]$/, ''); return url ? { url: url.split('?')[0].includes('youtube.com/watch') ? url : url.split('?')[0], handle: (l.replace(url, '').match(/@?([\w.]{2,30})/) || [])[1] || '' } : null; }).filter(Boolean);

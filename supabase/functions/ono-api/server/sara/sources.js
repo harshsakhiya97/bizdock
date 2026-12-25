@@ -590,6 +590,18 @@ export async function googleNews(keyword, { lang = 'en-IN', max = 15 } = {}) {
   return items;
 }
 
+// Fact check: headlines for a search written in Google News words (when:14d, site:...). ok = false when Google did not answer.
+export async function newsSearch(q, max = 12) {
+  const r = await http(`${GNEWS}/rss/search?q=${encodeURIComponent(q)}&hl=en-IN&gl=IN&ceid=IN:en`, { headers: { 'User-Agent': UA }, timeoutMs: 20000 });
+  await logUse('google_news', 'rss', 1, r.ok ? 1 : 0);
+  const list = [];
+  for (const m of r.ok ? r.text.matchAll(/<item>([\s\S]*?)<\/item>/g) : []) {
+    const tag = (t) => decode((m[1].match(new RegExp(`<${t}[^>]*>([\\s\\S]*?)</${t}>`)) || [])[1]);
+    if (tag('title') && list.length < max) list.push({ title: tag('title'), url: tag('link'), source: tag('source'), published_at: Math.round(Date.parse(tag('pubDate')) / 1000) || 0 });
+  }
+  return Object.assign(list, { ok: r.ok });
+}
+
 // ---- extra trend sources (all free) ----
 function parseRss(text, max) {
   const items = [];

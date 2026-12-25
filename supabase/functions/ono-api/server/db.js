@@ -68,7 +68,7 @@ const ID_TABLES = new Set([
   'sara_scripts', 'sara_reports', 'sara_alerts', 'sara_plans', 'sara_suggestions', 'voice_contacts', 'wa_contacts', 'wa_messages', 'sara_niche_dir', 'ank_scheduled',
   'devesh_designs', 'doc_items', 'documents', 'arjun_reports', 'maya_staff', 'maya_tasks', 'maya_reports', 'sara_pattern_reports',
   'yt_drive_accounts', 'yt_channels', 'yt_drive_videos', 'yt_upload_jobs', 'ank_accounts', 'ank_mails', 'ank_summaries', 'komal_profiles', 'yt_comments', 'cal_offers', 'cal_holds', 'cal_bookings', 'wac_messages',
-  'isha_runs', 'isha_guests', 'em_lists', 'em_contacts', 'em_emails', 'em_sequences', 'em_sends', 'em_recipients', 'tr_accounts', 'tr_snaps', 'tr_posts', 'tr_fb_pages', 'tr_yt_channels', 'tr_links', 'oi_creators', 'oi_leads', 'oi_claims', 'oi_users', 'ol_watch', 'ol_items', 'ol_alerts', 'ol_reports', 'ol_media', 'ol_campaigns',
+  'isha_runs', 'isha_guests', 'em_lists', 'em_contacts', 'em_emails', 'em_sequences', 'em_sends', 'em_recipients', 'tr_accounts', 'tr_snaps', 'tr_posts', 'tr_fb_pages', 'tr_yt_channels', 'tr_links', 'oi_creators', 'oi_leads', 'oi_claims', 'oi_users', 'ol_watch', 'ol_items', 'ol_alerts', 'ol_reports', 'ol_checks', 'ol_media', 'ol_campaigns',
 ]);
 
 const cache = new Map();
