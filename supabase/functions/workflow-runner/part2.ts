@@ -673,9 +673,14 @@ async function sendTemplate(
   const cfg = acc.cfg
   // on the caller's row too, so a failed send is logged on this account
   logRow.account_id = acc.id
-  // WhatsApp → Change video: the template's header link set for this account wins over the step's own (one place, every send)
+  // Templates → Replace image / video: the template's header link set for this account wins over the step's own (one place, every send)
   const { data: link } = await admin.from('wa_template_media_links').select('media_url').eq('account_id', acc.id).eq('template', template).maybeSingle()
   if (link?.media_url && (cfg.vendor === 'hellorix' || cfg.vendor === 'wati')) d = { ...d, params: { ...((d.params ?? {}) as Record<string, string>), header_url: link.media_url } }
+  // HelloRix, no link and the step gave no file: the template's own sample (copied into wa-media), else HelloRix refuses it
+  else if (cfg.vendor === 'hellorix' && !String(((d.params ?? {}) as Record<string, string>).header_url ?? '').trim()) {
+    const { data: sample } = await admin.from('wa_template_samples').select('media_url').eq('tenant_id', ctx.tenantId).eq('template', template).maybeSingle()
+    if (sample?.media_url) d = { ...d, params: { ...((d.params ?? {}) as Record<string, string>), header_url: String(sample.media_url) } }
+  }
   // Interakt: the template's {{1}}, {{2}}… from the step's values (same as WhatsApp campaigns)
   // HelloRix: the template's {{1}}, {{2}}… from the step's values; delivered / read / replies come by its webhook (HelloRix → Settings → Webhooks)
   if (cfg.vendor === 'hellorix') {
