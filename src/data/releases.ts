@@ -13,6 +13,19 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '1.31',
+    date: '2026-12-25',
+    title: 'Pride 1.11: template media, Red Alerts, daily ads report, webinar reminders to the whole list',
+    new: [
+      'Functions: daily-ads-report, wa-media-push, _shared/template_media (campaign / test / workflow sends add the template’s media); pride-erp leave_alerts.',
+      'Database: workflow schedule trigger (every 5 min), owner_call_alerts, callyzer report split, erp_tag_people, webinar_trigger_info, template samples.',
+    ],
+    improved: [
+      'Before-webinar workflows also start for every person of the webinar’s saved list (dates in the next 8 days).',
+      'pride-erp and erp_tag_people: lists up to 100,000 (was 20,000).',
+    ],
+  },
+  {
     version: '1.30',
     date: '2026-12-24',
     title: 'Pride 1.10: AI Automation bookings are deals',
