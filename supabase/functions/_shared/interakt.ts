@@ -227,6 +227,7 @@ export async function interaktCreate(cfg: Cfg, w: T) {
   if (btns.length) {
     const quick = btns.every((b) => b.type === 'quick_reply')
     out.button_type = quick ? 'Quick Replies' : 'Call To Action'
+    const buttonSamples: string[] = []
     out.buttons = btns.map((b) => {
       if (b.type === 'url') {
         // a link with a variable at its end (…/{{code}}): Meta wants it as {{1}} (the button's own numbering)
@@ -236,11 +237,15 @@ export async function interaktCreate(cfg: Cfg, w: T) {
         if (!m) return { type: 'URL', text: b.parameter.text, url: raw }
         const base = raw.slice(0, m.index)
         const sample = String(samples[m[1]] ?? '').trim() || 'example'
+        // Interakt also wants the link's sample value in button_text (like body_text for the body), else it answers
+        // "Please enter correct number of sample variables"
+        buttonSamples.push(sample)
         return { type: 'URL', text: b.parameter.text, url: `${base}{{1}}`, example: [`${base}${sample}`] }
       }
       if (b.type === 'call') return { type: 'PHONE_NUMBER', text: b.parameter.text, phone_number: phoneE164(b.parameter.phoneNumber) }
       return { type: 'QUICK_REPLY', text: b.parameter.text }
     })
+    if (buttonSamples.length) out.button_text = buttonSamples
   }
   const d = await interakt(cfg, 'POST', '/v1/public/track/templates/', out)
   return (d.data ?? d) as T
