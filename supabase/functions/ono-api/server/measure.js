@@ -56,7 +56,20 @@ async function fields(ids, tag) {
   await run("INSERT INTO jobs (type, status, payload, result, finished_at) VALUES ('oi_measure', 'done', ?, ?, datetime('now'))", [JSON.stringify({ type: 'fields', tag }), JSON.stringify(out)]);
 }
 
-export async function measure({ type, ids = [], tag = '', gap = 300 }) {
+// Free questions to the marketplace (internal only): [{ params }], answers in short: time, size, meters, how many creators and posts
+async function free(asks, tag) {
+  const out = [], ig = encodeURIComponent(cfg('meta_cm_ig_id'));
+  for (const params of (asks || []).slice(0, 40)) {
+    const t = Date.now(), r = await fetch(`${GRAPH}/${ig}/creator_marketplace_creators?${new URLSearchParams({ ...params, access_token: cfg('meta_cm_token') })}`, { signal: AbortSignal.timeout(60000) }).catch((e) => ({ status: 0, headers: new Headers(), text: async () => e?.name || 'network' }));
+    const text = await r.text(); let j = null; try { j = JSON.parse(text); } catch {}
+    const buc = Object.values(head(r, 'x-business-use-case-usage') || {}).flat(), ig1 = buc.find((x) => x.type === 'instagram'), mp = buc.find((x) => x.type === 'creator_marketplace');
+    out.push({ ms: Date.now() - t, http: r.status, bytes: text.length, n: j?.data?.length ?? null, posts: (j?.data || []).map((d) => (d.recent_media?.data || d.recent_media || []).length), users: (j?.data || []).slice(0, 12).map((d) => d.username), next: !!j?.paging?.next, cpu: ig1?.total_cputime, time: ig1?.total_time, mp: mp && [mp.call_count, mp.total_cputime], err: j?.error ? `${j.error.code} ${String(j.error.message).slice(0, 220)}` : undefined });
+  }
+  await run("INSERT INTO jobs (type, status, payload, result, finished_at) VALUES ('oi_measure', 'done', ?, ?, datetime('now'))", [JSON.stringify({ type: 'free', tag }), JSON.stringify(out)]);
+}
+
+export async function measure({ type, ids = [], tag = '', gap = 300, asks }) {
+  if (type === 'free') return free(asks, tag);
   if (type === 'compare') return compare(ids, tag);
   if (type === 'accounts') return accounts(tag);
   if (type === 'fields') return fields(ids, tag);
