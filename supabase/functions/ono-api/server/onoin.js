@@ -380,7 +380,7 @@ async function nextRate(rate, max, { kind, stop, n, start, wait }) {
 async function bulkCheck(max) {
   const cols = 'SELECT id, handle FROM oi_creators WHERE', open = "platform='ig' AND status='new' AND cm_at=0 AND cm_seen=0", size = 'ORDER BY followers DESC NULLS LAST LIMIT';
   const rows = await all(`${cols} ${open} AND category IS NOT NULL ${size} ${max * src.BULK}`);
-  if (rows.length < max * src.BULK) rows.push(...(await all(`${cols} ${open} AND category IS NULL ${size} ${max * src.BULK - rows.length}`))); // also the ones the AI has not sorted yet
+  if (rows.length < max * src.BULK && num('oi_bulk_all', 0)) rows.push(...(await all(`${cols} ${open} AND category IS NULL ${size} ${max * src.BULK - rows.length}`))); // also the ones the AI has not sorted yet
   const out = { asked: 0, here: 0, stop: '', limit: false };
   const groups = []; for (let i = 0; i < rows.length; i += src.BULK) groups.push(rows.slice(i, i + src.BULK));
   for (let i = 0; i < groups.length && !out.stop; i += 3) await Promise.all(groups.slice(i, i + 3).map(async (g) => {
@@ -401,10 +401,12 @@ async function syncCmPaced({ progress }) {
   const HARD = num('oi_cpu_hard', 93), SPAN = num('oi_cm_span', 120) * 1000, SIDE = 3, t0 = Date.now();
   const first = postsFirst() && (await anyPending());
   let rate = Math.max(2, Math.min(num('oi_cm_max', 90), num('oi_cm_rate', 36)));
-  const bulk = first && num('oi_bulk', 12) ? await bulkCheck(num('oi_bulk', 12)) : null;
+  // a check costs Instagram CPU like a posts question: only when fewer than 150 checked creators are left to read
+  const need = first && num('oi_bulk', 12) && (await all(`SELECT 1 AS x FROM oi_creators WHERE ${PENDING} AND cm_at=0 AND cm_seen>0 LIMIT 150`)).length < 150;
+  const bulk = need ? await bulkCheck(num('oi_bulk', 12)) : null;
   if (bulk?.limit) return { synced: 0, bulk, next: await nextRate(rate, 90, { kind: 'limit', stop: bulk.stop, n: 0, start: 0, wait: 'oi_cm_wait' }), limited: true, stop: 'limit', meta: bulk.stop };
   const rows = first
-    ? await all(`SELECT id, handle, username, followers, brands, category FROM oi_creators WHERE ${PENDING} AND cm_at=0 ORDER BY ${bulk ? '(cm_seen>0) DESC, ' : ''}${bySize() ? 'followers DESC NULLS LAST, id' : SYNC_ORDER} LIMIT ${rate}`)
+    ? await all(`SELECT id, handle, username, followers, brands, category FROM oi_creators WHERE ${PENDING} AND cm_at=0 ORDER BY ${num('oi_bulk', 12) ? '(cm_seen>0) DESC, ' : ''}${bySize() ? 'followers DESC NULLS LAST, id' : SYNC_ORDER} LIMIT ${rate}`)
     : await all(`SELECT id, handle, username, followers, brands, category FROM oi_creators WHERE platform='ig' AND status IN ('new','ok') AND category IS NOT NULL AND synced_at < ? AND cm_at < ? ORDER BY ${bySize() ? '(synced_at=0) DESC, followers DESC NULLS LAST' : SYNC_ORDER} LIMIT ${rate}`, [now() - IG_DAYS() * DAY, now() - IG_DAYS() * DAY]);
   if (!rows.length) return { synced: 0, asked: 0, bulk, note: first ? 'the rest of the pending ones are read by the slow reader' : 'nothing to read' };
   let n = 0, none = 0, few = 0, asked = 0, stop = '', kind = '';
