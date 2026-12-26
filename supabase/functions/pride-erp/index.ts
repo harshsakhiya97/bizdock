@@ -8,7 +8,7 @@
 //   POST { tenant_id, action: 'leave_alerts' }  → { rows: staff leave still Requested after its date (last 30 days) }
 //   POST { tenant_id, action: 'report_count', report_id }  → { total, parts, tags }
 //   POST { tenant_id, action: 'start_report', workflow_id } → { started }   (workflow "From a report": a run per person, no lead)
-//   POST { tenant_id, action: 'sync_reports' } + x-cron-secret (every 5 min): a workflow with a start time (trigger start_at) is queued
+//   POST { tenant_id, action: 'sync_reports' } + x-cron-secret (every 30 min): a workflow with a start time (trigger start_at) is queued
 //        just before it, every run due at that exact time (later waits count from it); after it, new people start, people who left stop
 // Reports (public.erp_reports) keep only a name and the ERP ids ticked, or a filter (the default reports),
 // plus lead tags: BizDock leads with one of those tags (imported / pasted lists) are in the report too.
@@ -397,8 +397,8 @@ Deno.serve(async (req) => {
         const trig = ((wf.nodes as { id: string; data?: Record<string, unknown> }[]) ?? []).find((n) => n.id === 'trigger')?.data ?? {}
         const at = typeof trig.start_at === 'string' ? Date.parse(trig.start_at) : NaN
         if (!isNaN(at)) {
-          // queued 10 minutes ahead, so every run is waiting when the start time comes
-          if (at - Date.now() > 10 * 60_000) continue
+          // queued 40 minutes ahead (the sync runs every 30 minutes), so every run is waiting when the start time comes
+          if (at - Date.now() > 40 * 60_000) continue
         } else {
           // no start time (older workflows): only once started with the Start button
           const { count } = await admin.from('workflow_runs').select('id', { count: 'exact', head: true }).eq('workflow_id', wf.id).eq('is_test', false)
