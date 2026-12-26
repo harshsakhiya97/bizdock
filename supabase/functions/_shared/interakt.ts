@@ -252,7 +252,8 @@ export async function interaktCreate(cfg: Cfg, w: T) {
       // Interakt has no public doc for this field's shape: try the likely shapes in turn (the full sample link, then the
       // value alone), and keep the first one Interakt takes. A refused try creates nothing.
       const [full, value] = buttonSamples
-      const shapes: unknown[] = [[full], [value], [[full]], [[value]]]
+      // Interakt: button_text is one string ("str type expected" for a list)
+      const shapes: unknown[] = [full, value]
       const errors: string[] = []
       for (const shape of shapes) {
         try {
