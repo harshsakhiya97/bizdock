@@ -164,12 +164,15 @@ export function readTags(data, rows) {
 }
 export async function jobTag(ctx) {
   await ensure();
+  if (num('oi_tag_wait', 0) > now()) return { done: 0, finished: true, waiting: true };
   const t0 = Date.now();
-  let done = 0, size = 25;
+  let done = 0, size = 0, queue = [];
   for (let first = true; first || Date.now() - t0 < BUDGET(); first = false) { // always at least one batch, whatever the time limit
     // level 1 = from the bio; level 2 = again once we have real captions (better language and category)
-    const rows = await all(`SELECT id, platform, username, name, bio, hint, caps, tag_level FROM oi_creators WHERE status IN ('new','ok') AND (tag_level=0 OR (tag_level=1 AND caps IS NOT NULL))${shown()} ORDER BY tag_level, tries, ${TURN} LIMIT ${size}`);
-    if (!rows.length) return { done, finished: true };
+    // 240 at a time from the database (sorting the whole list for every 25 was heavy), then 25 with bio or captions, or 60 bare names a question
+    if (!queue.length) queue = await all(`SELECT id, platform, username, name, bio, hint, caps, tag_level FROM oi_creators WHERE status IN ('new','ok') AND (tag_level=0 OR (tag_level=1 AND caps IS NOT NULL))${shown()} ORDER BY tag_level, tries, ${TURN} LIMIT 240`);
+    if (!queue.length) return { done, finished: true };
+    const bare = queue.slice(0, 60).every((x) => !x.caps && !String(x.bio || '').trim()), rows = queue.splice(0, size || (bare ? 60 : 25));
     ctx.progress(`Tagged ${done}`);
     const r = await ask({
       task: 'oi_tag', tier: 'fast', temperature: 0, timeoutMs: 80000, schema: TAG_SCHEMA,
@@ -190,12 +193,12 @@ ACCOUNTS:
 ${rows.map((x, i) => `${i}. ${x.platform === 'ig' ? 'Instagram' : 'YouTube'} @${x.username} | ${x.name} | bio: ${String(x.bio || '').replace(/\s+/g, ' ').slice(0, 260)}${x.hint ? ` | found under: ${x.hint}` : ''}${x.caps ? ` | latest posts: ${x.caps.slice(0, 700)}` : ''}`).join('\n')}
 
 Return ONLY JSON: {"items":[{"i":0,"username":"","kind":"","indian":true,"category":"","sub":"","language":"","city":"","city_in_india":true,"gender":""}]}`,
-    });
+    }).catch(async (e) => { if (/quota|billing|no longer available/i.test(e.message)) await setSetting('oi_tag_wait', String(now() + 1800)); throw e; }); // the AI's daily limit: ask again in half an hour, not every 5 minutes
     const got = readTags(r.data, rows);
     if (!got.size) {
       // move these to the back of the line and try a smaller group, so one bad answer never blocks the rest
       await run(`UPDATE oi_creators SET tries=tries+1 WHERE id IN (${rows.map(() => '?').join(',')})`, rows.map((x) => x.id));
-      if (size > 6) { size = 6; if (Date.now() - t0 < BUDGET()) continue; }
+      if (size !== 6) { size = 6; queue = []; if (Date.now() - t0 < BUDGET()) continue; }
       throw new JobError(`AI answer had no usable tags: ${JSON.stringify(r.data).slice(0, 160)}`, { retry: true });
     }
     for (let i = 0; i < rows.length; i++) {
@@ -273,7 +276,7 @@ export async function jobSyncIg({ progress }) {
   if (!old && app.pct >= 90 && Date.now() - app.at < 15 * 60e3) return { synced: 0, app: app.pct, waiting: true };
   const size = !old && src.coolStep() ? (src.coolStep() > 1 ? 1 : 5) : !old && app.pct >= 80 && Date.now() - app.at < 30 * 60e3 ? 5 : Math.min(25, num('oi_ig_batch', old ? 25 : 12)), far = !limited() && src.creatorApiReady() && (await unread()) > 250 && !(await get("SELECT 1 AS x FROM oi_creators WHERE platform='ig' AND source='search' AND synced_at=0 AND status='new' LIMIT 1")) ? 200 : 0;
   // pending first: the accounts the marketplace had nothing for, then the others; the ones tried before come last
-  const rows = first ? await all(`SELECT id, handle, username, followers, brands, category FROM oi_creators WHERE ${PENDING} ORDER BY (source='search') DESC, (cm_at>0) DESC, tries, id LIMIT ${size}`) : await due('ig', size, far);
+  const rows = first ? await all(`SELECT id, handle, username, followers, brands, category FROM oi_creators WHERE ${PENDING} ORDER BY (source='search') DESC, (source='newlist'), (cm_at>0) DESC, tries, id LIMIT ${size}`) : await due('ig', size, far);
   if (!rows.length) return { synced: 0 };
   if (!src.metaReady()) { await setSetting('oi_ig_error', `${istDay()} Meta (Instagram) token is not set`); return { synced: 0 }; }
   progress(`Reading ${rows.length} Instagram accounts`);
@@ -358,7 +361,7 @@ async function syncCmPaced({ progress }) {
   const first = postsFirst() && (await anyPending());
   let rate = Math.max(2, Math.min(num('oi_cm_max', 90), num('oi_cm_rate', 36)));
   const rows = first
-    ? await all(`SELECT id, handle, username, followers, brands, category FROM oi_creators WHERE ${PENDING} AND cm_at=0 ORDER BY ${SYNC_ORDER} LIMIT ${rate}`)
+    ? await all(`SELECT id, handle, username, followers, brands, category FROM oi_creators WHERE ${PENDING} AND cm_at=0 ORDER BY (source='newlist'), ${SYNC_ORDER} LIMIT ${rate}`)
     : await all(`SELECT id, handle, username, followers, brands, category FROM oi_creators WHERE platform='ig' AND status IN ('new','ok') AND category IS NOT NULL AND synced_at < ? AND cm_at < ? ORDER BY ${SYNC_ORDER} LIMIT ${rate}`, [now() - IG_DAYS() * DAY, now() - IG_DAYS() * DAY]);
   if (!rows.length) return { synced: 0, asked: 0, note: first ? 'the rest of the pending ones are read by the slow reader' : 'nothing to read' };
   let n = 0, none = 0, few = 0, asked = 0, stop = '', kind = '';
@@ -755,6 +758,21 @@ const CARD = 'id, name, username, platform, url, pic, verified, category, subcat
 const leadHits = new Map(); // phone / IP -> times, this server copy only (plus the database check below)
 
 // Add creators from a list (or from Influencers.club). New ones are saved as new; the usual steps sort them and read Instagram.
+// A big list at once (internal, one-time key): new accounts are added and then sorted by the AI like all others; for an account we have,
+// only empty fields are filled. rows: { p: ig | yt, h: handle or channel id, u, n: name, f: followers, c: category, t: city, l: language, g: f | m }
+export async function bulkCreators(rows) {
+  await ensure();
+  const list = rows.filter((r) => (r.p === 'ig' ? /^[a-z0-9._]{1,30}$/.test(r.h) : r.p === 'yt' && /^UC[\w-]{22}$/.test(r.h))).map((r) => { const city = cityName(r.t) || null; return { platform: r.p, handle: r.h, username: clip(r.u, 60) || r.h, name: clip(r.n, 160) || clip(r.u, 60) || r.h, url: r.p === 'ig' ? igUrl(r.h) : `https://www.youtube.com/channel/${r.h}`, followers: Math.max(0, Math.round(Number(r.f)) || 0), hint: CATEGORIES[r.c] ? r.c : '', city, tier: cityTier(city), language: LANGUAGES.includes(r.l) ? r.l : null, gender: r.g === 'f' || r.g === 'm' ? r.g : null }; });
+  const out = await all(`INSERT INTO oi_creators (platform, handle, username, name, bio, pic, url, verified, followers, source, hint, city, tier, language, gender, gender_by)
+    SELECT x.platform, x.handle, x.username, x.name, '', '', x.url, 0, x.followers, 'newlist', x.hint, x.city, x.tier, x.language, x.gender, CASE WHEN x.gender IS NULL THEN NULL ELSE 'list' END
+    FROM json_to_recordset(?::text::json) AS x(platform text, handle text, username text, name text, url text, followers bigint, hint text, city text, tier int, language text, gender text)
+    ON CONFLICT (platform, handle) DO UPDATE SET followers=CASE WHEN oi_creators.synced_at=0 THEN GREATEST(COALESCE(oi_creators.followers,0), excluded.followers) ELSE oi_creators.followers END,
+      name=CASE WHEN COALESCE(oi_creators.name,'') IN ('', oi_creators.handle) THEN excluded.name ELSE oi_creators.name END, tier=CASE WHEN oi_creators.city IS NULL THEN COALESCE(excluded.tier, oi_creators.tier) ELSE oi_creators.tier END,
+      city=COALESCE(oi_creators.city, excluded.city), language=COALESCE(oi_creators.language, excluded.language), gender_by=CASE WHEN oi_creators.gender IS NULL AND excluded.gender IS NOT NULL THEN 'list' ELSE oi_creators.gender_by END, gender=COALESCE(oi_creators.gender, excluded.gender)
+    RETURNING platform, (xmax=0)::int AS fresh`, [JSON.stringify(list)]);
+  const n = (p, f) => out.filter((x) => x.platform === p && Number(x.fresh) === f).length;
+  return { ig: { added: n('ig', 1), known: n('ig', 0) }, yt: { added: n('yt', 1), known: n('yt', 0) }, bad: rows.length - list.length };
+}
 export async function importCreators(rows, src0, who) {
   let added = 0, known = 0, bad = 0;
   for (const r of rows) {
@@ -953,7 +971,7 @@ Rules:
     const q = String(req.query.q || '').trim().replace(/^@/, '').slice(0, 40);
     if (q.length < 2) return res.json({ q, total: 0, names: [] });
     const like = `%${q.toLowerCase().replace(/[\\%_]/g, (x) => '\\' + x)}%`, start = `${like.slice(1)}`;
-    const where = `status IN ('ok','new')${shown()} AND (lower(coalesce(name,'')) LIKE ? OR lower(coalesce(username,'')) LIKE ?)`;
+    const where = `status IN ('ok','new') AND category IS NOT NULL${shown()} AND (lower(coalesce(name,'')) LIKE ? OR lower(coalesce(username,'')) LIKE ?)`;
     const rows = await all(`SELECT id, name, username, handle, platform, pic, followers, verified, category, status, (${liveSql()}) AS live FROM oi_creators WHERE ${where}
       ORDER BY (lower(coalesce(username,'')) = ? OR lower(coalesce(name,'')) = ?) DESC, (lower(coalesce(username,'')) LIKE ? OR lower(coalesce(name,'')) LIKE ?) DESC, followers DESC NULLS LAST LIMIT 8`, [like, like, q.toLowerCase(), q.toLowerCase(), start, start]);
     const total = Number((await get(`SELECT COUNT(*) AS n FROM oi_creators WHERE ${where}`, [like, like])).n);

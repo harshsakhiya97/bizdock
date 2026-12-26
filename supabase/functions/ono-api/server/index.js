@@ -10,7 +10,7 @@ import { all, get, run, loadSettings, getSetting, setSetting, transaction } from
 import { IS_EDGE, INTERNAL_KEY, waitUntil, env } from './runtime.js';
 import { onoScope, runAsOno } from './keyscope.js';
 import { pump, recoverStuck, runClaimed, cleanupJobs } from './jobs.js';
-import { registerOnoIn, oiTick } from './onoin.js';
+import { registerOnoIn, oiTick, bulkCreators } from './onoin.js';
 import { putObject } from './storage.js';
 import { measure } from './measure.js';
 
@@ -76,7 +76,7 @@ app.post('/api/internal/job/:id', internal, wrap(async (req, res) => {
 /* ---------- the one-time move of the old data: a key that is made for it and ends by itself ---------- */
 const TABLES = ['oi_ai_briefs', 'oi_audit', 'oi_claims', 'oi_creators', 'oi_finds', 'oi_iclub', 'oi_leads', 'oi_private', 'oi_snaps', 'oi_spend', 'ol_alerts', 'ol_briefs', 'ol_campaigns', 'ol_items', 'ol_media', 'ol_points', 'ol_reports', 'ol_watch', 'sara_ai_usage', 'sara_api_usage', 'settings'];
 const importing = wrap(async (req, _res, next) => {
-  const given = crypto.createHash('sha256').update(String(req.headers['x-import-key'] || '')).digest('hex');
+  const given = crypto.createHash('sha256').update(String(req.headers['x-import-key'] || req.body?.key || '')).digest('hex');
   const [hash, until] = String((await get("SELECT value FROM settings WHERE key='import_key'"))?.value || '').split(':');
   if (!hash || !same(given, hash) || !(Number(until) > Date.now() / 1000)) throw new HttpError(403, 'Forbidden.');
   next();
@@ -87,6 +87,10 @@ app.post('/api/internal/import/rows', importing, wrap(async (req, res) => {
   const keep = table === 'settings' ? rows.filter((r) => r.key !== 'import_key') : rows;
   const n = await run(`WITH x AS (INSERT INTO ${table} SELECT * FROM json_populate_recordset(null::${table}, ?::text::json) ON CONFLICT DO NOTHING RETURNING 1) SELECT * FROM x`, [JSON.stringify(keep)]);
   res.json({ added: n });
+}));
+app.post('/api/internal/import/creators', importing, wrap(async (req, res) => {
+  if (!Array.isArray(req.body?.rows) || req.body.rows.length > 1500) throw new HttpError(400, 'Bad list.');
+  res.json(await runAsOno(() => bulkCreators(req.body.rows)));
 }));
 app.post('/api/internal/import/photo', importing, wrap(async (req, res) => {
   const name = String(req.query.name || '');
