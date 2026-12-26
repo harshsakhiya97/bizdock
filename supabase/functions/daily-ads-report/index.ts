@@ -6,9 +6,12 @@
 //   test (header x-cron-secret):  { action: 'send', report_id, day?: 'YYYY-MM-DD', phone?, dry?: true }
 //
 // The 4 points, for the day (India time):
-//   1. total spend on every enabled ad account of the workspace, and with GST (the account's gst_rate, else 18%)
-//   2. spend per funnel (ad set / campaign → funnel by funnel_ad_links; the rest "Not linked")
-//   3. CPL per funnel = spend ÷ the funnel's leads created that day in the CRM
+//   1. total spend = Facebook (every enabled Meta ad account, live from Meta) + Google Ads (google_insights, synced), with
+//      GST (Meta: the account's gst_rate, else 18%; Google: 18%), and the split FB / Google
+//   2. spend per funnel, with its FB / Google split (Meta ad set / campaign → funnel by funnel_ad_links; Google campaign →
+//      funnel by funnel_google_links, a campaign linked to several funnels split equally among them, as the Funnel
+//      report does; the rest "Not linked")
+//   3. CPL per funnel = its total spend ÷ the funnel's leads created that day in the CRM
 //   4. what changed: Meta's change history of the day (billing entries left out) + spend vs the day before
 import { createClient, type SupabaseClient } from 'npm:@supabase/supabase-js@2.49.4'
 import { hellorixSend } from '../_shared/hellorix_wa.ts'
@@ -58,7 +61,8 @@ async function build(admin: SupabaseClient, tenantId: string, day: string) {
     else if (l.campaign_id) byCampaign.set(String(l.campaign_id), l.funnel_id)
   }
   const prev = addDays(day, -1)
-  const spend = new Map<string, number>() // funnel id ('' = not linked) → spend on the day
+  const spend = new Map<string, number>() // funnel id ('' = not linked) → Facebook spend on the day
+  const gspend = new Map<string, number>() // funnel id ('' = not linked) → Google spend on the day
   let total = 0
   let totalPrev = 0
   let gstSum = 0
@@ -99,8 +103,38 @@ async function build(admin: SupabaseClient, tenantId: string, day: string) {
       errors.push(`${a.name}: ${(e as Error).message}`)
     }
   }
+  const fbTotal = total
+  // Google Ads: the synced campaign spend of the day (and the day before), to funnels by funnel_google_links
+  let gTotal = 0
+  try {
+    const { data: gl } = await admin.from('funnel_google_links').select('funnel_id, campaign_id').eq('tenant_id', tenantId)
+    const gFunnels = new Map<string, string[]>()
+    for (const l of (gl ?? []) as { funnel_id: string; campaign_id: string }[]) gFunnels.set(String(l.campaign_id), [...(gFunnels.get(String(l.campaign_id)) ?? []), l.funnel_id])
+    const { data: gi, error: ge } = await admin
+      .from('google_insights')
+      .select('day, campaign_id, spend')
+      .eq('tenant_id', tenantId)
+      .eq('level', 'campaign')
+      .in('day', [prev, day])
+    if (ge) throw new Error(ge.message)
+    for (const r of (gi ?? []) as { day: string; campaign_id: string; spend: number | string | null }[]) {
+      const s = Number(r.spend ?? 0)
+      if (!s) continue
+      if (r.day === prev) {
+        totalPrev += s
+        continue
+      }
+      gTotal += s
+      gstSum += s * 1.18
+      const fs = gFunnels.get(String(r.campaign_id)) ?? ['']
+      for (const f of fs) gspend.set(f, (gspend.get(f) ?? 0) + s / fs.length)
+    }
+  } catch (e) {
+    errors.push(`Google Ads: ${(e as Error).message}`)
+  }
+  total = fbTotal + gTotal
   // the funnels' names and their CRM leads of the day
-  const ids = [...spend.keys()].filter(Boolean)
+  const ids = [...new Set([...spend.keys(), ...gspend.keys()])].filter(Boolean)
   const { data: funnels } = ids.length ? await admin.from('funnels').select('id, name').in('id', ids) : { data: [] }
   const name = new Map(((funnels ?? []) as { id: string; name: string }[]).map((f) => [f.id, f.name]))
   const leads = new Map<string, number>()
@@ -114,9 +148,14 @@ async function build(admin: SupabaseClient, tenantId: string, day: string) {
       .lt('created_at', `${addDays(day, 1)}T00:00:00+05:30`)
     leads.set(id, count ?? 0)
   }
-  const list = [...spend.entries()].filter(([, s]) => s >= 1).sort((x, y) => y[1] - x[1])
+  const both = new Map<string, number>()
+  for (const [f, s] of [...spend.entries(), ...gspend.entries()]) both.set(f, (both.get(f) ?? 0) + s)
+  const list = [...both.entries()].filter(([, s]) => s >= 1).sort((x, y) => y[1] - x[1])
   const fname = (id: string) => (id ? (name.get(id) ?? 'Funnel') : 'Not linked to a funnel')
-  const perFunnel = list.length ? list.map(([id, s]) => `${fname(id)} ₹${inr(s)}`).join(' · ') : 'No spend'
+  /** "FB ₹754 + Google ₹600", or the one source it has */
+  const split = (fb: number, g: number) =>
+    fb >= 1 && g >= 1 ? `FB ₹${inr(fb)} + Google ₹${inr(g)}` : g >= 1 ? 'Google only' : 'FB only'
+  const perFunnel = list.length ? list.map(([id, s]) => `${fname(id)} ₹${inr(s)} (${split(spend.get(id) ?? 0, gspend.get(id) ?? 0)})`).join(' · ') : 'No spend'
   const cpl = list.length
     ? list
         .map(([id, s]) => {
@@ -131,8 +170,8 @@ async function build(admin: SupabaseClient, tenantId: string, day: string) {
   const what = changes.length
     ? `${changes.length} change${changes.length === 1 ? '' : 's'}: ${changes.slice(0, 4).join('; ')}${changes.length > 4 ? '…' : ''}.${vs}`
     : `No changes in campaigns, budget or ads.${vs}`
-  const params = { '1': label(day), '2': inr(total), '3': inr(gstSum), '4': line(perFunnel), '5': line(cpl), '6': line(what) }
-  return { params, errors, total, totalPrev }
+  const params = { '1': label(day), '2': `${inr(total)} (${split(fbTotal, gTotal)})`, '3': inr(gstSum), '4': line(perFunnel), '5': line(cpl), '6': line(what) }
+  return { params, errors, total, totalPrev, fb: fbTotal, google: gTotal }
 }
 
 async function sendReport(admin: SupabaseClient, rep: Report, day: string, onlyPhone?: string, dry = false) {
