@@ -90,10 +90,19 @@ const BUDGET = () => num('oi_run_sec', 70) * 1000;
 const LIMIT = /limit|too many|\(code (4|17|32|613|80002)\)/i;
 const FULL = 85; // stop before Meta stops us: Sara reads Instagram with the same app
 const limited = () => num('oi_limit_until', 0) > now();
+// New reading rules (Shyam, 26 Dec 2026). Each has a way back without a deploy, in ono.settings:
+//   oi_posts_first = '0'  the old order (audience, re-reads and finding new creators run again beside the pending ones)
+//   oi_aud_on      = '1'  brands and audience are read again (off until the creators for it are chosen)
+//   oi_pace        = '0'  the old bursts up to 85%
+//   oi_ig_days, oi_aud_days  days until Instagram posts / audience are read again (30 / 60; before: 7 / 30)
+const postsFirst = () => getSetting('oi_posts_first') !== '0', audienceOn = () => getSetting('oi_aud_on') === '1' || !postsFirst(), paced = () => getSetting('oi_pace') !== '0';
+const IG_DAYS = () => num('oi_ig_days', 30), AUD_DAYS = () => num('oi_aud_days', 60);
+const PENDING = "platform='ig' AND status='new' AND category IS NOT NULL AND synced_at=0";
+const anyPending = async () => !!(await get(`SELECT 1 AS x FROM oi_creators WHERE ${PENDING} LIMIT 1`));
 const pause = async (key, msg) => (LIMIT.test(msg) ? setSetting('oi_limit_until', String(now() + Math.max(900, Math.min(3600, (src.cmUsage().back || 0) * 60)))) : setSetting(key, String(now() + (/code (10|190|200)\)/.test(msg) ? 6 : 1) * 3600)));
 // Until this many creators are live, Meta's hourly limit goes to reading new creators. Audience details come after that.
 const TARGET = () => num('oi_target', 600);
-const unread = async () => (await get("SELECT COUNT(*) AS n FROM oi_creators WHERE platform='ig' AND status IN ('new','ok') AND category IS NOT NULL AND synced_at=0 AND cm_at < ?", [now() - 7 * DAY])).n;
+const unread = async () => (await get("SELECT COUNT(*) AS n FROM oi_creators WHERE platform='ig' AND status IN ('new','ok') AND category IS NOT NULL AND synced_at=0 AND cm_at < ?", [now() - IG_DAYS() * DAY])).n;
 const filling = async () => (await get(`SELECT COUNT(*) AS n FROM (SELECT 1 FROM oi_creators WHERE ${liveSql()} LIMIT ${Math.max(1, Math.round(TARGET()))}) x`)).n < TARGET();
 const carryOn = (ctx, text) => { if ((ctx.payload?._yields || 0) < 60) throw new JobYield(text, { afterSec: 0 }); };
 
@@ -246,7 +255,7 @@ async function savePosts(row, raw, prof = {}) {
   const caps = raw.slice(0, 6).map((p) => p.x).filter(Boolean).join(' // ').slice(0, 800) || null;
   await run(`UPDATE oi_creators SET status=CASE WHEN status='hidden' THEN 'hidden' ELSE 'ok' END, followers=?, following=COALESCE(?, following), posts_count=COALESCE(?, posts_count), name=COALESCE(NULLIF(?,''), name), bio=COALESCE(NULLIF(?,''), bio), pic=COALESCE(NULLIF(?,''), pic),
       posts=?, caps=COALESCE(?, caps), median_views=?, avg_views=?, median_inter=?, engagement=?, brands=?, brand_posts=?, formats=?, synced_at=?, tries=0 WHERE id=?`,
-  [followers, prof.following ?? null, prof.posts ?? null, clip(prof.name, 160), clip(prof.bio, 700), prof.pic || '', JSON.stringify(posts.map(({ at, b, ...p }) => ({ ...p, x: p.x.slice(0, 220), ...(p.p && (b || at?.find((m) => m !== row.username)) ? { b: b || at.find((m) => m !== row.username) } : {}) }))), caps, m.median_views, m.avg_views, m.median_inter, m.engagement, brands.length ? JSON.stringify(brands) : null, kept, m.formats ? JSON.stringify(m.formats) : null, m.main ? now() : now() - (num('oi_refresh_days', 7) - 3) * DAY, row.id]); // too few older posts: look again in 3 days
+  [followers, prof.following ?? null, prof.posts ?? null, clip(prof.name, 160), clip(prof.bio, 700), prof.pic || '', JSON.stringify(posts.map(({ at, b, ...p }) => ({ ...p, x: p.x.slice(0, 220), ...(p.p && (b || at?.find((m) => m !== row.username)) ? { b: b || at.find((m) => m !== row.username) } : {}) }))), caps, m.median_views, m.avg_views, m.median_inter, m.engagement, brands.length ? JSON.stringify(brands) : null, kept, m.formats ? JSON.stringify(m.formats) : null, m.main || !(prof.yt || IG_DAYS() <= 7) ? now() : now() - (num('oi_refresh_days', 7) - 3) * DAY, row.id]); // too few older posts: YouTube looks again in 3 days, Instagram keeps to its 30 days
   // the rate is ready at once, so a new creator shows up in budget searches before the next scoring
   await run('UPDATE oi_creators SET rate=? WHERE id=? AND NOT no_paid', [rateFrom(m.median_views, row.category), row.id]); // public figures never get a rate
   if (followers) await run('INSERT INTO oi_snaps (creator_id, day, followers) VALUES (?,?,?) ON CONFLICT (creator_id, day) DO UPDATE SET followers=excluded.followers', [row.id, istDay(), followers]);
@@ -254,13 +263,17 @@ async function savePosts(row, raw, prof = {}) {
 const SYNC_ORDER = `(source='search') DESC, (synced_at=0 AND posts IS NOT NULL) DESC, (synced_at=0) DESC, ${TURN}, synced_at`;
 // The slow Instagram reader takes accounts from further down, so it never repeats what the fast reader is doing. The ones the
 // marketplace had too few reels for come last: most of them post photos, and reading them again used up the hour for nothing.
-const due = (platform, n, skip = 0) => all(`SELECT id, handle, username, followers, brands, category FROM oi_creators WHERE platform=? AND status IN ('new','ok') AND category IS NOT NULL AND synced_at < ? ORDER BY (source='search') DESC, (cm_at>0), ${SYNC_ORDER} LIMIT ${n} OFFSET ${skip}`, [platform, now() - num('oi_refresh_days', 7) * DAY]);
+const due = (platform, n, skip = 0) => all(`SELECT id, handle, username, followers, brands, category FROM oi_creators WHERE platform=? AND status IN ('new','ok') AND category IS NOT NULL AND synced_at < ? ORDER BY (source='search') DESC, (cm_at>0), ${SYNC_ORDER} LIMIT ${n} OFFSET ${skip}`, [platform, now() - (platform === 'ig' ? IG_DAYS() : num('oi_refresh_days', 7)) * DAY]);
 const failOne = (id) => run("UPDATE oi_creators SET tries=tries+1, synced_at=CASE WHEN tries>=2 THEN ? ELSE synced_at END, status=CASE WHEN tries>=2 AND posts IS NULL THEN 'gone' ELSE status END WHERE id=?", [now(), id]);
 
 export async function jobSyncIg({ progress }) {
   await ensure();
-  const size = Math.min(25, num('oi_ig_batch', 25)), far = !limited() && src.creatorApiReady() && (await unread()) > 250 && !(await get("SELECT 1 AS x FROM oi_creators WHERE platform='ig' AND source='search' AND synced_at=0 AND status='new' LIMIT 1")) ? 200 : 0;
-  const rows = await due('ig', size, far);
+  const first = postsFirst() && (await anyPending()), app = src.appUsage(), old = getSetting('oi_meter') === 'old';
+  // only this reader follows the whole app's usage: at 90% it waits 15 minutes, from 80% it asks for fewer
+  if (!old && app.pct >= 90 && Date.now() - app.at < 15 * 60e3) return { synced: 0, app: app.pct, waiting: true };
+  const size = !old && src.coolStep() ? 1 : !old && app.pct >= 80 && Date.now() - app.at < 30 * 60e3 ? 10 : Math.min(25, num('oi_ig_batch', 25)), far = !limited() && src.creatorApiReady() && (await unread()) > 250 && !(await get("SELECT 1 AS x FROM oi_creators WHERE platform='ig' AND source='search' AND synced_at=0 AND status='new' LIMIT 1")) ? 200 : 0;
+  // pending first: the accounts the marketplace had nothing for, then the others; the ones tried before come last
+  const rows = first ? await all(`SELECT id, handle, username, followers, brands, category FROM oi_creators WHERE ${PENDING} ORDER BY (source='search') DESC, (cm_at>0) DESC, tries, id LIMIT ${size}`) : await due('ig', size, far);
   if (!rows.length) return { synced: 0 };
   if (!src.metaReady()) { await setSetting('oi_ig_error', `${istDay()} Meta (Instagram) token is not set`); return { synced: 0 }; }
   progress(`Reading ${rows.length} Instagram accounts`);
@@ -268,13 +281,13 @@ export async function jobSyncIg({ progress }) {
   if (m.error) await setSetting('oi_ig_error', `${istDay()} ${m.error}`);
   let n = 0;
   for (const row of rows) {
-    if (!m.found.includes(row.handle)) { if (!m.limited && !m.error) await failOne(row.id); continue; }
+    if (!m.found.includes(row.handle)) { if ((!m.limited || (m.own && !m.real)) && !m.error) await failOne(row.id); continue; }
     const p = m.profiles?.[row.handle] || {};
     await savePosts(row, m.reels.filter((r) => r.username === row.handle).map((r) => ({ u: `https://www.instagram.com/reel/${r.shortcode}/`, t: r.taken_at, v: r.views, l: r.likes, c: r.comments, p: PAID.test(r.caption) ? 1 : 0, x: r.caption.replace(/\s+/g, ' ').slice(0, 130), at: [...r.caption.matchAll(/@([A-Za-z0-9._]{2,30})/g)].map((x) => x[1].replace(/\.$/, '').toLowerCase()) })), p);
     n++;
   }
   await setSetting('oi_dirty', '1');
-  return { synced: n, limited: m.limited, error: m.error || null };
+  return { synced: n, asked: rows.length, limited: m.limited, app: m.app ?? null, code: m.real || null, error: m.error || null };
 }
 // Instagram creators read with Apify (paid), up to a budget the owner sets (Creators and data / API). Biggest creators first.
 // Profiles (followers, bio, photo) from the cheap profile actor, the last reels from the reel actor; both runs in parallel.
@@ -338,11 +351,57 @@ export async function jobApifyIg(ctx) {
   return { read: n, of: rows.length, reels: reels.length, profiles: profItems.length, usd: Math.round(usd * 1000) / 1000, ...after };
 }
 // Faster way to read Instagram: 5,000 questions an hour instead of about 200. Accounts that are not in the marketplace are left to jobSyncIg.
+// The same reader, evenly paced: every 5 minutes a number of creators (`oi_cm_rate`) spread over about 2 minutes. The number grows while
+// Instagram's CPU for our account is under 88%, stays at 88 to 90%, shrinks above, and everything stops at 93%.
+async function syncCmPaced({ progress }) {
+  const LOW = num('oi_cpu_low', 88), HIGH = num('oi_cpu_high', 90), HARD = num('oi_cpu_hard', 93), SPAN = num('oi_cm_span', 120) * 1000, SIDE = 3, t0 = Date.now();
+  const first = postsFirst() && (await anyPending());
+  let rate = Math.max(2, Math.min(num('oi_cm_max', 90), num('oi_cm_rate', 36)));
+  const rows = first
+    ? await all(`SELECT id, handle, username, followers, brands, category FROM oi_creators WHERE ${PENDING} AND cm_at=0 ORDER BY ${SYNC_ORDER} LIMIT ${rate}`)
+    : await all(`SELECT id, handle, username, followers, brands, category FROM oi_creators WHERE platform='ig' AND status IN ('new','ok') AND category IS NOT NULL AND synced_at < ? AND cm_at < ? ORDER BY ${SYNC_ORDER} LIMIT ${rate}`, [now() - IG_DAYS() * DAY, now() - IG_DAYS() * DAY]);
+  if (!rows.length) return { synced: 0, asked: 0, note: first ? 'the rest of the pending ones are read by the slow reader' : 'nothing to read' };
+  let n = 0, none = 0, few = 0, asked = 0, stop = '', kind = '';
+  const start = src.cmUsage().pct, chunks = 1 + Math.ceil((rows.length - 1) / SIDE);
+  for (let i = 0, k = 1; i < rows.length && !stop; i = asked, k++) {
+    asked = i ? Math.min(rows.length, i + SIDE) : 1; // one question first: its answer shows how full the account is
+    progress(`Reading ${i} of ${rows.length} Instagram creators`);
+    await Promise.all(rows.slice(i, asked).map(async (row) => {
+      const d = await src.metaCreatorMedia(row.handle, 18);
+      if (d.fatal || d.test) { stop = d.error || 'Meta sends test data only'; kind = d.limit ? 'limit' : 'error'; return; }
+      if (d.posts.length < 3) { await run('UPDATE oi_creators SET cm_at=? WHERE id=?', [now(), row.id]); if (d.empty) none++; else few++; return; }
+      await savePosts(row, d.posts.map((p) => ({ u: p.link || igUrl(row.handle), t: p.at, v: p.views, l: p.likes, c: p.comments, p: p.brand || PAID.test(p.caption) ? 1 : 0, x: p.caption.replace(/\s+/g, ' ').slice(0, 130), b: p.brand, at: [...p.caption.matchAll(/@([A-Za-z0-9._]{2,30})/g)].map((x) => x[1].replace(/\.$/, '').toLowerCase()) })), { followers: d.followers, bio: d.bio, pic: d.pic });
+      await run('UPDATE oi_creators SET cm_at=? WHERE id=?', [now(), row.id]);
+      n++;
+    }));
+    if (!stop && src.cmUsage().pct >= HARD) { stop = `Instagram CPU at ${src.cmUsage().pct}%`; kind = 'full'; }
+    if (!stop && Date.now() - t0 > SPAN + 60e3) break;
+    const rest = (SPAN * k) / chunks - (Date.now() - t0);
+    if (!stop && asked < rows.length && rest > 0) await new Promise((x) => setTimeout(x, rest));
+  }
+  const cpu = src.cmUsage().pct;
+  if (kind === 'limit') { // a real limit from Meta: 15 minutes, then 30, 60, 120, at most 4 hours
+    const step = Math.min(5, num('oi_limit_step', 0) + 1);
+    await setSetting('oi_limit_step', String(step)); await setSetting('oi_limit_until', String(now() + 900 * 2 ** (step - 1))); rate = Math.max(2, Math.floor(rate / 2));
+  } else {
+    if (n && num('oi_limit_step', 0)) await setSetting('oi_limit_step', '0');
+    if (kind === 'full') { await setSetting('oi_limit_until', String(now() + 600)); rate = Math.max(2, Math.floor(rate / 2)); }
+    else if (kind === 'error') await pause('oi_cm_wait', stop);
+    else if (cpu && cpu < LOW) rate = Math.min(num('oi_cm_max', 90), Math.ceil(rate * 1.2) + 1);
+    else if (cpu > HIGH) rate = Math.max(2, Math.floor(rate * 0.6));
+    else if (cpu === HIGH && start && start < HIGH) rate = Math.max(2, Math.floor(rate * 0.9));
+  }
+  await setSetting('oi_cm_rate', String(rate));
+  if (n) await setSetting('oi_dirty', '1');
+  await setSetting('oi_cm_error', kind === 'error' ? `${istDay()} ${stop}` : '');
+  return { synced: n, asked, notInMarketplace: none, few, cpu, next: rate, limited: kind === 'limit' || kind === 'full', stop: kind || null, error: kind === 'error' ? stop : null, ...(kind === 'limit' ? { meta: stop } : {}) };
+}
 export async function jobSyncCm(ctx) {
   const { progress } = ctx, t0 = Date.now(), SIDE = num('oi_cm_parallel', 12);
   await ensure();
   if (!src.creatorApiReady() || num('oi_cm_wait', 0) > now() || limited()) return { synced: 0 };
-  const rows = await all(`SELECT id, handle, username, followers, brands, category FROM oi_creators WHERE platform='ig' AND status IN ('new','ok') AND category IS NOT NULL AND synced_at < ? AND cm_at < ? ORDER BY ${SYNC_ORDER} LIMIT ${num('oi_cm_batch', 200)}`, [now() - num('oi_refresh_days', 7) * DAY, now() - 7 * DAY]);
+  if (paced()) return syncCmPaced(ctx);
+  const rows = await all(`SELECT id, handle, username, followers, brands, category FROM oi_creators WHERE platform='ig' AND status IN ('new','ok') AND category IS NOT NULL AND synced_at < ? AND cm_at < ? ORDER BY ${SYNC_ORDER} LIMIT ${num('oi_cm_batch', 200)}`, [now() - IG_DAYS() * DAY, now() - IG_DAYS() * DAY]);
   let n = 0, none = 0, odd = 0, asked = 0, stop = '', note = '', raw = '';
   // after a limit: one question first. If Meta still refuses, nothing more is sent (refused questions also fill the hour).
   let step = num('oi_limit_until', 0) > 0 ? 1 : SIDE;
@@ -388,7 +447,7 @@ export async function jobSyncYt({ progress }) {
     try { vids = c.uploads ? await src.ytUploadsSince(c.uploads, now() - 180 * DAY, 50) : [];
       // uploads many times a day: go further back until there are enough posts older than 3 days
       if (vids.length >= 45 && vids.filter((v) => now() - v.published_at >= RIPE).length < 15) vids = await src.ytUploadsSince(c.uploads, now() - 180 * DAY, 150); } catch (e) { if (/quota/i.test(e.message)) { await setSetting('oi_yt_error', `${istDay()} ${e.message}`); break; } await failOne(row.id); continue; }
-    await savePosts(row, vids.map((v) => ({ u: v.duration_sec <= 180 ? `https://www.youtube.com/shorts/${v.video_id}` : `https://www.youtube.com/watch?v=${v.video_id}`, k: v.duration_sec <= 180 ? 'short' : 'video', t: v.published_at, v: v.views, l: v.likes, c: v.comments, p: PAID.test(`${v.title} ${v.description}`) ? 1 : 0, x: v.title.slice(0, 130), at: [] })), { followers: c.subscribers || null, posts: c.videos, name: c.title, bio: c.description, pic: c.thumb });
+    await savePosts(row, vids.map((v) => ({ u: v.duration_sec <= 180 ? `https://www.youtube.com/shorts/${v.video_id}` : `https://www.youtube.com/watch?v=${v.video_id}`, k: v.duration_sec <= 180 ? 'short' : 'video', t: v.published_at, v: v.views, l: v.likes, c: v.comments, p: PAID.test(`${v.title} ${v.description}`) ? 1 : 0, x: v.title.slice(0, 130), at: [] })), { followers: c.subscribers || null, posts: c.videos, name: c.title, bio: c.description, pic: c.thumb, yt: true });
     if (!n++ && getSetting('oi_yt_error')) await setSetting('oi_yt_error', ''); // YouTube answers again: the old message goes away
   }
   await setSetting('oi_dirty', '1');
@@ -409,9 +468,9 @@ export const topAge = (a) => (a?.ages?.length ? [...a.ages].sort((x, y) => y[1] 
 export async function jobAudience(ctx) {
   const { progress } = ctx, t0 = Date.now();
   await ensure();
-  if (!src.creatorApiReady() || num('oi_aud_wait', 0) > now() || limited()) return { read: 0 };
+  if (!src.creatorApiReady() || num('oi_aud_wait', 0) > now() || limited() || !audienceOn()) return { read: 0 };
   if ((await filling()) && (await unread()) > 0) return { read: 0 };
-  const rows = await all("SELECT id, handle, brands FROM oi_creators WHERE platform='ig' AND status='ok' AND audience_at < ? ORDER BY audience_at, followers DESC LIMIT 60", [now() - 30 * DAY]);
+  const rows = await all("SELECT id, handle, brands FROM oi_creators WHERE platform='ig' AND status='ok' AND audience_at < ? ORDER BY audience_at, followers DESC LIMIT 60", [now() - AUD_DAYS() * DAY]);
   let n = 0, stop = '', note = '', none = 0, raw = '', asked = 0;
   for (let i = 0; i < rows.length && !stop && Date.now() - t0 < BUDGET(); i += 8) {
     asked = Math.min(rows.length, i + 8);
@@ -426,7 +485,7 @@ export async function jobAudience(ctx) {
       const posts = (J(row.brands, []) || []).filter((b) => b.from !== 'meta');
       const brands = [...d.partners.map((name) => ({ name, from: 'meta' })), ...posts.filter((b) => !d.partners.some((x) => x.toLowerCase() === b.name.toLowerCase()))].slice(0, 20);
       await run('UPDATE oi_creators SET top_age=COALESCE(?, top_age), audience=COALESCE(?, audience), women=COALESCE(?, women), aud_cities=COALESCE(?, aud_cities), brands=?, audience_at=? WHERE id=?',
-        [topAge(a), a ? JSON.stringify(a) : null, a?.women ?? null, a?.cities ? `|${a.cities.map((c) => c[0].toLowerCase()).join('|')}|` : null, brands.length ? JSON.stringify(brands) : null, a || d.hidden ? now() : now() - 27 * DAY, row.id]); // nothing this time: ask again in 3 days
+        [topAge(a), a ? JSON.stringify(a) : null, a?.women ?? null, a?.cities ? `|${a.cities.map((c) => c[0].toLowerCase()).join('|')}|` : null, brands.length ? JSON.stringify(brands) : null, a || d.hidden || AUD_DAYS() > 30 ? now() : now() - 27 * DAY, row.id]); // nothing this time: ask again in 3 days
       if (a) n++;
     }));
     if (!stop && src.cmUsage().pct >= FULL) stop = `Meta's hourly limit is ${src.cmUsage().pct}% used`;
@@ -651,14 +710,15 @@ export async function oiTick(force = false) {
   // while channels wait for their first reading: every 10 minutes (about 2 quota units a channel), then every half hour
   const ytNew = ytOn() && (await get("SELECT 1 AS x FROM oi_creators WHERE platform='yt' AND status='new' AND category IS NOT NULL AND synced_at=0 LIMIT 1"));
   if (ytOn() && (await every('yt', ytNew ? 580 : 1800))) await job('oi_yt');
-  if (src.creatorApiReady() && !limited() && !(fill && left > 0) && (await every('aud', 600))) await job('oi_audience');
+  if (src.creatorApiReady() && !limited() && audienceOn() && !(fill && left > 0) && (await every('aud', 600))) await job('oi_audience');
   if (getSetting('oi_dirty') === '1' && (await every('score', 3600))) await job('oi_score'); // reads every creator with their posts: once an hour is enough
   if ((await get("SELECT 1 AS x FROM oi_creators WHERE gender_by='none' AND status='ok' LIMIT 1")) && (await every('gender', 1200))) await job('oi_gender');
   const waiting = (await get("SELECT COUNT(*) AS n FROM oi_creators WHERE platform='ig' AND status='new'")).n;
   // next search term that was not searched in the last 30 days
   const seen = new Set((await all('SELECT key FROM oi_finds WHERE at > ?', [now() - 30 * DAY])).map((r) => r.key));
   const next = (p) => FIND_LIST.find((t) => !seen.has(`${p}|${t.cat}|${t.term}`));
-  if (waiting < num('oi_max_waiting', 4000) && src.creatorApiReady() && !limited() && !(fill && left >= 300) && next('ig') && (await every('find_ig', 600))) await job('oi_find', { platform: 'ig', ...next('ig') }, 'oi_find_ig');
+  const hold = postsFirst() && waiting > 0; // no new names while creators still wait for their first reading
+  if (!hold && waiting < num('oi_max_waiting', 4000) && src.creatorApiReady() && !limited() && !(fill && left >= 300) && next('ig') && (await every('find_ig', 600))) await job('oi_find', { platform: 'ig', ...next('ig') }, 'oi_find_ig');
   // YouTube gives 100 searches a day for the whole platform: use at most 12
   const today = `oi_yt_day_${istDay()}`;
   if (ytOn() && next('yt') && num(today, 0) < num('oi_yt_searches', 12) && (await every('find_yt', 1800))) { await setSetting(today, String(num(today, 0) + 1)); await job('oi_find', { platform: 'yt', ...next('yt') }, 'oi_find_yt'); await run("DELETE FROM settings WHERE key LIKE 'oi_yt_day_%' AND key < ?", [`oi_yt_day_${istDay(Date.now() - 3 * 864e5)}`]); }

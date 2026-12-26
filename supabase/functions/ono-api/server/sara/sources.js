@@ -109,6 +109,27 @@ export async function apifyTest(token) {
 export const metaReady = () => !!(cfg('meta_ig_token') && cfg('meta_ig_user_id'));
 const META_FIELDS = 'username,name,biography,profile_picture_url,followers_count,follows_count,media_count';
 const RATE_CODES = new Set([4, 17, 32, 613, 80002]);
+// Way back without a deploy (26 Dec 2026): ono.settings oi_meter = 'old' (one limit for all), oi_fields = 'old' (all fields),
+// oi_aud_form = 'old' (audience asked with last_14_days first).
+const isOld = (k) => getSetting(k) === 'old';
+const logCall = (what, units, code) => logUse('meta_call', code ? `${what} err ${code}` : what, units, code ? 0 : 1); // every question to Meta, for calls and failed calls a day
+// Whole-app usage (X-App-Usage), a meter of its own: only the Business Discovery reader looks at it.
+let appUse = { pct: 0, at: 0 };
+export const appUsage = () => (Date.now() - appUse.at < 60 * 60e3 ? appUse : J(getSetting('oi_app_use'), null) || appUse);
+function noteApp(u, by) {
+  if (!u) return;
+  appUse = { calls: u.call_count || 0, time: u.total_time || 0, cpu: u.total_cputime || 0, pct: Math.max(u.call_count || 0, u.total_time || 0, u.total_cputime || 0), at: Date.now(), by };
+  setSetting('oi_app_use', JSON.stringify(appUse)).catch(() => {});
+}
+const batchApp = (list) => { let top = null; for (const x of list || []) { const h = (x?.headers || []).find((y) => String(y.name).toLowerCase() === 'x-app-usage'); if (h) try { const u = JSON.parse(h.value); if (!top || Math.max(u.call_count, u.total_time, u.total_cputime) >= Math.max(top.call_count, top.total_time, top.total_cputime)) top = u; } catch {} } return top; };
+// A real limit from Meta: wait 30 minutes, then 1, 2 and at most 4 hours. Reset by the first answer. Our own stop: 15 minutes.
+export const coolStep = () => Number(getSetting('meta_cooldown_step') || 0);
+async function coolDown(real) {
+  if (isOld('oi_meter')) return setSetting('meta_cooldown_until', String(Date.now() + 30 * 60e3)).catch(() => {});
+  const step = real ? Math.min(4, coolStep() + 1) : coolStep();
+  if (real) await setSetting('meta_cooldown_step', String(step)).catch(() => {});
+  await setSetting('meta_cooldown_until', String(Date.now() + (real ? 30 * 2 ** (step - 1) : 15) * 60e3)).catch(() => {});
+}
 // After a cooldown, check with ONE cheap call that Meta's hourly window has room again before sending a batch
 // (a batch sent too early is refused but still fills the window, which kept the limit from ever resetting).
 async function metaRoomAgain(token, igId) {
@@ -185,27 +206,32 @@ export async function metaReels(usernames, { limit = 12, sinceSec = 0, profile =
   const list = [...new Set(usernames.map((u) => String(u || '').replace(/^@/, '').toLowerCase().trim()).filter((u) => /^[a-z0-9._]{1,30}$/.test(u)))];
   if (!token || !igId) { out.missing = list; out.error = 'not set'; return out; }
   if (!(await metaRoomAgain(token, igId))) { out.missing = list; out.limited = true; return out; }
-  const cool = () => setSetting('meta_cooldown_until', String(Date.now() + 30 * 60 * 1000)).catch(() => {});
+  let own = false; // our own stop (the app is nearly full), not a limit from Meta
+  const slim = !isOld('oi_fields'), media = slim ? 'caption,like_count,comments_count,view_count,timestamp,permalink,media_type,media_product_type' : META_MEDIA; // the video and picture links are not used by OnO
   // photos and carousels come in the same list, so ask for more posts than reels needed
   const n = Math.min(50, Math.max(6, Math.round(limit * 2)));
   for (let i = 0; i < list.length; i += 25) {
     const part = list.slice(i, i + 25);
     if (out.limited) { out.missing.push(...part); continue; }
-    const batch = part.map((u) => ({ method: 'GET', relative_url: `${igId}?fields=business_discovery.username(${u}){${profile ? META_FIELDS : 'username'},media.limit(${n}){${META_MEDIA}}}` }));
-    const r = await http(GRAPH, { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ access_token: token, batch: JSON.stringify(batch), include_headers: 'false' }).toString(), timeoutMs: 90000 });
+    const batch = part.map((u) => ({ method: 'GET', relative_url: `${igId}?fields=business_discovery.username(${u}){${profile ? META_FIELDS : 'username'},media.limit(${n}){${media}}}` }));
+    const r = await http(GRAPH, { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ access_token: token, batch: JSON.stringify(batch), include_headers: isOld('oi_meter') ? 'false' : 'true' }).toString(), timeoutMs: 90000 });
     noteMetaUsage(r, part.length);
-    try { const u = JSON.parse(r.headers?.get?.('x-app-usage') || '{}'); if (Math.max(u.call_count || 0, u.total_time || 0, u.total_cputime || 0) >= 90) { out.limited = true; await cool(); } } catch {}
+    let top = null; try { top = JSON.parse(r.headers?.get?.('x-app-usage') || 'null'); } catch {}
+    noteApp(top || (Array.isArray(r.json) ? batchApp(r.json) : null), 'bd');
+    if (Date.now() - appUse.at < 5000 && appUse.pct >= 90) { out.limited = true; own = true; }
     if (!r.ok || !Array.isArray(r.json)) {
       const e = r.json?.error || {};
-      if (RATE_CODES.has(e.code)) { out.limited = true; await cool(); } else out.error = e.message || `Meta error ${r.status || r.err}`;
+      await logCall('bd', part.length, e.code || r.status || 'network');
+      if (RATE_CODES.has(e.code)) { out.limited = true; out.real = e.code; } else out.error = e.message || `Meta error ${r.status || r.err}`;
       out.missing.push(...part);
       continue;
     }
+    const bad = {};
     r.json.forEach((res, k) => {
       let body = null;
       try { body = JSON.parse(res?.body || 'null'); } catch {}
       const b = body?.business_discovery;
-      if (res?.code !== 200 || !b) { if (RATE_CODES.has(body?.error?.code)) out.limited = true; out.missing.push(part[k]); return; }
+      if (res?.code !== 200 || !b) { const code = body?.error?.code || res?.code || 'empty'; bad[code] = (bad[code] || 0) + 1; if (RATE_CODES.has(code)) { out.limited = true; out.real = code; } out.missing.push(part[k]); return; }
       const user = String(b.username || part[k]).toLowerCase();
       out.found.push(user);
       if (profile) out.profiles[user] = { followers: b.followers_count, following: b.follows_count, posts: b.media_count, name: b.name || '', bio: b.biography || '', pic: b.profile_picture_url || '' };
@@ -221,8 +247,13 @@ export async function metaReels(usernames, { limit = 12, sinceSec = 0, profile =
         });
       }
     });
+    const lost = Object.values(bad).reduce((x, y) => x + y, 0);
+    if (part.length > lost) await logCall('bd', part.length - lost);
+    for (const [code, x] of Object.entries(bad)) await logCall('bd', x, code);
   }
-  if (out.limited) await cool();
+  out.own = own; out.app = appUse.at ? appUse.pct : null;
+  if (out.limited) await coolDown(!own || !!out.real);
+  else if (!out.error && coolStep()) await setSetting('meta_cooldown_step', '0');
   await logUse('meta', 'reels', out.found.length, out.found.length ? 1 : 0).catch(() => {});
   return out;
 }
@@ -262,6 +293,7 @@ export async function metaCreators({ query, min = 0, max = 0, country = 'IN', pa
   for (let i = 0; i < pages && url; i++) {
     const r = await http(url, { timeoutMs: 30000 });
     noteCm(r);
+    await logCall('find', 1, r.ok ? 0 : r.json?.error?.code || r.status || 'network');
     if (!r.ok) {
       await logUse('meta', 'creators', 0, 0);
       const e = r.json?.error || {};
@@ -290,20 +322,23 @@ function noteCm(r) {
     const head = (k) => JSON.parse(r.headers?.get?.(k) || 'null');
     const app = head('x-app-usage'), buc = Object.values(head('x-business-use-case-usage') || {}).flat(), e = r.json?.error, hit = !!e && RATE_CODES.has(e.code);
     if (!app && !buc.length && !hit) return;
-    const all = [app, ...buc].filter(Boolean), top = (k) => Math.max(0, ...all.map((x) => Number(x[k]) || 0));
+    const ig = buc.filter((x) => x.type === 'instagram'), mp = buc.filter((x) => x.type === 'creator_marketplace'), split = !isOld('oi_meter');
+    if (split) { noteApp(app, 'cm'); if (!ig.length && !hit) return; } // the Instagram account's own meter decides here, the app's meter is for Business Discovery
+    const all = (split ? ig : [app, ...buc]).filter(Boolean), top = (k) => Math.max(0, ...all.map((x) => Number(x[k]) || 0));
     const calls = top('call_count'), time = top('total_time'), cpu = top('total_cputime'), back = Math.max(0, ...buc.map((x) => Number(x.estimated_time_to_regain_access) || 0));
-    cmUse = { calls, time, cpu, back, pct: Math.max(calls, time, cpu), heavy: Math.max(time, cpu) > calls, at: Date.now(), hit: hit ? `${e.message || ''} (code ${e.code}${e.error_subcode ? `, ${e.error_subcode}` : ''})` : '' };
+    cmUse = { calls, time, cpu, back, pct: Math.max(calls, time, cpu), heavy: Math.max(time, cpu) > calls, at: Date.now(), ...(split && mp.length ? { market: { calls: mp[0].call_count, cpu: mp[0].total_cputime } } : {}), hit: hit ? `${e.message || ''} (code ${e.code}${e.error_subcode ? `, ${e.error_subcode}` : ''})` : '' };
     if (hit || cmUse.pct >= 85 || Date.now() - cmSaved > 15000) { cmSaved = Date.now(); setSetting('oi_meta_use', JSON.stringify(cmUse)).catch(() => {}); }
   } catch {}
 }
 // One question about one creator to the creator marketplace (limit: 5,000 an hour, separate from Business Discovery).
-async function cmRead(username, fields) {
+async function cmRead(username, fields, what = 'other') {
   const p = new URLSearchParams({ username, fields, access_token: cfg('meta_cm_token') });
   const r = await http(`${GRAPH}/${encodeURIComponent(cfg('meta_cm_ig_id'))}/creator_marketplace_creators?${p}`, { timeoutMs: 40000 });
   noteCm(r);
-  if (r.ok) return { row: r.json?.data?.[0] || null, code: 0, error: '', fatal: false };
   const e = r.json?.error || {};
-  return { row: null, code: e.code || r.status || -1, error: `${e.message || `Meta error ${r.status || r.err}`}${e.code ? ` (code ${e.code})` : ''}`, fatal: [10, 190, 200].includes(e.code) || RATE_CODES.has(e.code) };
+  await logCall(what, 1, r.ok ? 0 : e.code || r.status || 'network');
+  if (r.ok) return { row: r.json?.data?.[0] || null, code: 0, error: '', fatal: false };
+  return { row: null, code: e.code || r.status || -1, error: `${e.message || `Meta error ${r.status || r.err}`}${e.code ? ` (code ${e.code})` : ''}`, fatal: [10, 190, 200].includes(e.code) || RATE_CODES.has(e.code), limit: RATE_CODES.has(e.code) };
 }
 // Is this Creator Marketplace token good? (asks about one well-known account)
 export async function metaCmTest(token, igId = cfg('meta_cm_ig_id')) {
@@ -318,24 +353,24 @@ const HIDDEN = 210; // "User not visible": this creator is not shown to us, aski
 // Latest posts of one creator from the creator marketplace: views, likes, comments, and the brand tagged as partner.
 export async function metaCreatorMedia(username, posts = 30) {
   const metric = (o, name) => { const x = (o?.insights?.data || []).find((d) => d.name === name); const v = x?.total_value?.value ?? x?.values?.[0]?.value; return v == null ? null : Number(v); };
-  const media = 'id,creation_time,caption,permalink,media_type,insights.metrics(views,likes,comments)';
-  let x = await cmRead(username, `id,username,biography,profile_picture_url,insights.metrics(total_followers),recent_media.limit(${cmUse.heavy ? Math.min(18, posts) : posts}){${media},tagged_brand}`);
-  if (!x.row && x.code && !x.fatal && x.code !== HIDDEN) x = await cmRead(username, `id,username,biography,recent_media{${media}}`);
+  const slim = !isOld('oi_fields'), media = `${slim ? '' : 'id,'}creation_time,caption,permalink,${slim ? '' : 'media_type,'}insights.metrics(views,likes,comments)`;
+  let x = await cmRead(username, `id,${slim ? '' : 'username,'}biography,profile_picture_url,insights.metrics(total_followers),recent_media.limit(${cmUse.heavy || slim ? Math.min(18, posts) : posts}){${media},tagged_brand}`, 'posts');
+  if (!x.row && x.code && !x.fatal && x.code !== HIDDEN) x = await cmRead(username, `id,username,biography,recent_media{${media}}`, 'posts again');
   await logUse('meta', 'creator_media', 1, x.row ? 1 : 0);
   const m = x.row?.recent_media, list = Array.isArray(m) ? m : m?.data || [];
   const time = (t) => (/^\d+$/.test(String(t ?? '')) ? Number(t) : Math.round(Date.parse(t) / 1000) || 0);
   const brand = (b) => String((Array.isArray(b) ? b[0] : b)?.username || (Array.isArray(b) ? b[0] : b)?.name || (typeof b === 'string' ? b : '')).replace(/^@/, '').toLowerCase();
-  return { error: x.error, fatal: x.fatal, empty: (!x.row && !x.code) || x.code === HIDDEN, test: /mocked creator data/i.test(x.row?.biography || ''), raw: list.length ? JSON.stringify(list[0]).slice(0, 300) : x.row ? JSON.stringify(x.row).slice(0, 200) : '',
+  return { error: x.error, fatal: x.fatal, limit: !!x.limit, empty: (!x.row && !x.code) || x.code === HIDDEN, test: /mocked creator data/i.test(x.row?.biography || ''), raw: list.length ? JSON.stringify(list[0]).slice(0, 300) : x.row ? JSON.stringify(x.row).slice(0, 200) : '',
     followers: metric(x.row, 'total_followers'), bio: x.row?.biography || '', pic: x.row?.profile_picture_url || '',
     posts: list.map((p) => ({ link: p.permalink || '', at: time(p.creation_time), caption: String(p.caption || ''), views: metric(p, 'views') || 0, likes: metric(p, 'likes') || 0, comments: metric(p, 'comments') || 0, brand: brand(p.tagged_brand) })).filter((p) => p.views > 0 && p.at) };
 }
 // Who engages with one creator (gender, age, cities) and the brands they worked with, from the creator marketplace.
 // fatal = the whole connection has a problem (permission, token, limit), so the caller should stop.
-export async function metaCreatorDetail(username) {
+export async function metaCreatorDetail(username, form = getSetting('oi_aud_form')) {
   const out = { gender: [], age: [], cities: [], partners: [], error: '', fatal: false, empty: false, raw: '' };
   let code = 0;
-  const read = async (fields) => {
-    const x = await cmRead(username, fields);
+  const read = async (fields, what = 'audience') => {
+    const x = await cmRead(username, fields, what);
     code = x.code; if (x.error) out.error = x.error; if (x.fatal) out.fatal = true;
     if (x.row?.insights && !out.raw) out.raw = JSON.stringify(x.row.insights).slice(0, 300); // shown to the admin when nothing could be read from it
     return x.row;
@@ -353,6 +388,11 @@ export async function metaCreatorDetail(username) {
   };
   // One question per call, so a field Meta refuses does not spoil the others. If the full form is refused, the short form is tried.
   const by = async (b) => {
+    if (form !== 'old') { // Meta allows only this_month with a breakdown: one question, no refused first try
+      const m = await read(`id,insights.metrics(creator_engaged_accounts).period(overall).time_range(this_month).breakdown(${b})`);
+      if (code === HIDDEN) out.hidden = true;
+      return rows(m?.insights);
+    }
     const a = await read(`id,insights.metrics(creator_engaged_accounts).period(overall).time_range(last_14_days).breakdown(${b})`);
     if (code === HIDDEN) out.hidden = true;
     if (a || out.fatal || !code || out.hidden) return rows(a?.insights);
@@ -360,7 +400,7 @@ export async function metaCreatorDetail(username) {
     if (x) out.error = '';
     return rows(x?.insights);
   };
-  const first = await read('id,username,biography,past_brand_partnership_partners') || (code && code !== HIDDEN && !out.fatal ? await read('id,username,biography') : null);
+  const first = await read(isOld('oi_fields') ? 'id,username,biography,past_brand_partnership_partners' : 'id,past_brand_partnership_partners', 'brands') || (code && code !== HIDDEN && !out.fatal ? await read('id,username,biography') : null);
   if (!first) { out.empty = !code; out.hidden = code === HIDDEN; return out; }
   if (/mocked creator data/i.test(first.biography || '')) { out.error = 'Meta sends test data only: the app needs Advanced Access'; return out; }
   const partners = first.past_brand_partnership_partners;

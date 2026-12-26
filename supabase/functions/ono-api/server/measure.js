@@ -2,6 +2,8 @@
 // one at a time, and keeps Meta's usage headers of every answer in ono.jobs (type oi_measure). Nothing of the creators is changed.
 import { all, run } from './db.js';
 import { cfg } from './sara/config.js';
+import { metaCreatorDetail } from './sara/sources.js';
+import { audienceFrom } from './onoin.js';
 import { env } from './runtime.js';
 
 const GRAPH = env('SARA_GRAPH_BASE') || 'https://graph.facebook.com/v23.0';
@@ -28,7 +30,36 @@ async function ask(path, params) {
 const top = (list) => Math.max(0, ...list.filter(Boolean).map((u) => Math.max(Number(u.total_cputime) || 0, Number(u.total_time) || 0, Number(u.call_count) || 0)));
 const full = (x) => top(Object.values(x.buc || {}).flat()) >= 88 || top([x.app]) >= 95; // well before Meta's own 100
 
+// Same creators asked in the old and in the new way, next to what is saved
+async function compare(ids, tag) {
+  const out = [];
+  for (const c of await all('SELECT id, handle, audience, median_views FROM oi_creators WHERE id = ANY(?::bigint[]) ORDER BY id', [ids.slice(0, 5)])) {
+    const slim = (d) => ({ err: d.error || null, partners: d.partners.length, a: audienceFrom(d) });
+    out.push({ id: Number(c.id), saved: JSON.parse(c.audience || 'null'), old: slim(await metaCreatorDetail(c.handle, 'old')), now: slim(await metaCreatorDetail(c.handle, 'month')) });
+  }
+  await run("INSERT INTO jobs (type, status, payload, result, finished_at) VALUES ('oi_measure', 'done', ?, ?, datetime('now'))", [JSON.stringify({ type: 'compare', tag }), JSON.stringify(out)]);
+}
+// How many answers it takes to list the pages of the Business Discovery token (ids only)
+async function accounts(tag) {
+  let url = `${GRAPH}/me/accounts?${new URLSearchParams({ fields: 'id', limit: '100', access_token: cfg('meta_ig_token') })}`; const log = [];
+  for (let i = 0; i < 6 && url; i++) { const r = await fetch(url, { signal: AbortSignal.timeout(30000) }), j = await r.json().catch(() => ({})); log.push({ http: r.status, n: j.data?.length ?? null, next: !!j.paging?.next, err: j.error?.code ?? null, app: head(r, 'x-app-usage'), buc: head(r, 'x-business-use-case-usage') }); url = j.paging?.next || ''; }
+  await run("INSERT INTO jobs (type, status, payload, result, finished_at) VALUES ('oi_measure', 'done', ?, ?, datetime('now'))", [JSON.stringify({ type: 'accounts', tag }), JSON.stringify(log)]);
+}
+// The posts question with all fields and with only the ones that are used
+async function fields(ids, tag) {
+  const out = [], ig = encodeURIComponent(cfg('meta_cm_ig_id')), key = (d) => (d?.recent_media?.data || d?.recent_media || []).map((m) => [m.permalink, m.creation_time, m.caption, JSON.stringify(m.insights?.data?.map((x) => [x.name, x.total_value?.value ?? x.values?.[0]?.value]).sort()), JSON.stringify(m.tagged_brand ?? null)].join('|'));
+  for (const c of await all('SELECT id, handle FROM oi_creators WHERE id = ANY(?::bigint[]) ORDER BY id', [ids.slice(0, 5)])) {
+    const get1 = async (f) => (await (await fetch(`${GRAPH}/${ig}/creator_marketplace_creators?${new URLSearchParams({ username: c.handle, fields: f, access_token: cfg('meta_cm_token') })}`, { signal: AbortSignal.timeout(40000) })).json()).data?.[0];
+    const a = await get1(ASK.posts), b = await get1('id,biography,profile_picture_url,insights.metrics(total_followers),recent_media.limit(18){creation_time,caption,permalink,insights.metrics(views,likes,comments),tagged_brand}'), ka = key(a), kb = key(b);
+    out.push({ id: Number(c.id), posts: [ka.length, kb.length], same: ka.filter((x, i) => x === kb[i]).length, links: (a?.recent_media?.data || a?.recent_media || []).filter((m, i) => m.permalink === (b?.recent_media?.data || b?.recent_media || [])[i]?.permalink).length, bio: a?.biography === b?.biography, pic: !!b?.profile_picture_url, followers: JSON.stringify(a?.insights) === JSON.stringify(b?.insights) });
+  }
+  await run("INSERT INTO jobs (type, status, payload, result, finished_at) VALUES ('oi_measure', 'done', ?, ?, datetime('now'))", [JSON.stringify({ type: 'fields', tag }), JSON.stringify(out)]);
+}
+
 export async function measure({ type, ids = [], tag = '', gap = 300 }) {
+  if (type === 'compare') return compare(ids, tag);
+  if (type === 'accounts') return accounts(tag);
+  if (type === 'fields') return fields(ids, tag);
   const ig = encodeURIComponent(cfg('meta_cm_ig_id')), probe = () => ask(ig, { fields: 'id' }), log = [], t0 = Date.now();
   if (type !== 'probe' && !ASK[type]) throw new Error('Unknown question.');
   const before = await probe();
