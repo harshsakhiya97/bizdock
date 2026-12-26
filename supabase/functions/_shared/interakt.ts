@@ -16,7 +16,10 @@ function why(d: unknown, status: number) {
   if (d && typeof d === 'object') {
     const o = d as T
     const m = o.message ?? o.error ?? o.detail ?? o.errors
-    if (m) return typeof m === 'string' ? m : JSON.stringify(m).slice(0, 400)
+    // the details beside a short message (e.g. "Invalid input" + which field)
+    const extra = Object.fromEntries(Object.entries(o).filter(([k, v]) => !['message', 'result'].includes(k) && v != null && v !== ''))
+    const more = typeof m === 'string' && Object.keys(extra).length ? ` (${JSON.stringify(extra).slice(0, 300)})` : ''
+    if (m) return typeof m === 'string' ? m + more : JSON.stringify(m).slice(0, 400)
   }
   return `Interakt error ${status}`
 }
@@ -239,13 +242,31 @@ export async function interaktCreate(cfg: Cfg, w: T) {
         const sample = String(samples[m[1]] ?? '').trim() || 'example'
         // Interakt also wants the link's sample value in button_text (like body_text for the body), else it answers
         // "Please enter correct number of sample variables"
-        buttonSamples.push(sample)
+        buttonSamples.push(`${base}${sample}`, sample)
         return { type: 'URL', text: b.parameter.text, url: `${base}{{1}}`, example: [`${base}${sample}`] }
       }
       if (b.type === 'call') return { type: 'PHONE_NUMBER', text: b.parameter.text, phone_number: phoneE164(b.parameter.phoneNumber) }
       return { type: 'QUICK_REPLY', text: b.parameter.text }
     })
-    if (buttonSamples.length) out.button_text = buttonSamples
+    if (buttonSamples.length) {
+      // Interakt has no public doc for this field's shape: try the likely shapes in turn (the full sample link, then the
+      // value alone), and keep the first one Interakt takes. A refused try creates nothing.
+      const [full, value] = buttonSamples
+      const shapes: unknown[] = [[full], [value], [[full]], [[value]]]
+      const errors: string[] = []
+      for (const shape of shapes) {
+        try {
+          const d = await interakt(cfg, 'POST', '/v1/public/track/templates/', { ...out, button_text: shape })
+          return (d.data ?? d) as T
+        } catch (e) {
+          const msg = (e as Error).message
+          console.log('interakt create button_text', JSON.stringify(shape), msg)
+          errors.push(msg)
+          if (!/invalid input|sample variable/i.test(msg)) throw e
+        }
+      }
+      throw new Error(errors[errors.length - 1])
+    }
   }
   const d = await interakt(cfg, 'POST', '/v1/public/track/templates/', out)
   return (d.data ?? d) as T
