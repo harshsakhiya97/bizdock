@@ -13,6 +13,14 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '1.35',
+    date: '2026-12-26',
+    title: 'Interakt templates: variable link buttons',
+    fixed: [
+      'whatsapp-templates (Interakt create): a URL button ending in a variable is sent as {{1}} with an example link, and its sample goes in button_text (a string); a call button’s number gets its country code (+91 for 10 digits). Interakt’s error details are now shown with its message.',
+    ],
+  },
+  {
     version: '1.34',
     date: '2026-12-26',
     title: 'ONO 1.13: fact check, Public Brands, Claude in AI order',
