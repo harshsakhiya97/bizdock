@@ -13,6 +13,17 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '1.34',
+    date: '2026-12-26',
+    title: 'ONO 1.13: fact check, Public Brands, Claude in AI order',
+    new: [
+      'ono-api: fact check of reports and texts (ono.ol_checks), brand reels kept per creator (oi_creators.brand_posts), Public Brands list for the CRM (access public_brands in ono_panel_me).',
+      'ONO only: the workspace’s Claude key and the “listening” row of ai_routes are copied to ono.settings by triggers (private.ono_claude_sync, private.ono_ai_order_sync). ai_routes allows one more feature: listening.',
+    ],
+    improved: ['ono-api: new YouTube channels are read every 10 minutes; a report that could not be written is tried again every hour.'],
+    fixed: ['ono-api: the YouTube limit message goes away once reading works again.'],
+  },
+  {
     version: '1.33',
     date: '2026-12-26',
     title: 'Parikshit 0.77: Batches, leave requests, Lead Status & lead ownership, webinar types',
