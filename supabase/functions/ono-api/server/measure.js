@@ -5,10 +5,12 @@ import { cfg } from './sara/config.js';
 import { env } from './runtime.js';
 
 const GRAPH = env('SARA_GRAPH_BASE') || 'https://graph.facebook.com/v23.0';
+// Meta refuses the first form (code 100: last_14_days not allowed with a breakdown), the live reader then asks the short form
 const by = (b) => `id,insights.metrics(creator_engaged_accounts).period(overall).time_range(last_14_days).breakdown(${b})`;
 const ASK = {
   posts: 'id,username,biography,profile_picture_url,insights.metrics(total_followers),recent_media.limit(18){id,creation_time,caption,permalink,media_type,insights.metrics(views,likes,comments),tagged_brand}',
   brands: 'id,username,biography,past_brand_partnership_partners', gender: by('gender'), age: by('age'), city: by('top_cities'),
+  ...Object.fromEntries([['gender2', 'gender'], ['age2', 'age'], ['city2', 'top_cities']].map(([k, b]) => [k, `id,insights.metrics(creator_engaged_accounts).breakdown(${b})`])),
 };
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 const head = (r, k) => { try { return JSON.parse(r.headers.get(k) || 'null'); } catch { return null; } };
@@ -23,7 +25,8 @@ async function ask(path, params) {
       ...(row ? { got: 1, posts: (row.recent_media?.data || row.recent_media || []).length || 0, ins: row.insights ? 1 : 0 } : {}), ...(e ? { err: { code: e.code, sub: e.error_subcode ?? null, type: e.type, msg: String(e.message || '').slice(0, 200) } } : {}) };
   } catch (e) { return { ms: Date.now() - t, http: 0, err: { msg: e?.name || 'network' } }; } // never the address: the token is in it
 }
-const cpuOf = (x) => Math.max(0, ...[x.app, ...Object.values(x.buc || {}).flat()].filter(Boolean).map((u) => Math.max(Number(u.total_cputime) || 0, Number(u.total_time) || 0, Number(u.call_count) || 0)));
+const top = (list) => Math.max(0, ...list.filter(Boolean).map((u) => Math.max(Number(u.total_cputime) || 0, Number(u.total_time) || 0, Number(u.call_count) || 0)));
+const full = (x) => top(Object.values(x.buc || {}).flat()) >= 88 || top([x.app]) >= 95; // well before Meta's own 100
 
 export async function measure({ type, ids = [], tag = '', gap = 300 }) {
   const ig = encodeURIComponent(cfg('meta_cm_ig_id')), probe = () => ask(ig, { fields: 'id' }), log = [], t0 = Date.now();
@@ -33,7 +36,7 @@ export async function measure({ type, ids = [], tag = '', gap = 300 }) {
   if (type !== 'probe') for (const c of await all(`SELECT id, handle FROM oi_creators WHERE id = ANY(?::bigint[]) ORDER BY id`, [ids.slice(0, 25)])) {
     const x = await ask(`${ig}/creator_marketplace_creators`, { username: c.handle, fields: ASK[type] });
     log.push({ id: Number(c.id), ...x });
-    if (cpuOf(x) >= 85 || [4, 17, 32, 613, 80002, 190].includes(x.err?.code)) { stop = 'limit'; break; }
+    if (full(x) || [4, 17, 32, 613, 80002, 190].includes(x.err?.code)) { stop = 'limit'; break; }
     if (Date.now() - t0 > 300000) { stop = 'time'; break; }
     await wait(gap);
   }
