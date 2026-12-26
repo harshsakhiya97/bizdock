@@ -12,6 +12,7 @@ import { onoScope, runAsOno } from './keyscope.js';
 import { pump, recoverStuck, runClaimed, cleanupJobs } from './jobs.js';
 import { registerOnoIn, oiTick } from './onoin.js';
 import { putObject } from './storage.js';
+import { measure } from './measure.js';
 
 const app = express();
 class HttpError extends Error { constructor(status, message) { super(message); this.status = status; } }
@@ -66,6 +67,7 @@ async function tick() {
   await step('pump2', pump);
 }
 app.post('/api/internal/tick', internal, wrap(async (_req, res) => { waitUntil(tick()); res.status(202).json({ ok: true }); }));
+app.post('/api/internal/measure', internal, wrap(async (req, res) => { waitUntil(runAsOno(() => measure(req.body || {}))); res.status(202).json({ ok: true }); })); // measure.js
 app.post('/api/internal/job/:id', internal, wrap(async (req, res) => {
   const ok = await runClaimed(Number(req.params.id), String(req.body?.token || ''));
   res.status(ok ? 202 : 409).json({ ok });
