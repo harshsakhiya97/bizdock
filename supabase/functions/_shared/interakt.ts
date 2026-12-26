@@ -170,6 +170,16 @@ const LANG: Record<string, string> = { en: 'English', en_US: 'English (US)', en_
 const CAT: Record<string, string> = { MARKETING: 'Marketing', UTILITY: 'Utility', AUTHENTICATION: 'Authentication' }
 
 /** the app's template form (WATI's shape) → Interakt's create template; named {{name}} variables become {{1}}, {{2}}… */
+/** a button's phone number as Meta wants it: with the country code (+91 added to a 10-digit Indian number) */
+const phoneE164 = (v: unknown) => {
+  const raw = String(v ?? '').trim()
+  const d = raw.replace(/\D/g, '')
+  if (!d) return raw
+  if (d.length === 10) return `+91${d}`
+  if (d.length === 11 && d.startsWith('0')) return `+91${d.slice(1)}`
+  return `+${d}`
+}
+
 export async function interaktCreate(cfg: Cfg, w: T) {
   const samples = Object.fromEntries(((w.customParams as { paramName: string; paramValue: string }[]) ?? []).map((p) => [p.paramName, p.paramValue]))
   const order: string[] = []
@@ -217,13 +227,20 @@ export async function interaktCreate(cfg: Cfg, w: T) {
   if (btns.length) {
     const quick = btns.every((b) => b.type === 'quick_reply')
     out.button_type = quick ? 'Quick Replies' : 'Call To Action'
-    out.buttons = btns.map((b) =>
-      b.type === 'url'
-        ? { type: 'URL', text: b.parameter.text, url: b.parameter.url }
-        : b.type === 'call'
-          ? { type: 'PHONE_NUMBER', text: b.parameter.text, phone_number: b.parameter.phoneNumber }
-          : { type: 'QUICK_REPLY', text: b.parameter.text },
-    )
+    out.buttons = btns.map((b) => {
+      if (b.type === 'url') {
+        // a link with a variable at its end (…/{{code}}): Meta wants it as {{1}} (the button's own numbering)
+        // and one full example link to review, e.g. https://site.com/join/{{1}} + ["https://site.com/join/9DAWSE"]
+        const raw = String(b.parameter.url ?? '').trim()
+        const m = raw.match(/\{\{\s*([a-zA-Z0-9_]+)\s*\}\}\s*$/)
+        if (!m) return { type: 'URL', text: b.parameter.text, url: raw }
+        const base = raw.slice(0, m.index)
+        const sample = String(samples[m[1]] ?? '').trim() || 'example'
+        return { type: 'URL', text: b.parameter.text, url: `${base}{{1}}`, example: [`${base}${sample}`] }
+      }
+      if (b.type === 'call') return { type: 'PHONE_NUMBER', text: b.parameter.text, phone_number: phoneE164(b.parameter.phoneNumber) }
+      return { type: 'QUICK_REPLY', text: b.parameter.text }
+    })
   }
   const d = await interakt(cfg, 'POST', '/v1/public/track/templates/', out)
   return (d.data ?? d) as T
