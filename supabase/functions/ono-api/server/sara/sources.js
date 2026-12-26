@@ -124,9 +124,9 @@ function noteApp(u, by) {
 const batchApp = (list) => { let top = null; for (const x of list || []) { const h = (x?.headers || []).find((y) => String(y.name).toLowerCase() === 'x-app-usage'); if (h) try { const u = JSON.parse(h.value); if (!top || Math.max(u.call_count, u.total_time, u.total_cputime) >= Math.max(top.call_count, top.total_time, top.total_cputime)) top = u; } catch {} } return top; };
 // A real limit from Meta: wait 30 minutes, then 1, 2 and at most 4 hours. Reset by the first answer. Our own stop: 15 minutes.
 export const coolStep = () => Number(getSetting('meta_cooldown_step') || 0);
-async function coolDown(real) {
+async function coolDown(real, some = false) { // some: Meta answered part of the batch, so the waiting starts at 30 minutes again
   if (isOld('oi_meter')) return setSetting('meta_cooldown_until', String(Date.now() + 30 * 60e3)).catch(() => {});
-  const step = real ? Math.min(4, coolStep() + 1) : coolStep();
+  const step = !real ? coolStep() : some ? 1 : Math.min(4, coolStep() + 1);
   if (real) await setSetting('meta_cooldown_step', String(step)).catch(() => {});
   await setSetting('meta_cooldown_until', String(Date.now() + (real ? 30 * 2 ** (step - 1) : 15) * 60e3)).catch(() => {});
 }
@@ -252,7 +252,7 @@ export async function metaReels(usernames, { limit = 12, sinceSec = 0, profile =
     for (const [code, x] of Object.entries(bad)) await logCall('bd', x, code);
   }
   out.own = own; out.app = appUse.at ? appUse.pct : null;
-  if (out.limited) await coolDown(!own || !!out.real);
+  if (out.limited) await coolDown(!own || !!out.real, out.found.length > 0);
   else if (!out.error && coolStep()) await setSetting('meta_cooldown_step', '0');
   await logUse('meta', 'reels', out.found.length, out.found.length ? 1 : 0).catch(() => {});
   return out;

@@ -271,7 +271,7 @@ export async function jobSyncIg({ progress }) {
   const first = postsFirst() && (await anyPending()), app = src.appUsage(), old = getSetting('oi_meter') === 'old';
   // only this reader follows the whole app's usage: at 90% it waits 15 minutes, from 80% it asks for fewer
   if (!old && app.pct >= 90 && Date.now() - app.at < 15 * 60e3) return { synced: 0, app: app.pct, waiting: true };
-  const size = !old && src.coolStep() ? 1 : !old && app.pct >= 80 && Date.now() - app.at < 30 * 60e3 ? 10 : Math.min(25, num('oi_ig_batch', 25)), far = !limited() && src.creatorApiReady() && (await unread()) > 250 && !(await get("SELECT 1 AS x FROM oi_creators WHERE platform='ig' AND source='search' AND synced_at=0 AND status='new' LIMIT 1")) ? 200 : 0;
+  const size = !old && src.coolStep() ? (src.coolStep() > 1 ? 1 : 5) : !old && app.pct >= 80 && Date.now() - app.at < 30 * 60e3 ? 5 : Math.min(25, num('oi_ig_batch', old ? 25 : 12)), far = !limited() && src.creatorApiReady() && (await unread()) > 250 && !(await get("SELECT 1 AS x FROM oi_creators WHERE platform='ig' AND source='search' AND synced_at=0 AND status='new' LIMIT 1")) ? 200 : 0;
   // pending first: the accounts the marketplace had nothing for, then the others; the ones tried before come last
   const rows = first ? await all(`SELECT id, handle, username, followers, brands, category FROM oi_creators WHERE ${PENDING} ORDER BY (source='search') DESC, (cm_at>0) DESC, tries, id LIMIT ${size}`) : await due('ig', size, far);
   if (!rows.length) return { synced: 0 };
