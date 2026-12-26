@@ -157,6 +157,17 @@ export async function interaktSend(cfg: Cfg, to: string, template: string, param
     if (url) tpl.headerValues = [url]
     if (fmt === 'DOCUMENT') tpl.fileName = String(t.header_handle_file_name ?? 'document.pdf')
   }
+  // a link button ending in a variable (…/{{1}}): its value goes by the button's position, e.g. { "0": ["9DAWSE"] }.
+  // Given as params.b0, b1 … (the button's position), else params.link.
+  const buttonValues: Record<string, string[]> = {}
+  parseButtons(t.buttons).forEach((b, i) => {
+    if (String(b.type ?? '').toUpperCase() === 'URL' && /\{\{\s*\d+\s*\}\}/.test(String(b.url ?? ''))) {
+      const val = String(params[`b${i}`] ?? params.link ?? '').trim()
+      if (!val) throw new Error(`The template "${template}" has a link with a variable: give its value (the end of the link).`)
+      buttonValues[String(i)] = [val]
+    }
+  })
+  if (Object.keys(buttonValues).length) tpl.buttonValues = buttonValues
   const d = await interakt(cfg, 'POST', '/v1/public/message/', { ...splitPhone(to), type: 'Template', callbackData: callback ?? 'bizdock', template: tpl })
   // the text that went out, with the values filled in
   const text = String(t.body ?? '').replace(/\{\{\s*(\d+)\s*\}\}/g, (_m, n: string) => v(n))
