@@ -369,7 +369,9 @@ async function nextRate(rate, max, { kind, stop, n, start, wait }) {
   if (kind === 'full') { await setSetting('oi_limit_until', String(now() + 600)); return Math.max(2, Math.floor(rate / 2)); }
   if (kind === 'error') { await pause(wait, stop); return rate; }
   if (cpu && cpu < LOW) return Math.min(max, Math.ceil(rate * 1.2) + 1);
-  if (cpu > HIGH) return Math.max(2, Math.floor(rate * 0.6));
+  // the account's CPU is counted over about 24 hours, so it falls slowly: a little over the target only slows down, it must not stop the reading
+  if (cpu === HIGH + 1) return Math.max(Math.min(rate, 12), Math.floor(rate * 0.85));
+  if (cpu > HIGH) return Math.max(3, Math.floor(rate * 0.6));
   if (cpu === HIGH && start && start < HIGH) return Math.max(2, Math.floor(rate * 0.9));
   return rate;
 }
