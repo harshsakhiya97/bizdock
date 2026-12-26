@@ -975,20 +975,32 @@ Rules:
   // Creator rates entered by the team: the actual rate a post wins over the category estimate
   for (const [base, mw] of [['/api/admin/oi', [admin]], ['/api/oi-panel', [panel]]]) {
     const who = (req) => req.user?.name || req.user?.email || 'Admin';
-    app.get(`${base}/rates`, ...mw, pub(async (req, res) => {
-      const c = [`status IN ('ok','new')`], p = [], q = String(req.query.q || '').trim().slice(0, 60), page = Math.max(0, Math.min(200, Number(req.query.page) || 0));
+    const rateFilter = (req) => {
+      const c = [`status IN ('ok','new')`], p = [], q = String(req.query.q || '').trim().slice(0, 60);
       if (q) { c.push('(name ILIKE ? OR username ILIKE ? OR handle ILIKE ?)'); p.push(`%${q}%`, `%${q.replace(/^@/, '')}%`, `%${q.replace(/^@/, '')}%`); }
       if (req.query.category && CATEGORIES[req.query.category]) { c.push('category=?'); p.push(req.query.category); }
       if (req.query.platform === 'ig' || req.query.platform === 'yt') { c.push('platform=?'); p.push(req.query.platform); }
       if (req.query.only === 'own') c.push('rate_own IS NOT NULL'); else if (req.query.only === 'estimate') c.push('rate_own IS NULL');
       const base0 = c.join(' AND '), bp = [...p]; // the same search, before the read / not read filter
       if (req.query.read === 'yes') c.push("status='ok' AND posts IS NOT NULL"); else if (req.query.read === 'no') c.push("NOT (status='ok' AND posts IS NOT NULL)");
-      const where = c.join(' AND '), cpv = cpvTable();
+      return { where: c.join(' AND '), p, base0, bp };
+    };
+    app.get(`${base}/rates`, ...mw, pub(async (req, res) => {
+      const { where, p, base0, bp } = rateFilter(req), page = Math.max(0, Math.min(1000, Math.floor(Number(req.query.page)) || 0)), cpv = cpvTable();
       const rows = await all(`SELECT id, name, username, platform, pic, category, followers, median_views, rate, rate_own, rate_by, rate_at, (status='ok' AND posts IS NOT NULL) AS done FROM oi_creators WHERE ${where} ORDER BY (rate_own IS NULL), followers DESC NULLS LAST LIMIT 50 OFFSET ${page * 50}`, p);
-      const [{ n }] = await all(`SELECT COUNT(*) AS n FROM oi_creators WHERE ${where}`, p), [{ own }] = await all('SELECT COUNT(*) AS own FROM oi_creators WHERE rate_own IS NOT NULL');
-      const [rd] = await all(`SELECT COUNT(*) FILTER (WHERE status='ok' AND posts IS NOT NULL) AS done, COUNT(*) FILTER (WHERE NOT (status='ok' AND posts IS NOT NULL)) AS waiting FROM oi_creators WHERE ${base0}`, bp);
+      // counts from small indexes (idx_oi_listed, idx_oi_read, idx_oi_rate_own), never over the whole table
+      const [{ listed }] = await all(`SELECT COUNT(*) AS listed FROM oi_creators WHERE ${base0}`, bp), [{ done }] = await all(`SELECT COUNT(*) AS done FROM oi_creators WHERE ${base0} AND status='ok' AND posts IS NOT NULL`, bp);
+      const [{ own }] = await all('SELECT COUNT(*) AS own FROM oi_creators WHERE rate_own IS NOT NULL');
+      const rd = { done, waiting: listed - done }, n = req.query.read === 'yes' ? rd.done : req.query.read === 'no' ? rd.waiting : listed;
       res.json({ total: n, own, read: Number(rd.done), waiting: Number(rd.waiting), page, categories: Object.keys(CATEGORIES), creators: rows.map((r) => ({ id: Number(r.id), name: r.name || r.username, username: r.username, platform: PLAT[r.platform], photo: r.platform === 'yt' ? r.pic || '' : r.pic ? `/api/oi/img/${r.id}` : '', done: !!r.done, category: r.category, followers: r.followers, medianViews: r.median_views,
         rateOwn: r.rate_own == null ? null : Number(r.rate_own), estimate: rateFrom(r.median_views, r.category, cpv), cpv: cpv[r.category] ?? null, by: r.rate_by, at: r.rate_at ? Number(r.rate_at) : null })) });
+    }));
+    // Export: the same filters, 1,500 creators a call in the order of their id (light on the shared database), until `next` is null
+    app.get(`${base}/rates/export`, ...mw, pub(async (req, res) => {
+      const { where, p } = rateFilter(req), after = Math.max(0, Math.floor(Number(req.query.after)) || 0), cpv = cpvTable(), SIZE = 1500;
+      const rows = await all(`SELECT id, name, username, handle, platform, category, subcategory, city, language, gender, verified, followers, median_views, engagement, women, top_age, score, rate_own, no_paid, (status='ok' AND posts IS NOT NULL) AS done FROM oi_creators WHERE ${where} AND id > ? ORDER BY id LIMIT ${SIZE}`, [...p, after]);
+      res.json({ next: rows.length === SIZE ? Number(rows.at(-1).id) : null, creators: rows.map((r) => ({ name: r.name || r.username, username: r.username || '', platform: PLAT[r.platform], link: r.platform === 'yt' ? `https://www.youtube.com/channel/${r.handle}` : igUrl(r.username || r.handle), category: r.category, sub: r.subcategory, city: r.city, language: r.language, gender: r.gender, verified: !!r.verified,
+        followers: r.followers, views: r.median_views, engagement: r.engagement, women: r.women, age: r.top_age, score: r.score, estimate: r.no_paid ? null : rateFrom(r.median_views, r.category, cpv), rate: r.rate_own == null ? null : Number(r.rate_own), done: !!r.done })) });
     }));
     app.put(`${base}/rates/:id`, ...mw, pub(async (req, res) => {
       const c = await get('SELECT id, name, username, category, median_views, rate_own FROM oi_creators WHERE id=?', [Number(req.params.id) || 0]);
