@@ -33,7 +33,7 @@ const txStore = new AsyncLocalStorage(); // the open transaction, if any
 // that server copy then hung too (seen 21 Dec 2026: 3 to 9 of 12 calls at the same time never came back; calls without the
 // database always did). So: a read that gets no answer in time is asked again on fresh connections, and nothing waits for ever.
 const GUARD = IS_EDGE || env('DB_GUARD') === '1';
-const READ_MS = Number(env('DB_READ_MS')) || 4000, LAST_MS = Number(env('DB_LAST_MS')) || 60000;
+const READ_MS = Number(env('DB_READ_MS')) || 8000, LAST_MS = Number(env('DB_LAST_MS')) || 60000;
 const LATE = Symbol('late');
 function within(promise, ms) {
   if (!GUARD) return promise;
@@ -51,8 +51,10 @@ const noAnswer = () => Object.assign(new Error('The database did not answer in t
 async function ask(text, params) {
   const tx = txStore.getStore();
   if (!tx && /^\s*(SELECT|WITH)\b/i.test(text) && !/\b(INSERT|UPDATE|DELETE)\b/i.test(text)) {
-    const pool = sql, first = await within(pool.unsafe(text, params), READ_MS);
+    const pool = sql, q = pool.unsafe(text, params), first = await within(q, READ_MS);
     if (first !== LATE) return first;
+    // stop the first one before asking again: a slow count must not run twice at the same time on the shared database
+    try { Promise.resolve(q.cancel()).catch(() => {}); } catch {}
     freshConnections(pool);
   }
   // writes are never sent twice: we cannot know whether the first one arrived

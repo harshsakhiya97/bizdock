@@ -66,6 +66,21 @@ async function seed() {
   await setSetting('oi_seeded', String(now()));
 }
 
+/* ---------- counts, kept ---------- */
+// The database is shared with every BizDock client, and one count over all creators reads about 70 MB. So the counts of the CRM page and
+// of the site's home are worked out at most every 10 minutes, by one caller, and everybody else reads the kept answer (oi_ai_briefs, 'cache:...').
+async function kept(name, sec, work) {
+  const k = `cache:${name}`, t = Date.now(), was = await get('SELECT result, at FROM oi_ai_briefs WHERE k=?', [k]);
+  if (was && t - Number(was.at) < sec * 1000) return J(was.result, null) ?? work();
+  // whoever moves the time first does the work; the others get the last answer meanwhile
+  if (was && !(await run('UPDATE oi_ai_briefs SET at=? WHERE k=? AND at=?', [t, k, was.at]))) return J(was.result, null) ?? work();
+  try {
+    const v = await work();
+    await run('INSERT INTO oi_ai_briefs (k, result, at) VALUES (?,?,?) ON CONFLICT (k) DO UPDATE SET result=excluded.result, at=excluded.at', [k, JSON.stringify(v), Date.now()]);
+    return v;
+  } catch (e) { const old = was && J(was.result, null); if (old) return old; throw e; } // the database is busy: the last answer is better than none
+}
+
 /* ---------- short runs ---------- */
 // The server (Supabase edge) stops long work without a word. So every job works for about 70 seconds, saves as it goes,
 // and is then put straight back in the queue until nothing is left (at most 60 rounds, the next tick starts it again).
@@ -79,7 +94,7 @@ const pause = async (key, msg) => (LIMIT.test(msg) ? setSetting('oi_limit_until'
 // Until this many creators are live, Meta's hourly limit goes to reading new creators. Audience details come after that.
 const TARGET = () => num('oi_target', 600);
 const unread = async () => (await get("SELECT COUNT(*) AS n FROM oi_creators WHERE platform='ig' AND status IN ('new','ok') AND category IS NOT NULL AND synced_at=0 AND cm_at < ?", [now() - 7 * DAY])).n;
-const filling = async () => (await get(`SELECT COUNT(*) AS n FROM oi_creators WHERE ${liveSql()}`)).n < TARGET();
+const filling = async () => (await get(`SELECT COUNT(*) AS n FROM (SELECT 1 FROM oi_creators WHERE ${liveSql()} LIMIT ${Math.max(1, Math.round(TARGET()))}) x`)).n < TARGET();
 const carryOn = (ctx, text) => { if ((ctx.payload?._yields || 0) < 60) throw new JobYield(text, { afterSec: 0 }); };
 
 /* ---------- find new creators ---------- */
@@ -497,7 +512,7 @@ export async function jobScore() {
   }
   for (let i = 0; i < changes.length; i += 200) {
     const part = changes.slice(i, i + 200);
-    await run(`UPDATE oi_creators o SET quality=x.q, checks=x.k, rate=x.r, score=x.s, parts=x.p, growth=x.g FROM (VALUES ${part.map(() => '(?::int, ?::text, ?::bigint, ?::int, ?::text, ?::double precision, ?::bigint)').join(',')}) AS x(q,k,r,s,p,g,id) WHERE o.id=x.id`, part.flat());
+    await run(`UPDATE oi_creators o SET quality=x.q, checks=x.k, rate=x.r, score=x.s, parts=x.p, growth=x.g FROM (VALUES ${part.map(() => '(?::int, ?::text, ?::bigint, ?::int, ?::text, ?::double precision, ?::bigint)').join(',')}) AS x(q,k,r,s,p,g,id) WHERE o.id=x.id AND (o.quality, o.checks, o.rate, o.score, o.parts, o.growth) IS DISTINCT FROM (x.q, x.k, x.r, x.s, x.p, x.g)`, part.flat()); // only what changed is written
   }
   return { scored: n };
 }
@@ -519,13 +534,17 @@ const MALE_NAMES = 'aadil aakash aamir aarav aarush aayush abdul abhay abhijeet 
 const UNISEX = 'pranjal sai rinku harpreet gurpreet gurdeep jasmeet paramjeet sukhwinder mahi anmol kiran jaya shubh manan nikita sweety happy lucky bobby guddu pinki pinku jassi navneet simranjeet amandeep mandeep'.split(' '); // first names used by women and men: never guessed from the name
 const FIRST = "lower(split_part(trim(regexp_replace(coalesce(name, ''), '[^A-Za-z ]', ' ', 'g')), ' ', 1))";
 const PRE = (list) => list.filter((n) => n.length >= 5).map((n) => `${n}%`);
+const GENDER_BATCH = 200;
 async function guessGender() {
-  const open = "gender_by IS NULL AND coalesce(kind, 'creator')='creator'";
+  // only sorted accounts without an answer, a few at a time and by id (index idx_oi_gender_open): every one of them gets an answer here
+  const ids = (await all(`SELECT id FROM oi_creators WHERE gender_by IS NULL AND coalesce(kind, 'creator')='creator' AND name IS NOT NULL AND tagged_at > 0 ORDER BY id LIMIT ${GENDER_BATCH}`)).map((x) => Number(x.id));
+  if (!ids.length) return;
+  const open = 'id = ANY(?::bigint[]) AND gender_by IS NULL';
   // a joined handle like "sahilkhan": it starts with a first name of 5 letters or more
   const glued = "(position(' ' in trim(coalesce(name, ''))) = 0 AND lower(coalesce(username, handle)) LIKE ANY(?::text[]))";
-  await run(`UPDATE oi_creators SET gender='f', gender_by='name' WHERE ${open} AND (${FIRST} = ANY(?::text[]) OR ${glued} OR coalesce(bio, '') ~* '\\m(she/her|mom of|mother of|homemaker|housewife|wife of|mommy|mumma)\\M')`, [FEMALE_NAMES, PRE(FEMALE_NAMES)]);
-  await run(`UPDATE oi_creators SET gender='m', gender_by='name' WHERE ${open} AND (${FIRST} = ANY(?::text[]) OR ${glued} OR coalesce(bio, '') ~* '\\m(he/him|father of|husband of)\\M')`, [MALE_NAMES, PRE(MALE_NAMES)]);
-  await run(`UPDATE oi_creators SET gender_by='none' WHERE ${open} AND name IS NOT NULL AND tagged_at > 0`);
+  await run(`UPDATE oi_creators SET gender='f', gender_by='name' WHERE ${open} AND (${FIRST} = ANY(?::text[]) OR ${glued} OR coalesce(bio, '') ~* '\\m(she/her|mom of|mother of|homemaker|housewife|wife of|mommy|mumma)\\M')`, [ids, FEMALE_NAMES, PRE(FEMALE_NAMES)]);
+  await run(`UPDATE oi_creators SET gender='m', gender_by='name' WHERE ${open} AND (${FIRST} = ANY(?::text[]) OR ${glued} OR coalesce(bio, '') ~* '\\m(he/him|father of|husband of)\\M')`, [ids, MALE_NAMES, PRE(MALE_NAMES)]);
+  await run(`UPDATE oi_creators SET gender_by='none' WHERE ${open}`, [ids]);
 }
 // Creators whose first name is on neither list: the AI reads name, handle and bio, 150 at a time
 const GENDER_SCHEMA = S.obj({ items: S.arr(S.obj({ i: S.int, username: S.str, gender: S.str })) });
@@ -620,7 +639,8 @@ export async function oiTick(force = false) {
   await run("UPDATE jobs SET status='failed', error='Stopped by the server time limit, started again', finished_at=datetime('now') WHERE type LIKE 'oi_%' AND status='running' AND started_at < datetime('now','-4 minutes')");
   const every = async (k, sec) => { if (!force && now() - num(`oi_t_${k}`, 0) < sec) return false; await setSetting(`oi_t_${k}`, String(now())); return true; };
   const job = (t, payload, key = t) => enqueue(t, { payload, dedupeKey: key, priority: 8 });
-  if (await get("SELECT 1 AS x FROM oi_creators WHERE status IN ('new','ok') AND (tag_level=0 OR (tag_level=1 AND caps IS NOT NULL))" + shown() + ' LIMIT 1')) await job('oi_tag');
+  // two questions, each with its own small index (one question with OR reads the whole table)
+  if ((await get("SELECT 1 AS x FROM oi_creators WHERE status IN ('new','ok') AND tag_level=0" + shown() + ' LIMIT 1')) || (await get("SELECT 1 AS x FROM oi_creators WHERE status IN ('new','ok') AND tag_level=1 AND caps IS NOT NULL" + shown() + ' LIMIT 1'))) await job('oi_tag');
   const left = await unread(), fill = await filling();
   // Business Discovery uses the same Meta app and the same hourly time. While the list is being filled the fast reader gets all of it,
   // and the slow one only reads an account that a brand looked up.
@@ -632,7 +652,7 @@ export async function oiTick(force = false) {
   const ytNew = ytOn() && (await get("SELECT 1 AS x FROM oi_creators WHERE platform='yt' AND status='new' AND category IS NOT NULL AND synced_at=0 LIMIT 1"));
   if (ytOn() && (await every('yt', ytNew ? 580 : 1800))) await job('oi_yt');
   if (src.creatorApiReady() && !limited() && !(fill && left > 0) && (await every('aud', 600))) await job('oi_audience');
-  if (getSetting('oi_dirty') === '1' && (await every('score', 600))) await job('oi_score');
+  if (getSetting('oi_dirty') === '1' && (await every('score', 3600))) await job('oi_score'); // reads every creator with their posts: once an hour is enough
   if ((await get("SELECT 1 AS x FROM oi_creators WHERE gender_by='none' AND status='ok' LIMIT 1")) && (await every('gender', 1200))) await job('oi_gender');
   const waiting = (await get("SELECT COUNT(*) AS n FROM oi_creators WHERE platform='ig' AND status='new'")).n;
   // next search term that was not searched in the last 30 days
@@ -753,17 +773,20 @@ Rules:
   }));
 
   app.get('/api/oi/home', pub(async (_req, res) => {
-    const cats = await all(`SELECT category, COUNT(*) AS n FROM oi_creators WHERE ${liveSql()} GROUP BY category ORDER BY n DESC`);
-    const fm = cats.filter((c) => FMCG_ALSO.includes(c.category)).reduce((n, c) => n + c.n, 0);
-    if (fm) { const at = cats.findIndex((c) => c.category === 'FMCG'); if (at >= 0) cats.splice(at, 1); cats.push({ category: 'FMCG', n: fm, includes: FMCG_ALSO.filter((c) => c !== 'FMCG') }); cats.sort((a, b) => b.n - a.n); }
-    const ready = await get(`SELECT COUNT(growth) AS growth, COUNT(top_age) AS age FROM oi_creators WHERE ${liveSql()}`);
-    const ages = ready.age ? (await all(`SELECT top_age AS a, COUNT(*) AS n FROM oi_creators WHERE ${liveSql()} AND top_age IS NOT NULL GROUP BY top_age ORDER BY top_age`)).map((x) => x.a) : [];
-    const top = await all(`SELECT * FROM (SELECT ${CARD}, ROW_NUMBER() OVER (PARTITION BY category ORDER BY score DESC NULLS LAST, followers DESC) AS rn FROM oi_creators WHERE ${liveSql()} AND score IS NOT NULL AND pic<>'' AND followers>=10000) t WHERE rn<=3 ORDER BY score DESC`);
+    const { cats, ready, ages, top, last, list, cities } = await kept(`home:${ytOn() ? 1 : 0}`, 600, async () => {
+      const cats = await all(`SELECT category, COUNT(*) AS n FROM oi_creators WHERE ${liveSql()} GROUP BY category ORDER BY n DESC`);
+      const fm = cats.filter((c) => FMCG_ALSO.includes(c.category)).reduce((n, c) => n + c.n, 0);
+      if (fm) { const at = cats.findIndex((c) => c.category === 'FMCG'); if (at >= 0) cats.splice(at, 1); cats.push({ category: 'FMCG', n: fm, includes: FMCG_ALSO.filter((c) => c !== 'FMCG') }); cats.sort((a, b) => b.n - a.n); }
+      const ready = await get(`SELECT COUNT(growth) AS growth, COUNT(top_age) AS age FROM oi_creators WHERE ${liveSql()}`);
+      const ages = ready.age ? (await all(`SELECT top_age AS a, COUNT(*) AS n FROM oi_creators WHERE ${liveSql()} AND top_age IS NOT NULL GROUP BY top_age ORDER BY top_age`)).map((x) => x.a) : [];
+      const top = await all(`SELECT * FROM (SELECT ${CARD}, ROW_NUMBER() OVER (PARTITION BY category ORDER BY score DESC NULLS LAST, followers DESC) AS rn FROM oi_creators WHERE ${liveSql()} AND score IS NOT NULL AND pic<>'' AND followers>=10000) t WHERE rn<=3 ORDER BY score DESC`);
+      const last = await get(`SELECT MAX(synced_at) AS t, COUNT(*) AS n FROM oi_creators WHERE ${liveSql()}`);
+      // the whole list, also creators not read yet (shown on Discovery as "in our list")
+      const list = await get("SELECT COUNT(*) FILTER (WHERE status<>'gone') AS n, COUNT(*) FILTER (WHERE status='new') AS waiting FROM oi_creators");
+      const cities = await all(`SELECT city, COUNT(*) AS n FROM oi_creators WHERE ${liveSql()} AND city IS NOT NULL GROUP BY city ORDER BY n DESC, city LIMIT 80`);
+      return { cats, ready, ages, top, last, list, cities };
+    });
     const faces = {}; for (const c of top) (faces[c.category] ||= []).push({ id: Number(c.id), name: c.name, photo: card(c).photo });
-    const last = await get(`SELECT MAX(synced_at) AS t, COUNT(*) AS n FROM oi_creators WHERE ${liveSql()}`);
-    // the whole list, also creators not read yet (shown on Discovery as "in our list")
-    const list = await get("SELECT COUNT(*) FILTER (WHERE status<>'gone') AS n, COUNT(*) FILTER (WHERE status='new') AS waiting FROM oi_creators");
-    const cities = await all(`SELECT city, COUNT(*) AS n FROM oi_creators WHERE ${liveSql()} AND city IS NOT NULL GROUP BY city ORDER BY n DESC, city LIMIT 80`);
     res.set('Cache-Control', 'public, max-age=3'); // short: the theme switch must show at once
     res.json({ look: getSetting('oi_look') === 'new' ? 'new' : 'now', youtube: ytOn(), total: last.n, listed: Number(list.n), waiting: Number(list.waiting), updatedAt: last.t || null, growth: ready.growth > 0, ages, categories: cats, featured: top.filter((c) => Number(c.rn) === 1).slice(0, 7).map(card), faces, cities: cities.map((c) => c.city) });
   }));
@@ -786,7 +809,7 @@ Rules:
   // Brand research: which creators a brand works with, from posts marked as paid and from Meta's list of past partners.
   let brandCache = { at: 0, map: null };
   const brandMap = async () => {
-    if (brandCache.map && Date.now() - brandCache.at < 300e3) return brandCache.map;
+    if (brandCache.map && Date.now() - brandCache.at < 1800e3) return brandCache.map;
     const map = new Map(), people = new Set((await all('SELECT username FROM oi_creators WHERE username IS NOT NULL')).map((r) => String(r.username).toLowerCase())); // another creator is not a brand
     for (const c of await all(`SELECT ${CARD}, brands, posts, brand_posts FROM oi_creators WHERE ${liveSql()} AND brands IS NOT NULL`)) {
       for (const b of J(c.brands, []) || []) {
@@ -982,23 +1005,31 @@ Rules:
 
   for (const [base, mw, isAdmin] of [['/api/admin/oi', [admin], true], ['/api/oi-panel', [panel], false]]) {
   app.get(`${base}/status`, ...mw, pub(async (req, res) => {
-    const by = await all('SELECT platform, status, COUNT(*) AS n, COUNT(posts) AS posts, COUNT(score) AS scored, COUNT(audience) AS audience FROM oi_creators GROUP BY platform, status ORDER BY platform, status');
-    const live = await all(`SELECT platform, COUNT(*) AS n FROM oi_creators WHERE ${liveSql()} GROUP BY platform`);
-    const tiers = await all(`SELECT tier, COUNT(*) AS n FROM oi_creators WHERE ${liveSql()} GROUP BY tier ORDER BY tier`);
-    // Tier 2/3 coverage, measured three ways (the tender asks for over 90% and how it is measured)
-    const aud = await all(`SELECT city, tier, audience FROM oi_creators WHERE ${liveSql()} AND (tier IS NOT NULL OR audience IS NOT NULL)`), places = new Set();
-    let audN = 0, audSmall = 0;
-    for (const r of aud) {
-      if (r.tier >= 2) places.add(r.city);
-      const cs = J(r.audience, {})?.cities || [];
-      if (cs.length) { audN++; const small = cs.filter(([c]) => cityTier(cityName(c)) >= 2).reduce((a, x) => a + x[1], 0), big = cs.filter(([c]) => cityTier(cityName(c)) === 1).reduce((a, x) => a + x[1], 0); if (small > big) audSmall++; for (const [c] of cs) if (cityTier(cityName(c)) === 2) places.add(cityName(c)); }
-    }
-    const known = tiers.filter((t) => t.tier).reduce((a, t) => a + t.n, 0), small = tiers.filter((t) => t.tier >= 2).reduce((a, t) => a + t.n, 0);
-    const coverage = { known, small, audN, audSmall, tier2Cities: [...places].filter((c) => cityTier(c) === 2).length, tier2Total: TIER2.length };
+    const { by, live, tiers, coverage, untagged, few } = await kept(`status:${ytOn() ? 1 : 0}`, 600, async () => {
+      // each count from an index of its own, never from the big columns
+      const by = await all('SELECT platform, status, COUNT(*) AS n FROM oi_creators GROUP BY platform, status ORDER BY platform, status');
+      for (const [key, col] of [['posts', 'posts'], ['scored', 'score'], ['audience', 'audience']]) {
+        const n = new Map((await all(`SELECT platform, status, COUNT(*) AS n FROM oi_creators WHERE ${col} IS NOT NULL GROUP BY platform, status`)).map((x) => [`${x.platform}|${x.status}`, x.n]));
+        for (const x of by) x[key] = n.get(`${x.platform}|${x.status}`) || 0;
+      }
+      const live = await all(`SELECT platform, COUNT(*) AS n FROM oi_creators WHERE ${liveSql()} GROUP BY platform`);
+      const tiers = await all(`SELECT tier, COUNT(*) AS n FROM oi_creators WHERE ${liveSql()} GROUP BY tier ORDER BY tier`);
+      // Tier 2/3 coverage, measured three ways (the tender asks for over 90% and how it is measured)
+      const aud = await all(`SELECT city, tier, audience FROM oi_creators WHERE ${liveSql()} AND (tier IS NOT NULL OR audience IS NOT NULL)`), places = new Set();
+      let audN = 0, audSmall = 0;
+      for (const r of aud) {
+        if (r.tier >= 2) places.add(r.city);
+        const cs = J(r.audience, {})?.cities || [];
+        if (cs.length) { audN++; const small = cs.filter(([c]) => cityTier(cityName(c)) >= 2).reduce((a, x) => a + x[1], 0), big = cs.filter(([c]) => cityTier(cityName(c)) === 1).reduce((a, x) => a + x[1], 0); if (small > big) audSmall++; for (const [c] of cs) if (cityTier(cityName(c)) === 2) places.add(cityName(c)); }
+      }
+      const known = tiers.filter((t) => t.tier).reduce((a, t) => a + t.n, 0), small = tiers.filter((t) => t.tier >= 2).reduce((a, t) => a + t.n, 0);
+      const coverage = { known, small, audN, audSmall, tier2Cities: [...places].filter((c) => cityTier(c) === 2).length, tier2Total: TIER2.length };
+      const untagged = (await get("SELECT COUNT(*) AS n FROM oi_creators WHERE status IN ('new','ok') AND tag_level=0")).n;
+      const few = (await get("SELECT COUNT(*) AS n FROM oi_creators WHERE platform='ig' AND status='ok' AND category IS NOT NULL AND posts IS NOT NULL AND median_views IS NULL")).n;
+      return { by, live, tiers, coverage, untagged, few };
+    });
     const finds = await all('SELECT key, found, at, error FROM oi_finds ORDER BY at DESC LIMIT 12');
     const jobs = await all("SELECT id, type, status, progress, result, error, created_at, finished_at FROM jobs WHERE type LIKE 'oi_%' ORDER BY id DESC LIMIT 15");
-    const untagged = (await get("SELECT COUNT(*) AS n FROM oi_creators WHERE status IN ('new','ok') AND tag_level=0")).n;
-    const few = (await get("SELECT COUNT(*) AS n FROM oi_creators WHERE platform='ig' AND status='ok' AND category IS NOT NULL AND posts IS NOT NULL AND median_views IS NULL")).n;
     res.json({ look: getSetting('oi_look') === 'new' ? 'new' : 'now', meta: J(getSetting('oi_meta_use'), null), limitUntil: limited() ? num('oi_limit_until', 0) : 0, unread: await unread(), few, target: TARGET(), youtube: ytOn(), enabled: on(), by, live, tiers, coverage, finds, jobs, untagged, terms: FIND_LIST.length,
       connections: { reels: src.metaReady(), search: src.creatorApiReady(), waitUntil: Number(getSetting('meta_cooldown_until') || 0) },
       errors: { ig: getSetting('oi_ig_error') || '', gender: getSetting('oi_gender_error') || '', yt: ytOn() ? getSetting('oi_yt_error') || '' : '', audience: /code 210\)/.test(getSetting('oi_aud_error') || '') ? '' : getSetting('oi_aud_error') || '', marketplace: LIMIT.test(getSetting('oi_cm_error') || '') ? '' : getSetting('oi_cm_error') || '' },
