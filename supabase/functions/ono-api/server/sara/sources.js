@@ -366,6 +366,47 @@ export async function metaCreatorMedia(username, posts = 30) {
 }
 // Who engages with one creator (gender, age, cities) and the brands they worked with, from the creator marketplace.
 // fatal = the whole connection has a problem (permission, token, limit), so the caller should stop.
+// rows look like { dimension_values: ['F'], value: 120 }, at different depths and with other key names for some metrics
+function dimRows(o, acc = []) {
+  if (Array.isArray(o)) o.forEach((x) => dimRows(x, acc));
+  else if (o && typeof o === 'object') {
+    const dim = Array.isArray(o.dimension_values) ? o.dimension_values.at(-1) : o.dimension_value ?? o.dimension ?? o.key ?? o.breakdown_value ?? null;
+    const val = o.value ?? o.percentage ?? o.count;
+    if (dim != null && typeof dim !== 'object' && val != null && Number.isFinite(Number(val))) acc.push([String(dim), Number(val)]);
+    else Object.values(o).forEach((x) => dimRows(x, acc));
+  }
+  return acc;
+}
+// Up to 25 creators in one question (`usernames`). Names that are not in the marketplace are simply left out of the answer. Posts do not
+// come this way (Meta gives them only for one `username`), profile and audience do.
+export const BULK = 25;
+async function cmBulk(names, fields, what) {
+  const r = await http(`${GRAPH}/${encodeURIComponent(cfg('meta_cm_ig_id'))}/creator_marketplace_creators?${new URLSearchParams({ usernames: JSON.stringify(names.slice(0, BULK)), fields: `id,username,${fields}`, limit: String(BULK), access_token: cfg('meta_cm_token') })}`, { timeoutMs: 60000 });
+  noteCm(r);
+  const e = r.json?.error || {};
+  await logCall(what, 1, r.ok ? 0 : e.code || r.status || 'network');
+  if (!r.ok) return { rows: new Map(), error: `${e.message || `Meta error ${r.status || r.err}`}${e.code ? ` (code ${e.code})` : ''}`, limit: RATE_CODES.has(e.code), fatal: [10, 190, 200].includes(e.code) || RATE_CODES.has(e.code) };
+  return { rows: new Map((r.json?.data || []).map((x) => [String(x.username || '').toLowerCase(), x])), error: '', limit: false, fatal: false };
+}
+export async function metaBulkCheck(names) {
+  const x = await cmBulk(names, 'biography,is_account_verified,insights.metrics(total_followers)', 'check 25');
+  return { ...x, rows: new Map([...x.rows].map(([u, r]) => [u, { bio: String(r.biography || ''), verified: r.is_account_verified ? 1 : 0, followers: insight(r, 'total_followers') || 0 }])) };
+}
+// gender, age and cities of up to 25 creators: three questions in all. Map: username -> { gender, age, cities }
+export async function metaBulkAudience(names) {
+  const out = new Map(names.map((n) => [n, { gender: [], age: [], cities: [] }]));
+  for (const [key, b] of [['gender', 'gender'], ['age', 'age'], ['cities', 'top_cities']]) {
+    const x = await cmBulk(names, `insights.metrics(creator_engaged_accounts).period(overall).time_range(this_month).breakdown(${b})`, 'audience 25');
+    if (x.error) return { rows: out, error: x.error, limit: x.limit, fatal: x.fatal };
+    for (const [u, r] of x.rows) if (out.has(u)) out.get(u)[key] = dimRows(r.insights);
+  }
+  await logUse('meta', 'creator_audience', 3);
+  return { rows: out, error: '', limit: false, fatal: false };
+}
+export async function metaPartners(username) {
+  const x = await cmRead(username, 'id,past_brand_partnership_partners', 'brands'), p = x.row?.past_brand_partnership_partners;
+  return { error: x.error, fatal: x.fatal, limit: !!x.limit, hidden: x.code === HIDDEN, partners: (Array.isArray(p) ? p : p?.data || []).map((y) => String(y?.username || y?.name || (typeof y === 'string' ? y : ''))).filter(Boolean).slice(0, 15) };
+}
 export async function metaCreatorDetail(username, form = getSetting('oi_aud_form')) {
   const out = { gender: [], age: [], cities: [], partners: [], error: '', fatal: false, empty: false, raw: '' };
   let code = 0;
@@ -375,17 +416,7 @@ export async function metaCreatorDetail(username, form = getSetting('oi_aud_form
     if (x.row?.insights && !out.raw) out.raw = JSON.stringify(x.row.insights).slice(0, 300); // shown to the admin when nothing could be read from it
     return x.row;
   };
-  // rows look like { dimension_values: ['F'], value: 120 }, at different depths and with other key names for some metrics
-  const rows = (o, acc = []) => {
-    if (Array.isArray(o)) o.forEach((x) => rows(x, acc));
-    else if (o && typeof o === 'object') {
-      const dim = Array.isArray(o.dimension_values) ? o.dimension_values.at(-1) : o.dimension_value ?? o.dimension ?? o.key ?? o.breakdown_value ?? null;
-      const val = o.value ?? o.percentage ?? o.count;
-      if (dim != null && typeof dim !== 'object' && val != null && Number.isFinite(Number(val))) acc.push([String(dim), Number(val)]);
-      else Object.values(o).forEach((x) => rows(x, acc));
-    }
-    return acc;
-  };
+  const rows = (o) => dimRows(o);
   // One question per call, so a field Meta refuses does not spoil the others. If the full form is refused, the short form is tried.
   const by = async (b) => {
     if (form !== 'old') { // Meta allows only this_month with a breakdown: one question, no refused first try
@@ -576,6 +607,11 @@ export async function ytUploadsSince(uploadsPlaylist, sinceSec, maxVideos = 300)
     token = d.nextPageToken;
   }
   return out;
+}
+// The newest uploads of a channel: ids and dates only (1 unit), so the videos of many channels can be asked 50 at a time
+export async function ytUploadIds(uploadsPlaylist, max = 30) {
+  const d = await yt(`playlistItems?part=contentDetails&maxResults=${Math.min(50, max)}&playlistId=${encodeURIComponent(uploadsPlaylist)}`);
+  return (d.items || []).map((x) => ({ id: x.contentDetails?.videoId, t: Date.parse(x.contentDetails?.videoPublishedAt || '') / 1000 || 0 })).filter((x) => x.id);
 }
 export async function ytChannelsById(ids) {
   const out = [];

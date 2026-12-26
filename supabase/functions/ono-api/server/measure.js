@@ -2,8 +2,8 @@
 // one at a time, and keeps Meta's usage headers of every answer in ono.jobs (type oi_measure). Nothing of the creators is changed.
 import { all, run } from './db.js';
 import { cfg } from './sara/config.js';
-import { metaCreatorDetail } from './sara/sources.js';
-import { audienceFrom } from './onoin.js';
+import { metaCreatorDetail, metaCreatorMedia } from './sara/sources.js';
+import { audienceFrom, postNumbers } from './onoin.js';
 import { env } from './runtime.js';
 
 const GRAPH = env('SARA_GRAPH_BASE') || 'https://graph.facebook.com/v23.0';
@@ -68,7 +68,17 @@ async function free(asks, tag) {
   await run("INSERT INTO jobs (type, status, payload, result, finished_at) VALUES ('oi_measure', 'done', ?, ?, datetime('now'))", [JSON.stringify({ type: 'free', tag }), JSON.stringify(out)]);
 }
 
+// Typical views from 18 posts next to the ones from the newest 15 and 12 of the same answer
+async function cut(ids, tag) {
+  const out = [];
+  for (const c of await all('SELECT id, handle, followers FROM oi_creators WHERE id = ANY(?::bigint[])', [ids.slice(0, 25)])) {
+    const d = await metaCreatorMedia(c.handle, 18), raw = d.posts.map((p) => ({ u: p.link, t: p.at, v: p.views, l: p.likes, c: p.comments })).sort((a, b) => b.t - a.t);
+    out.push([raw.length, ...[18, 15, 12].map((n) => postNumbers(raw.slice(0, n), d.followers || c.followers).median_views)]);
+  }
+  await run("INSERT INTO jobs (type, status, payload, result, finished_at) VALUES ('oi_measure', 'done', ?, ?, datetime('now'))", [JSON.stringify({ type: 'cut', tag }), JSON.stringify(out)]);
+}
 export async function measure({ type, ids = [], tag = '', gap = 300, asks }) {
+  if (type === 'cut') return cut(ids, tag);
   if (type === 'free') return free(asks, tag);
   if (type === 'compare') return compare(ids, tag);
   if (type === 'accounts') return accounts(tag);
