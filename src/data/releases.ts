@@ -23,6 +23,7 @@ export const releases: Release[] = [
       'webinar_auto_regs gets its own id (request_id keeps the pg_net request): no more “duplicate key webinar_auto_regs_pkey” every minute in webinar-csv-people after pg_net’s ids started again.',
       'reports-refresh runs every 15 minutes instead of 5.',
       'Interakt send: a link button’s variable value is sent (buttonValues by button position).',
+      '“Send as bulk” webinar reminders no longer drop anyone: a message goes as a campaign only when a campaign can carry it (variables only name / first name / phone); per-person runs are made again and send the other messages, and any message to someone who wasn’t in its campaign (e.g. registered after it went). workflow-runner, webinar_bulk_tick and start_webinar_workflows changed; runs stopped earlier are left as they are.',
     ],
   },
   {

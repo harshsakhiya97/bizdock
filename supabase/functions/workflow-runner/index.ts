@@ -82,6 +82,25 @@ Deno.serve(async (req) => {
   return json({ ok: true, runs: done })
 })
 
+/** a Bulk WhatsApp message a campaign can carry: to the lead, with a template, and variables only name / first name / phone
+ *  (the same test as private.webinar_bulk_tick) */
+function campaignRow(r: Record<string, unknown>) {
+  if (!String(r.template ?? '') || String(r.to ?? 'lead') !== 'lead') return false
+  const params = (r.params ?? {}) as Record<string, unknown>
+  return Object.values(params).every((v) =>
+    [...String(v ?? '').matchAll(/\{\{([^}]*)\}\}/g)].every((m) => ['name', 'lead_name', 'full_name', 'first_name', 'phone'].includes(m[1])),
+  )
+}
+
+/** "Send as bulk": was this person in the campaign of this message? 'wait' while the campaign isn't made yet (up to 10 min) */
+async function inCampaign(admin: SupabaseClient, workflowId: string, eventId: string, rowId: string, leadId: string | null, due: number): Promise<'yes' | 'no' | 'wait'> {
+  const { data: sent } = await admin.from('webinar_bulk_sends').select('campaign_id').eq('workflow_id', workflowId).eq('event_id', eventId).eq('row_id', rowId).maybeSingle()
+  if (!sent) return Date.now() < due + 10 * 60_000 ? 'wait' : 'no'
+  if (!sent.campaign_id || !leadId) return 'no'
+  const { data: me } = await admin.from('wa_campaign_recipients').select('id').eq('campaign_id', sent.campaign_id).eq('lead_id', leadId).limit(1)
+  return me?.length ? 'yes' : 'no'
+}
+
 async function advance(admin: SupabaseClient, run: Run) {
   const log: LogLine[] = Array.isArray(run.log) ? [...run.log] : []
   const note = (n: Node, status: LogLine['status'], detail: string) =>
@@ -256,6 +275,10 @@ async function advance(admin: SupabaseClient, run: Run) {
         while (k < rows.length && start + rows[k].min * 60_000 < Date.now() - 60_000) k++
         if (k > from) note(n, 'skipped', `${k - from} message${k - from > 1 ? 's' : ''} already past when the step started: not sent.`)
       }
+      // "Send as bulk" (before-webinar trigger): a message that a campaign can carry goes to everyone of the date as one
+      // campaign; this run sends it itself only if this person isn't in that campaign (e.g. registered after it went).
+      // Messages a campaign can't carry (other variables, e.g. the lead's own joining link) are sent by this run as usual.
+      const bulkMode = !run.is_test && !!evId && byId.get('trigger')?.data?.send_mode === 'bulk'
       while (k < rows.length) {
         const stop = d.stop as Cond | undefined
         const stopNow = d.stop_on && !run.is_test && (stop?.field?.startsWith('v:') ? matchVar(stop, ctx.vars) : !!run.lead_id && (await matches(admin, run.lead_id, stop)))
@@ -269,6 +292,19 @@ async function advance(admin: SupabaseClient, run: Run) {
           state.bulk = { node: n.id, i: k, ...(weekly ? { base: start } : {}) }
           note(n, 'waiting', `Message ${k + 1} of ${rows.length} at ${new Date(due).toISOString()}`)
           return save({ status: 'waiting', node_id: n.id, next_at: new Date(due).toISOString() })
+        }
+        if (bulkMode && campaignRow(rows[k].r)) {
+          const got = await inCampaign(admin, wf.id as string, evId as string, String(rows[k].r.id ?? ''), run.lead_id, due)
+          if (got === 'wait') {
+            // the campaign is made within a minute or two of its time: look again then
+            state.bulk = { node: n.id, i: k, ...(weekly ? { base: start } : {}) }
+            return save({ status: 'waiting', node_id: n.id, next_at: new Date(Date.now() + 120_000).toISOString() })
+          }
+          if (got === 'yes') {
+            note(n, 'ok', `${k + 1}/${rows.length}: sent in the campaign`)
+            k++
+            continue
+          }
         }
         try {
           // the Bulk WhatsApp step's account (picked once for all its messages)
