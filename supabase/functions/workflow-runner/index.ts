@@ -17,7 +17,7 @@ import { interaktSend } from '../_shared/interakt.ts'
 import { waAccount } from '../_shared/wa_account.ts'
 import { hellorixSend } from '../_shared/hellorix_wa.ts'
 // the second half of the runner (one file was too big to deploy in one piece)
-import { WEEK_MS, appUrl, bulkBase, fill, istParts, makeZoomMeeting, nextWeekly, niceDate, niceTime, parseWhen, recordingLink, registerWebinar, runEvent, sendNotices, sendWhatsApp, varValue, waNumber, webinarAnalytics, webinarVars, weeklyRowMin } from './part2.ts'
+import { WEEK_MS, appUrl, bulkBase, fill, istParts, makeZoomMeeting, nextWeekly, niceDate, niceTime, parseWhen, recordingLink, registerWebinar, runEvent, sendNotices, sendWhatsApp, varValue, waNumber, webinarAnalytics, webinarVars, webinarVarsOf, weeklyRowMin } from './part2.ts'
 
 export const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } })
 
@@ -64,6 +64,13 @@ Deno.serve(async (req) => {
     // the runs still go on
   }
 
+  // "Send as bulk" campaigns whose messages use more than the name: each person's own values, then the campaign goes
+  try {
+    await fillBulkCampaigns(admin)
+  } catch (_) {
+    // the runs still go on
+  }
+
   let done = 0
   // a few batches per call, so a burst of submissions doesn't wait for the next minute
   for (let batch = 0; batch < 4; batch++) {
@@ -82,14 +89,97 @@ Deno.serve(async (req) => {
   return json({ ok: true, runs: done })
 })
 
-/** a Bulk WhatsApp message a campaign can carry: to the lead, with a template, and variables only name / first name / phone
- *  (the same test as private.webinar_bulk_tick) */
-function campaignRow(r: Record<string, unknown>) {
-  if (!String(r.template ?? '') || String(r.to ?? 'lead') !== 'lead') return false
-  const params = (r.params ?? {}) as Record<string, unknown>
-  return Object.values(params).every((v) =>
-    [...String(v ?? '').matchAll(/\{\{([^}]*)\}\}/g)].every((m) => ['name', 'lead_name', 'full_name', 'first_name', 'phone'].includes(m[1])),
-  )
+/** a Bulk WhatsApp message a campaign can carry (the same test as private.webinar_bulk_tick): to the lead, with a
+ *  template, in a Bulk WhatsApp step right after the trigger (so it only needs the lead's and the webinar's values, which a
+ *  campaign fills for each person; values made by earlier steps, e.g. a generated link, need the person's own run) */
+function campaignRow(r: Record<string, unknown>, direct: boolean) {
+  return direct && !!String(r.template ?? '') && String(r.to ?? 'lead') === 'lead'
+}
+
+/**
+ * "Send as bulk": a campaign whose message uses more than the name (made by private.webinar_bulk_tick, held back with
+ * scheduled_at in 2100 and audience.fill = true) gets each person's own values here, as their own run would have them:
+ * the lead's fields, the webinar date's values and the lead's own joining link. Then it goes at its time.
+ */
+async function fillBulkCampaigns(admin: SupabaseClient) {
+  const { data: list } = await admin.from('wa_campaigns').select('id, tenant_id, audience').eq('status', 'scheduled').gt('scheduled_at', '2099-01-01').limit(3)
+  for (const c of (list ?? []) as { id: string; tenant_id: string; audience: Record<string, unknown> }[]) {
+    const a = c.audience ?? {}
+    if (a.kind !== 'workflow' || a.fill !== true) continue
+    const { data: wf } = await admin.from('workflows').select('nodes').eq('id', String(a.workflow_id)).maybeSingle()
+    const row = ((wf?.nodes ?? []) as Node[])
+      .filter((n) => n.type === 'bulk_whatsapp')
+      .flatMap((n) => ((n.data?.rows ?? []) as Record<string, unknown>[]))
+      .find((r) => String(r.id) === String(a.row_id))
+    const { data: ev } = await admin.from('events').select('*').eq('id', String(a.event_id)).maybeSingle()
+    const due = String(a.due ?? new Date().toISOString())
+    if (!row || !ev) {
+      await admin.from('wa_campaigns').update({ status: 'cancelled', audience: { ...a, fill: false, note: 'The workflow message or the webinar date is gone.' } }).eq('id', c.id)
+      continue
+    }
+    const params = (row.params ?? {}) as Record<string, string>
+    const evVars = await webinarVars(admin, ev, null)
+    // every recipient (in pages), their leads and joining links
+    const recips: { id: string; lead_id: string | null; name: string | null; phone: string }[] = []
+    for (let from = 0; ; from += 1000) {
+      const { data } = await admin.from('wa_campaign_recipients').select('id, lead_id, name, phone').eq('campaign_id', c.id).order('id').range(from, from + 999)
+      recips.push(...((data ?? []) as typeof recips))
+      if (!data || data.length < 1000) break
+    }
+    const leadIds = [...new Set(recips.map((r) => r.lead_id).filter(Boolean) as string[])]
+    const leads = new Map<string, Record<string, unknown>>()
+    const regs = new Map<string, { join_url: string | null; short_link: string | null }>()
+    for (let i = 0; i < leadIds.length; i += 300) {
+      const ids = leadIds.slice(i, i + 300)
+      const [{ data: ls }, { data: rs }] = await Promise.all([
+        admin.from('leads').select('id, first_name, last_name, phone, whatsapp, email, city, business_id, funnel_id, landing_page_id, purpose, extra, created_at').in('id', ids),
+        admin.from('webinar_registrations').select('lead_id, join_url, short_link').eq('event_id', String(ev.id)).in('lead_id', ids),
+      ])
+      for (const l of (ls ?? []) as Record<string, unknown>[]) leads.set(String(l.id), l)
+      for (const r of (rs ?? []) as { lead_id: string; join_url: string | null; short_link: string | null }[]) regs.set(r.lead_id, r)
+    }
+    const names = async (table: string, ids: unknown[]) => {
+      const list = [...new Set(ids.filter(Boolean).map(String))]
+      const m = new Map<string, string>()
+      for (let i = 0; i < list.length; i += 300) {
+        const { data } = await admin.from(table).select('id, name').in('id', list.slice(i, i + 300))
+        for (const x of (data ?? []) as { id: string; name: string }[]) m.set(x.id, x.name)
+      }
+      return m
+    }
+    const all = [...leads.values()]
+    const [biz, funnels, pages] = await Promise.all([names('businesses', all.map((l) => l.business_id)), names('funnels', all.map((l) => l.funnel_id)), names('landing_pages', all.map((l) => l.landing_page_id))])
+    const out: { id: string; params: Record<string, string> }[] = []
+    for (const r of recips) {
+      const l = r.lead_id ? leads.get(r.lead_id) : undefined
+      const first = String(l?.first_name ?? '').trim()
+      const extra = (l?.extra ?? null) as Record<string, unknown> | null
+      const leadVars: Record<string, string> = l
+        ? {
+            ...extraVars(extra),
+            purpose: String(l.purpose ?? extra?.purpose ?? ''),
+            first_name: first,
+            name: [first, String(l.last_name ?? '')].join(' ').trim(),
+            phone: String(l.phone ?? ''),
+            email: String(l.email ?? ''),
+            city: String(l.city ?? ''),
+            ...leadDates(l.created_at as string | null),
+            funnel: funnels.get(String(l.funnel_id)) ?? '',
+            landing_page: pages.get(String(l.landing_page_id)) ?? '',
+            business: biz.get(String(l.business_id)) ?? '',
+          }
+        : { name: r.name ?? '', first_name: String(r.name ?? '').split(' ')[0] ?? '', phone: r.phone }
+      const vars = { ...leadVars, ...evVars, ...webinarVarsOf(ev, (r.lead_id && regs.get(r.lead_id)) || null), webinar_group_link: evVars.webinar_group_link, webinar_common_link: evVars.webinar_common_link }
+      out.push({ id: r.id, params: Object.fromEntries(Object.entries(params).map(([k, v]) => [k, fill(String(v ?? ''), vars).trim() || '-'])) })
+    }
+    for (let i = 0; i < out.length; i += 500) {
+      const { error } = await admin.rpc('wa_campaign_set_params', { p_campaign: c.id, p_rows: out.slice(i, i + 500) })
+      if (error) throw new Error(error.message)
+    }
+    // ready: it goes at its time (or now, if that's passed)
+    const at = Date.parse(due) > Date.now() ? due : new Date().toISOString()
+    await admin.from('wa_campaigns').update({ scheduled_at: at, audience: { ...a, fill: false, filled_at: new Date().toISOString() } }).eq('id', c.id)
+  }
 }
 
 /** "Send as bulk": was this person in the campaign of this message? 'wait' while the campaign isn't made yet (up to 10 min) */
@@ -279,6 +369,7 @@ async function advance(admin: SupabaseClient, run: Run) {
       // campaign; this run sends it itself only if this person isn't in that campaign (e.g. registered after it went).
       // Messages a campaign can't carry (other variables, e.g. the lead's own joining link) are sent by this run as usual.
       const bulkMode = !run.is_test && !!evId && byId.get('trigger')?.data?.send_mode === 'bulk'
+      const direct = edges.some((e) => e.source === 'trigger' && e.target === n.id)
       while (k < rows.length) {
         const stop = d.stop as Cond | undefined
         const stopNow = d.stop_on && !run.is_test && (stop?.field?.startsWith('v:') ? matchVar(stop, ctx.vars) : !!run.lead_id && (await matches(admin, run.lead_id, stop)))
@@ -293,7 +384,7 @@ async function advance(admin: SupabaseClient, run: Run) {
           note(n, 'waiting', `Message ${k + 1} of ${rows.length} at ${new Date(due).toISOString()}`)
           return save({ status: 'waiting', node_id: n.id, next_at: new Date(due).toISOString() })
         }
-        if (bulkMode && campaignRow(rows[k].r)) {
+        if (bulkMode && campaignRow(rows[k].r, direct)) {
           const got = await inCampaign(admin, wf.id as string, evId as string, String(rows[k].r.id ?? ''), run.lead_id, due)
           if (got === 'wait') {
             // the campaign is made within a minute or two of its time: look again then

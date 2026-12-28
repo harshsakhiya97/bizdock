@@ -263,7 +263,7 @@ async function groupLink(admin: SupabaseClient, ev: Row) {
   const base = await appUrl(admin, String(ev.tenant_id))
   return base ? `${base}/${w.wa_slug}` : ''
 }
-function webinarVarsOf(ev: Row, reg: { join_url?: string | null; short_link?: string | null } | null): Record<string, string> {
+export function webinarVarsOf(ev: Row, reg: { join_url?: string | null; short_link?: string | null } | null): Record<string, string> {
   const date = String(ev.event_date)
   const start = hm(ev.start_time) || '00:00'
   const end = hm(ev.end_time) || start

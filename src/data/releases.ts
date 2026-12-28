@@ -23,6 +23,7 @@ export const releases: Release[] = [
       'webinar_auto_regs gets its own id (request_id keeps the pg_net request): no more “duplicate key webinar_auto_regs_pkey” every minute in webinar-csv-people after pg_net’s ids started again.',
       'reports-refresh runs every 15 minutes instead of 5.',
       'Interakt send: a link button’s variable value is sent (buttonValues by button position).',
+      '“Send as bulk”: a Bulk WhatsApp step right after the trigger goes as campaigns whatever its variables — the lead’s fields, the webinar date’s values and the lead’s own joining link are filled for each person (workflow-runner fills them, then the campaign goes at its time). Only a step after other steps (e.g. Generate link) needs per-person runs. New wa_campaign_set_params, private.bulk_needs_runs(nodes, edges); webinar_bulk_tick rewritten.',
       '“Send as bulk” webinar reminders no longer drop anyone: a message goes as a campaign only when a campaign can carry it (variables only name / first name / phone); per-person runs are made again and send the other messages, and any message to someone who wasn’t in its campaign (e.g. registered after it went). workflow-runner, webinar_bulk_tick and start_webinar_workflows changed; runs stopped earlier are left as they are.',
     ],
   },
