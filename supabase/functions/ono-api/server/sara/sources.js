@@ -313,6 +313,19 @@ export async function metaCreators({ query, min = 0, max = 0, country = 'IN', pa
   await logUse('meta', 'creators', out.length);
   return out;
 }
+// One page of the marketplace search with filters only (no word): creators of India, up to 100 on a page
+export async function metaHarvestPage(params, after, limit = 100) {
+  const p = new URLSearchParams({ creator_countries: '["IN"]', ...params, fields: 'id,username,biography,insights.metrics(total_followers),profile_picture_url,is_account_verified', limit: String(limit), ...(after ? { after } : {}), access_token: cfg('meta_cm_token') });
+  const r = await http(`${GRAPH}/${encodeURIComponent(cfg('meta_cm_ig_id'))}/creator_marketplace_creators?${p}`, { timeoutMs: 45000 });
+  noteCm(r);
+  const e = r.json?.error || {};
+  await logCall('harvest', 1, r.ok ? 0 : e.code || r.status || 'network');
+  if (!r.ok) return { rows: [], after: '', error: `${e.message || `Meta error ${r.status || r.err}`}${e.code ? ` (code ${e.code})` : ''}`, limit: RATE_CODES.has(e.code), fatal: [10, 190, 200].includes(e.code) || RATE_CODES.has(e.code) };
+  let next = '';
+  if (r.json?.paging?.next) try { next = new URL(r.json.paging.next).searchParams.get('after') || r.json.paging.cursors?.after || ''; } catch {}
+  const rows = (r.json?.data || []).filter((it) => it.username && !/mocked creator data/i.test(it.biography || '')).map((it) => ({ u: String(it.username).toLowerCase(), bio: String(it.biography || '').slice(0, 700), pic: String(it.profile_picture_url || ''), v: it.is_account_verified ? 1 : 0, f: insight(it, 'total_followers') }));
+  return { rows, after: next, error: '', limit: false, fatal: false };
+}
 // How full Meta's hourly window is for the creator marketplace. Meta counts three things (calls, time, CPU) and stops the whole
 // app when ANY of them is full, so all three are kept. Admin > OnO Intelligence shows them.
 let cmUse = { pct: 0, heavy: false, at: 0 }, cmSaved = 0;

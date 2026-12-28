@@ -155,6 +155,52 @@ export async function jobFind({ payload, progress }) {
   return r;
 }
 
+// Many new Instagram creators from the marketplace's own filters (Shyam, 28 Dec: 10,000 an hour, 100,000 in all). Every combination of
+// interest, followers and gender is one line in oi_harvest and is read page by page; then again split by age, then by language. The lines that
+// still give new names go first; two pages in a row with under 6% new names close a line. It shares the app's hourly marketplace limit with the
+// posts reader and stops at oi_harvest_meter %. Off: oi_harvest = 0.
+const H_INT = { BEAUTY: 'Beauty', FASHION: 'Fashion', FOOD_AND_DRINK: 'Food', TRAVEL_AND_LEISURE_ACTIVITIES: 'Travel', FITNESS_AND_WORKOUTS: 'Fitness', BUSINESS_FINANCE_AND_ECONOMICS: 'Business and finance', EDUCATION_AND_LEARNING: 'Education', SCIENCE_AND_TECH: 'Tech', MUSIC_AND_AUDIO: 'Music', PERFORMING_ARTS: 'Dance and acting', TV_AND_MOVIES: 'Movies and TV', SPORTS: 'Sports', GAMES_PUZZLES_AND_PLAY: 'Gaming', VEHICLES_AND_TRANSPORTATION: 'Cars and bikes', HOME_AND_GARDEN: 'Home', VISUAL_ARTS_ARCHITECTURE_AND_CRAFTS: 'Art and craft', HOLIDAYS_AND_CELEBRATIONS: 'Celebrations', ANIMALS_AND_PETS: 'Pets', BOOKS_AND_LITERATURE: 'Books', HISTORY_AND_PHILOSOPHY: 'History' };
+const H_FOL = [[10000, 25000], [25000, 50000], [50000, 75000], [75000, 100000], [100000, 250000], [250000, 1000000], [1000000, 0]];
+const H_AGE = ['18_to_24', '25_to_34', '35_to_44', '45_to_54', '55_to_64', '65_and_above'], H_LANG = ['hi', 'en', 'ta', 'te', 'ml', 'kn', 'mr', 'bn', 'gu', 'pa', 'or', 'as', 'ur', 'bho'];
+async function harvestLines(level) {
+  const list = [], extra = level === 2 ? H_AGE.map((a) => ['creator_age_bucket', a]) : level === 3 ? H_LANG.map((l) => ['creator_language', l]) : [null];
+  for (const x of extra) for (const [min, max] of H_FOL) for (const g of ['female', 'male']) for (const i of Object.keys(H_INT)) list.push({ key: [level, x?.[1] || '', min, g, i].join('|'), hint: H_INT[i], level,
+    params: JSON.stringify({ creator_interests: JSON.stringify([i]), creator_gender: JSON.stringify([g]), creator_min_followers: String(min), ...(max ? { creator_max_followers: String(max) } : {}), ...(x ? { [x[0]]: JSON.stringify([x[1]]) } : {}) }) });
+  await run('INSERT INTO oi_harvest (key, params, hint, level) SELECT key, params, hint, level FROM json_to_recordset(?::text::json) AS x(key text, params text, hint text, level int) ON CONFLICT (key) DO NOTHING', [JSON.stringify(list)]);
+}
+export async function jobHarvest({ progress }) {
+  await ensure();
+  const t0 = Date.now(), SPAN = num('oi_harvest_span', 200) * 1000, MAX = num('oi_harvest_calls', 40), FULL = num('oi_harvest_meter', 88), out = { calls: 0, seen: 0, fresh: 0, closed: 0, meter: null, stop: null };
+  let level = num('oi_harvest_level', 0);
+  const lines = async () => all('SELECT key, params, hint, after, dry FROM oi_harvest WHERE done=0 ORDER BY level, rate DESC, at LIMIT 12');
+  let q = await lines();
+  while (q.length < 3 && level < 3) { level++; await harvestLines(level); await setSetting('oi_harvest_level', String(level)); q = await lines(); }
+  const page = async (l) => {
+    if (out.stop || out.calls >= MAX) return;
+    out.calls++;
+    const x = await src.metaHarvestPage(J(l.params, {}), l.after, num('oi_harvest_page', 100));
+    if (x.fatal) { out.stop = x.error; if (x.limit) { out.limited = true; await setSetting('oi_harvest_wait', String(now() + 900)); } return; }
+    if (x.error) { l.done = 1; await run('UPDATE oi_harvest SET error=?, at=?, done=CASE WHEN pages=0 AND error IS NULL THEN 0 ELSE 1 END WHERE key=?', [x.error.slice(0, 300), now(), l.key]); out.error = x.error; return; }
+    const rows = [...new Map(x.rows.filter((c) => c.f >= num('oi_harvest_min', 10000)).map((c) => [c.u, c])).values()];
+    const fresh = rows.length ? (await all(`INSERT INTO oi_creators (platform, handle, username, name, bio, pic, url, verified, followers, source, hint, cm_seen)
+      SELECT 'ig', u, u, u, bio, pic, 'https://www.instagram.com/' || u || '/', v, f, 'harvest', ?, ? FROM json_to_recordset(?::text::json) AS x(u text, bio text, pic text, v int, f bigint) ON CONFLICT (platform, handle) DO NOTHING RETURNING id`, [l.hint, now(), JSON.stringify(rows)])).length : 0;
+    const rate = x.rows.length ? fresh / x.rows.length : 0;
+    l.dry = rate < 0.06 ? l.dry + 1 : 0; l.after = x.after; l.done = !x.after || l.dry >= 2 ? 1 : 0;
+    if (l.done) out.closed++;
+    out.seen += x.rows.length; out.fresh += fresh;
+    await run('UPDATE oi_harvest SET after=?, pages=pages+1, seen=seen+?, fresh=fresh+?, rate=?, dry=?, done=?, error=NULL, at=? WHERE key=?', [x.after || null, x.rows.length, fresh, rate, l.dry, l.done, now(), l.key]);
+    out.meter = src.cmUsage().market?.calls ?? out.meter;
+    if (out.meter >= FULL) out.stop = `meter ${out.meter}%`;
+  };
+  while (q.length && !out.stop && out.calls < MAX && Date.now() - t0 < SPAN) {
+    progress(`Found ${out.fresh} new Instagram creators`);
+    await Promise.all(q.splice(0, 4).map(page));
+    if (!q.length) q = await lines();
+  }
+  if (out.fresh) { await setSetting('oi_harvest_total', String(num('oi_harvest_total', 0) + out.fresh)); await enqueue('oi_tag', { dedupeKey: 'oi_tag', priority: 7 }); }
+  return { ...out, total: num('oi_harvest_total', 0) };
+}
+
 // YouTube channels of the Instagram creators we already have: the same @name on YouTube, biggest first. 1 unit a name, a search costs 100.
 // The channel is sorted and read like any other, so a namesake does no harm. Each name is asked once (oi_yt_same).
 export async function jobYtSame({ progress }) {
@@ -703,6 +749,7 @@ export async function jobScore() {
 }
 
 registerJob('oi_find', jobFind, { label: 'OnO: find creators', limit: 1 });
+registerJob('oi_harvest', jobHarvest, { label: 'OnO: new Instagram creators', limit: 1 });
 registerJob('oi_yt_same', jobYtSame, { label: 'OnO: Instagram creators on YouTube', limit: 1 });
 registerJob('oi_tag', jobTag, { label: 'OnO: sort creators', limit: 1 });
 registerJob('oi_ig', jobSyncIg, { label: 'OnO: read Instagram', limit: 1 });
@@ -850,6 +897,7 @@ export async function oiTick(force = false) {
   // a search costs 100 of YouTube's 10,000 units a day: 12 a day, or as many as oi_yt_searches says, and none after oi_yt_find_units
   const today = `oi_yt_day_${istDay()}`;
   if (ytOn() && next('yt') && num(today, 0) < num('oi_yt_searches', 12) && (await ytUsed()) < num('oi_yt_find_units', 7500) && (await every('find_yt', num('oi_yt_find_every', 1800)))) { await setSetting(today, String(num(today, 0) + 1)); await job('oi_find', { platform: 'yt', ...next('yt') }, 'oi_find_yt'); await run("DELETE FROM settings WHERE key LIKE 'oi_yt_day_%' AND key < ?", [`oi_yt_day_${istDay(Date.now() - 3 * 864e5)}`]); }
+  if (getSetting('oi_harvest') === '1' && src.creatorApiReady() && !limited() && num('oi_harvest_wait', 0) < now() && num('oi_harvest_total', 0) < num('oi_harvest_target', 100000) && (await every('harvest', 280))) await job('oi_harvest');
   if (ytOn() && num('oi_yt_same_batch', 0) > 0 && (await ytUsed()) < num('oi_yt_find_units', 7500) && (await every('yt_same', 580))) await job('oi_yt_same');
   await listenTick().catch((e) => console.error('listen tick', e.message)); // watchlists, campaigns and reports (onoin-listen.js)
 }
