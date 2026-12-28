@@ -13,6 +13,19 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '1.36',
+    date: '2026-12-28',
+    title: 'Webinars without registration for course students; DB load fixes',
+    new: [
+      'webinar_bulk_tick: a webinar with registration off and audience courses sends its bulk reminders to the students of those courses too; webinar_audience_tick registers course students on Zoom only when the webinar needs registration.',
+    ],
+    fixed: [
+      'webinar_auto_regs gets its own id (request_id keeps the pg_net request): no more “duplicate key webinar_auto_regs_pkey” every minute in webinar-csv-people after pg_net’s ids started again.',
+      'reports-refresh runs every 15 minutes instead of 5.',
+      'Interakt send: a link button’s variable value is sent (buttonValues by button position).',
+    ],
+  },
+  {
     version: '1.35',
     date: '2026-12-26',
     title: 'Interakt templates: variable link buttons',
