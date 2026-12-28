@@ -1,5 +1,5 @@
 // Claude (Anthropic), key from System Connections > Claude API. The fact check, reports and briefings (ORDERED)
-// follow System Connections > AI order (Gemini first, then Claude, unless changed there); it is the backup for other small jobs. Bulk jobs (GEMINI_ONLY) never use it, and it stops for the month at its US$ limit. Claude also does web search when Gemini's Google Search is not
+// follow System Connections > AI order (Gemini first, then Claude, unless changed there); it is the backup for other small jobs. Bulk jobs (GEMINI_ONLY) never use it (only sorting creators does, with its own switch: jobTag in onoin.js), and it stops for the month at its US$ limit. Claude also does web search when Gemini's Google Search is not
 // available on the key, so research and dates stay grounded.
 // Claude cannot listen to audio or watch video: those requests (Sara breakdowns) stay Gemini-only.
 import { env } from './runtime.js';

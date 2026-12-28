@@ -9,6 +9,7 @@ import { all, get, run, transaction, getSetting, setSetting } from './db.js';
 import { registerJob, enqueue, JobError, JobYield } from './jobs.js';
 import * as src from './sara/sources.js';
 import { ask } from './sara/ai.js';
+import { claudeAsk, claudeReady, claudeSpent, claudeLimit } from './claude.js';
 import { cfg } from './sara/config.js';
 import { S } from './gemini.js';
 import { brandKey, keepBrandPosts, reelsFor } from './onoin-brands.js';
@@ -167,9 +168,13 @@ export function readTags(data, rows) {
   }
   return got;
 }
+// Sorting with Claude while Gemini's free daily limit is used up (Shyam, 28 Dec): the cheapest model. It stops oi_tag_keep US$ before the
+// month's limit on the Claude card, so reports and fact checks can still be written. Off: oi_tag_claude = 0.
+const tagClaude = async () => getSetting('oi_tag_claude') === '1' && claudeReady() && num('oi_tag_claude_wait', 0) < now() && (await claudeSpent()) < claudeLimit() - num('oi_tag_keep', 5);
 export async function jobTag(ctx) {
   await ensure();
-  if (num('oi_tag_wait', 0) > now()) return { done: 0, finished: true, waiting: true };
+  let claude = false;
+  if (num('oi_tag_wait', 0) > now() && !(claude = await tagClaude().catch(() => false))) return { done: 0, finished: true, waiting: true };
   const t0 = Date.now();
   let done = 0, size = 0, queue = [];
   for (let first = true; first || Date.now() - t0 < BUDGET(); first = false) { // always at least one batch, whatever the time limit
@@ -179,7 +184,7 @@ export async function jobTag(ctx) {
     if (!queue.length) return { done, finished: true };
     const bare = queue.slice(0, 60).every((x) => !x.caps && !String(x.bio || '').trim()), rows = queue.splice(0, size || (bare ? 60 : 25));
     ctx.progress(`Tagged ${done}`);
-    const r = await ask({
+    const q = {
       task: 'oi_tag', tier: 'fast', temperature: 0, timeoutMs: 80000, schema: TAG_SCHEMA,
       system: 'You sort social media accounts for an Indian influencer agency. Use only the given name, handle, bio and post captions. If something is not clear, return an empty string: never guess a city from a surname or language. Return ONLY JSON.',
       prompt: `For each account return:
@@ -198,7 +203,14 @@ ACCOUNTS:
 ${rows.map((x, i) => `${i}. ${x.platform === 'ig' ? 'Instagram' : 'YouTube'} @${x.username} | ${x.name} | bio: ${String(x.bio || '').replace(/\s+/g, ' ').slice(0, 260)}${x.hint ? ` | found under: ${x.hint}` : ''}${x.caps ? ` | latest posts: ${x.caps.slice(0, 700)}` : ''}`).join('\n')}
 
 Return ONLY JSON: {"items":[{"i":0,"username":"","kind":"","indian":true,"category":"","sub":"","language":"","city":"","city_in_india":true,"gender":""}]}`,
-    }).catch(async (e) => { if (/quota|billing|no longer available/i.test(e.message)) await setSetting('oi_tag_wait', String(now() + 1800)); throw e; }); // the AI's daily limit: ask again in half an hour, not every 5 minutes
+    };
+    const byClaude = () => claudeAsk({ ...q, model: getSetting('oi_tag_model') || 'claude-haiku-5-5' }).catch(async (e) => { await setSetting('oi_tag_claude_wait', String(now() + 900)); throw e; }); // a limit or no credit left: again in 15 minutes
+    const r = claude ? await byClaude() : await ask(q).catch(async (e) => {
+      if (!/quota|billing|no longer available/i.test(e.message)) throw e;
+      await setSetting('oi_tag_wait', String(now() + 1800)); // the AI's daily limit: ask again in half an hour, not every 5 minutes
+      if (!(claude = await tagClaude().catch(() => false))) throw e;
+      return byClaude();
+    });
     const got = readTags(r.data, rows);
     if (!got.size) {
       // move these to the back of the line and try a smaller group, so one bad answer never blocks the rest
@@ -218,6 +230,7 @@ Return ONLY JSON: {"items":[{"i":0,"username":"","kind":"","indian":true,"catego
       done++;
     }
   }
+  if (claude && !(await tagClaude().catch(() => false))) return { done, finished: true, waiting: true };
   carryOn(ctx, `Sorted ${done}, continuing`);
   return { done, finished: false };
 }
