@@ -104,12 +104,34 @@ async function reach(tag) {
   }
   await run("INSERT INTO jobs (type, status, payload, result, finished_at) VALUES ('oi_measure', 'done', ?, ?, datetime('now'))", [JSON.stringify({ type: 'reach', tag }), JSON.stringify({ log, list: list.map(({ token, ...a }) => a) })]);
 }
+// The normal posts question asked through another of our own accounts (asks.user): does it answer, and how fast does its meter fill. Nothing is changed.
+async function tryOn({ user, n = 60 }, tag) {
+  const t0 = Date.now(), r0 = await (await fetch(`${GRAPH}/me/accounts?${new URLSearchParams({ fields: 'access_token,instagram_business_account{id,username}', limit: '100', access_token: cfg('meta_ig_token') })}`, { signal: AbortSignal.timeout(30000) })).json();
+  const p = (r0.data || []).find((x) => x.instagram_business_account?.username === user), log = [];
+  if (p) {
+    const list = await all("SELECT handle FROM oi_creators WHERE platform = 'ig' AND status = 'ok' ORDER BY synced_at DESC LIMIT ?", [Math.min(200, n)]);
+    let at = 0, stop = false;
+    await Promise.all(Array.from({ length: 6 }, async () => {
+      while (at < list.length && !stop && Date.now() - t0 < 300000) {
+        const c = list[at++], t = Date.now();
+        try {
+          const r = await fetch(`${GRAPH}/${p.instagram_business_account.id}/creator_marketplace_creators?${new URLSearchParams({ username: c.handle, fields: 'id,biography,profile_picture_url,insights.metrics(total_followers),recent_media.limit(18){creation_time,caption,permalink,insights.metrics(views,likes,comments),tagged_brand}', access_token: p.access_token })}`, { signal: AbortSignal.timeout(40000) }), j = await r.json().catch(() => ({})), d = j.data?.[0];
+          const m = Object.values(head(r, 'x-business-use-case-usage') || {}).flat().map((u) => [u.type, u.call_count, u.total_cputime, u.total_time]);
+          log.push([Date.now() - t0, Date.now() - t, r.status, d ? (d.recent_media?.data || d.recent_media || []).length : -1, j.error ? `${j.error.code}: ${String(j.error.message || '').slice(0, 90)}` : 0, m]);
+          if (m.some((x) => Math.max(x[1], x[2], x[3]) >= 50) || [4, 17, 32, 80002, 190, 200].includes(j.error?.code)) stop = true;
+        } catch (e) { log.push([Date.now() - t0, Date.now() - t, 0, -1, e?.name || 'network', []]); }
+      }
+    }));
+  }
+  await run("INSERT INTO jobs (type, status, payload, result, finished_at) VALUES ('oi_measure', 'done', ?, ?, datetime('now'))", [JSON.stringify({ type: 'try', user, tag }), JSON.stringify({ found: !!p, err: r0.error?.code ?? null, log })]);
+}
 export async function measure({ type, ids = [], tag = '', gap = 300, asks }) {
   if (type === 'cut') return cut(ids, tag);
   if (type === 'free') return free(asks, tag);
   if (type === 'compare') return compare(ids, tag);
   if (type === 'accounts') return accounts(tag);
   if (type === 'reach') return reach(tag);
+  if (type === 'try') return tryOn(asks || {}, tag);
   if (type === 'fields') return fields(ids, tag);
   const ig = encodeURIComponent(cfg('meta_cm_ig_id')), probe = () => ask(ig, { fields: 'id' }), log = [], t0 = Date.now();
   if (type !== 'probe' && !ASK[type]) throw new Error('Unknown question.');
