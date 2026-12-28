@@ -77,11 +77,39 @@ async function cut(ids, tag) {
   }
   await run("INSERT INTO jobs (type, status, payload, result, finished_at) VALUES ('oi_measure', 'done', ?, ?, datetime('now'))", [JSON.stringify({ type: 'cut', tag }), JSON.stringify(out)]);
 }
+// Which Instagram accounts the saved tokens can use, their views (28 days, last day) and whether the marketplace answers for them.
+// Only reading; tokens stay in memory and are never saved or shown.
+async function reach(tag) {
+  const t0 = Date.now(), log = [], seen = new Map(), get = async (path, params) => {
+    try { const r = await fetch(`${GRAPH}/${path}?${new URLSearchParams(params)}`, { signal: AbortSignal.timeout(30000) }), j = await r.json().catch(() => ({})); return { r, j, err: j.error ? `${j.error.code}: ${String(j.error.message || '').slice(0, 140)}` : null }; }
+    catch (e) { return { r: { status: 0, headers: new Headers() }, j: {}, err: e?.name || 'network' }; }
+  };
+  for (const k of ['meta_ig_token', 'meta_cm_token']) {
+    let after = '';
+    for (let page = 0, tries = 0; page < 6 && Date.now() - t0 < 200000;) {
+      const x = await get('me/accounts', { fields: 'name,access_token,instagram_business_account{id,username,followers_count}', limit: '50', ...(after ? { after } : {}), access_token: cfg(k) });
+      if (x.err) { log.push({ k, err: x.err }); if (/^4:/.test(x.err) && tries++ < 5) { await wait(30000); continue; } break; }
+      for (const p of x.j.data || []) { const i = p.instagram_business_account; if (!i) { log.push({ k, page: p.name, ig: 0 }); continue; } if (!seen.has(i.id)) seen.set(i.id, { id: i.id, user: i.username, followers: i.followers_count, page: p.name, by: k, token: p.access_token || cfg(k) }); }
+      after = x.j.paging?.next ? x.j.paging?.cursors?.after || '' : ''; page++; if (!after) break;
+    }
+  }
+  const now = Math.floor(Date.now() / 1000), views = async (a, days) => { const x = await get(`${a.id}/insights`, { metric: 'views,reach', period: 'day', metric_type: 'total_value', since: String(now - days * 86400), until: String(now), access_token: a.token }); return x.err ? { err: x.err } : Object.fromEntries((x.j.data || []).map((m) => [m.name, m.total_value?.value ?? null])); };
+  const list = [...seen.values()];
+  for (const a of list) { if (Date.now() - t0 > 290000) break; a.d28 = await views(a, 28); a.d1 = await views(a, 1); }
+  list.sort((a, b) => (b.d28?.views || 0) - (a.d28?.views || 0));
+  for (const a of list.slice(0, 12)) {
+    if (Date.now() - t0 > 340000) break;
+    const x = await get(`${a.id}/creator_marketplace_creators`, { username: 'instagram', fields: 'id,username', access_token: a.token });
+    a.market = { http: x.r.status, err: x.err, n: x.j.data?.length ?? null, meter: Object.values(head(x.r, 'x-business-use-case-usage') || {}).flat().map((u) => [u.type, u.call_count, u.total_cputime, u.total_time]) };
+  }
+  await run("INSERT INTO jobs (type, status, payload, result, finished_at) VALUES ('oi_measure', 'done', ?, ?, datetime('now'))", [JSON.stringify({ type: 'reach', tag }), JSON.stringify({ log, list: list.map(({ token, ...a }) => a) })]);
+}
 export async function measure({ type, ids = [], tag = '', gap = 300, asks }) {
   if (type === 'cut') return cut(ids, tag);
   if (type === 'free') return free(asks, tag);
   if (type === 'compare') return compare(ids, tag);
   if (type === 'accounts') return accounts(tag);
+  if (type === 'reach') return reach(tag);
   if (type === 'fields') return fields(ids, tag);
   const ig = encodeURIComponent(cfg('meta_cm_ig_id')), probe = () => ask(ig, { fields: 'id' }), log = [], t0 = Date.now();
   if (type !== 'probe' && !ASK[type]) throw new Error('Unknown question.');
