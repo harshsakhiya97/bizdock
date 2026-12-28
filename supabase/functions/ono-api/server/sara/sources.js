@@ -622,6 +622,11 @@ export async function ytChannelsById(ids) {
   }
   return out;
 }
+// The channel with exactly this @name (1 unit), or null
+export async function ytByHandle(name) {
+  const c = (await yt(`channels?part=snippet,statistics&forHandle=${encodeURIComponent('@' + name)}`)).items?.[0];
+  return c ? { channel_id: c.id, handle: c.snippet?.customUrl || '', title: c.snippet?.title || '', description: String(c.snippet?.description || '').slice(0, 700), country: c.snippet?.country || '', thumb: c.snippet?.thumbnails?.medium?.url || c.snippet?.thumbnails?.default?.url || '', subscribers: c.statistics?.hiddenSubscriberCount ? 0 : int(c.statistics?.subscriberCount), videos: int(c.statistics?.videoCount) } : null;
+}
 export async function ytSearchChannels(q, max = 25) {
   const d = await yt(`search?part=snippet&type=channel&regionCode=IN&maxResults=${Math.min(50, max)}&q=${encodeURIComponent(q)}`, 100);
   // YouTube refuses the whole list when one id is malformed or repeated: keep only real channel ids, once each

@@ -155,6 +155,30 @@ export async function jobFind({ payload, progress }) {
   return r;
 }
 
+// YouTube channels of the Instagram creators we already have: the same @name on YouTube, biggest first. 1 unit a name, a search costs 100.
+// The channel is sorted and read like any other, so a namesake does no harm. Each name is asked once (oi_yt_same).
+export async function jobYtSame({ progress }) {
+  await ensure();
+  if (!ytOn()) return { asked: 0 };
+  const rows = await all(`SELECT c.handle, c.category FROM oi_creators c WHERE c.platform='ig' AND c.status='ok' AND c.followers>=? AND NOT EXISTS (SELECT 1 FROM oi_yt_same s WHERE s.handle=c.handle) ORDER BY c.followers DESC NULLS LAST LIMIT ${Math.max(1, Math.round(num('oi_yt_same_batch', 60)))}`, [num('oi_yt_same_min', 20000)]);
+  progress(`Looking up ${rows.length} Instagram creators on YouTube`);
+  let asked = 0, found = 0, added = 0, error = null;
+  for (let i = 0; i < rows.length && !error; i += 6) await Promise.all(rows.slice(i, i + 6).map(async (r) => {
+    let c;
+    try { c = await src.ytByHandle(r.handle); } catch (e) { error = e.message; return; }
+    asked++;
+    if (c) {
+      found++;
+      const known = await get("SELECT 1 AS x FROM oi_creators WHERE platform='yt' AND handle=?", [c.channel_id]);
+      if (!known && c.videos > 0 && (!c.country || c.country === 'IN') && (await addCreator(fromYt(c), 'youtube', r.category || ''))) added++;
+    }
+    await run('INSERT INTO oi_yt_same (handle, at, channel) VALUES (?,?,?) ON CONFLICT (handle) DO NOTHING', [r.handle, now(), c?.channel_id || null]);
+  }));
+  if (error) await setSetting('oi_yt_error', `${istDay()} ${error}`);
+  if (added) await enqueue('oi_tag', { dedupeKey: 'oi_tag', priority: 7 });
+  return { asked, found, added, error };
+}
+
 /* ---------- AI tags: creator or not, category, language, city ---------- */
 const TAG_SCHEMA = S.obj({ items: S.arr(S.obj({ i: S.int, username: S.str, kind: S.enum(['creator', 'brand', 'media', 'other']), indian: { type: 'BOOLEAN' }, category: S.str, sub: S.str, language: S.str, city: S.str, city_in_india: { type: 'BOOLEAN' }, gender: S.str })) });
 // The AI sometimes sends a bare list, another name for the list, or no numbers: accept all of these.
@@ -679,6 +703,7 @@ export async function jobScore() {
 }
 
 registerJob('oi_find', jobFind, { label: 'OnO: find creators', limit: 1 });
+registerJob('oi_yt_same', jobYtSame, { label: 'OnO: Instagram creators on YouTube', limit: 1 });
 registerJob('oi_tag', jobTag, { label: 'OnO: sort creators', limit: 1 });
 registerJob('oi_ig', jobSyncIg, { label: 'OnO: read Instagram', limit: 1 });
 registerJob('oi_apify', jobApifyIg, { label: 'OnO: read Instagram with Apify (paid)', limit: 1 });
@@ -824,7 +849,8 @@ export async function oiTick(force = false) {
   if (!hold && waiting < num('oi_max_waiting', 4000) && src.creatorApiReady() && !limited() && !(fill && left >= 300) && next('ig') && (await every('find_ig', 600))) await job('oi_find', { platform: 'ig', ...next('ig') }, 'oi_find_ig');
   // a search costs 100 of YouTube's 10,000 units a day: 12 a day, or as many as oi_yt_searches says, and none after oi_yt_find_units
   const today = `oi_yt_day_${istDay()}`;
-  if (ytOn() && !(postsFirst() && ytNew) && next('yt') && num(today, 0) < num('oi_yt_searches', 12) && (await ytUsed()) < num('oi_yt_find_units', 7500) && (await every('find_yt', num('oi_yt_find_every', 1800)))) { await setSetting(today, String(num(today, 0) + 1)); await job('oi_find', { platform: 'yt', ...next('yt') }, 'oi_find_yt'); await run("DELETE FROM settings WHERE key LIKE 'oi_yt_day_%' AND key < ?", [`oi_yt_day_${istDay(Date.now() - 3 * 864e5)}`]); }
+  if (ytOn() && next('yt') && num(today, 0) < num('oi_yt_searches', 12) && (await ytUsed()) < num('oi_yt_find_units', 7500) && (await every('find_yt', num('oi_yt_find_every', 1800)))) { await setSetting(today, String(num(today, 0) + 1)); await job('oi_find', { platform: 'yt', ...next('yt') }, 'oi_find_yt'); await run("DELETE FROM settings WHERE key LIKE 'oi_yt_day_%' AND key < ?", [`oi_yt_day_${istDay(Date.now() - 3 * 864e5)}`]); }
+  if (ytOn() && num('oi_yt_same_batch', 0) > 0 && (await ytUsed()) < num('oi_yt_find_units', 7500) && (await every('yt_same', 580))) await job('oi_yt_same');
   await listenTick().catch((e) => console.error('listen tick', e.message)); // watchlists, campaigns and reports (onoin-listen.js)
 }
 
