@@ -92,7 +92,7 @@ async function call(body, timeoutMs) {
     res = await fetch(`${BASE}/v1/messages`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'x-api-key': claudeKey(), 'anthropic-version': '2023-06-01' },
-      body: JSON.stringify(body),
+      body: JSON.stringify(body, (_k, v) => (typeof v === 'string' ? v.toWellFormed() : v)), // an emoji cut in half is refused as broken JSON
       signal: AbortSignal.timeout(timeoutMs),
     });
   } catch (e) {
