@@ -458,6 +458,27 @@ async function advance(admin: SupabaseClient, run: Run) {
         note(n, 'failed', (e as Error).message)
         return save({ status: 'failed', node_id: at, error: (e as Error).message })
       }
+    } else if (n.type === 'crm_report') {
+      // Get CRM report: yesterday (India time) and the 15 days ending on it — leads, follow-ups, calls, meetings, closings, ads action plan
+      try {
+        const day = new Date(Date.now() + 5.5 * 3600e3 - 86400e3).toISOString().slice(0, 10)
+        const { data, error } = await admin.rpc('crm_daily_reports', { p_tenant: run.tenant_id, p_day: day })
+        if (error || !data) throw new Error(error?.message ?? 'The CRM report couldn’t be made.')
+        const o = data as Record<'daily' | 'days15' | 'action', Record<string, string>>
+        const keys: [string, 'daily' | 'days15' | 'action', string][] = [
+          ['crm_day', 'daily', '1'], ['crm_new_leads', 'daily', '2'], ['crm_followups', 'daily', '3'], ['crm_calls', 'daily', '4'], ['crm_meetings', 'daily', '5'], ['crm_categories', 'daily', '6'],
+          ['crm15_range', 'days15', '1'], ['crm15_leads', 'days15', '2'], ['crm15_categories', 'days15', '3'], ['crm15_meetings', 'days15', '4'], ['crm15_closings', 'days15', '5'], ['crm15_calls', 'days15', '6'],
+          ['plan_range', 'action', '1'], ['plan_stop', 'action', '2'], ['plan_working', 'action', '3'], ['plan_fb_google', 'action', '4'],
+        ]
+        const got: Record<string, string> = {}
+        for (const [k, g, i] of keys) got[k] = String(o[g]?.[i] ?? '-')
+        state.vars = { ...(state.vars ?? {}), ...got }
+        Object.assign(ctx.vars, got)
+        note(n, 'ok', `${got.crm_day}: ${got.crm_new_leads} new leads · ${got.crm_calls}`)
+      } catch (e) {
+        note(n, 'failed', (e as Error).message)
+        return save({ status: 'failed', node_id: at, error: (e as Error).message })
+      }
     } else if (n.type === 'lead_lookup') {
       // Get lead details: the newest lead of this workflow's sub-business with that phone / email; from here on the run is that lead's
       try {
