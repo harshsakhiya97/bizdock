@@ -119,6 +119,8 @@ const REGION = ['Lucknow', 'Jaipur', 'Indore', 'Patna', 'Nagpur', 'Surat', 'Kanp
   .map((c) => ({ cat: '', term: c })).concat(['marathi', 'gujarati', 'tamil', 'telugu', 'kannada', 'malayalam', 'bengali', 'punjabi', 'bhojpuri', 'odia', 'assamese', 'haryanvi', 'rajasthani'].map((l) => ({ cat: '', term: `${l} creator` })));
 const FIND_BASE = (() => { const g = Object.keys(CATEGORIES).map((cat) => [...TERMS.filter((t) => t.cat === cat), ...(HI[cat] ? [{ cat, term: HI[cat] }] : [])]); return Array.from({ length: 8 }, (_, i) => g.map((x) => x[i]).filter(Boolean)).flat(); })();
 const FIND_LIST = FIND_BASE.flatMap((t, i) => (REGION[i] ? [REGION[i], t] : [t]));
+// YouTube goes on after the list above: every category in every big language, language by language (Shyam, 28 Dec: keep finding new channels)
+const YT_MORE = ['hindi', 'tamil', 'telugu', 'marathi', 'bengali', 'malayalam', 'kannada', 'gujarati', 'punjabi'].flatMap((l) => Object.keys(CATEGORIES).map((cat) => ({ cat, term: `${cat.toLowerCase()} ${l}` }))).filter((t) => !FIND_LIST.some((x) => x.term === t.term));
 const RANGES = [[10000, 50000], [50000, 100000], [100000, 250000], [250000, 1000000], [1000000, 0]]; // Meta accepts only these steps
 
 async function findIg({ term, cat }) {
@@ -467,13 +469,17 @@ export async function jobSyncCm(ctx) {
   if (!stop && (asked < rows.length || rows.length >= num('oi_cm_batch', 200))) carryOn(ctx, `${n} read, continuing`);
   return { synced: n, asked, notInMarketplace: none, limited: !!stop && LIMIT.test(stop), error: stop && !LIMIT.test(stop) ? stop : null };
 }
+async function ytUsed() {
+  const day = Math.floor((now() - 8 * 3600) / DAY) * DAY + 8 * 3600;
+  return Number((await get("SELECT COALESCE(SUM(units),0) AS u FROM sara_api_usage WHERE provider='youtube' AND created_at >= to_char(to_timestamp(?) AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')", [day]))?.u || 0);
+}
 export async function jobSyncYt({ progress }) {
   await ensure();
   if (!ytOn()) return { synced: 0 };
   const rows = await due('yt', num('oi_yt_batch', 20)); // about 2.5 quota units a channel; the whole platform has 10,000 a day
   if (!rows.length) return { synced: 0 };
   // keep some of the day's 10,000 units for Listening (the day starts at midnight Pacific time)
-  const day = Math.floor((now() - 8 * 3600) / DAY) * DAY + 8 * 3600, used = Number((await get("SELECT COALESCE(SUM(units),0) AS u FROM sara_api_usage WHERE provider='youtube' AND created_at >= to_char(to_timestamp(?) AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')", [day]))?.u || 0);
+  const used = await ytUsed();
   if (used >= num('oi_yt_day_units', 8800)) return { synced: 0, units: used, waiting: true };
   progress(`Reading ${rows.length} YouTube channels`);
   const info = new Map((await src.ytChannelsById(rows.map((r) => r.handle))).map((c) => [c.channel_id, c]));
@@ -795,15 +801,16 @@ export async function oiTick(force = false) {
   if (src.creatorApiReady() && !limited() && audienceOn() && !(postsFirst() && (await anyFast())) && !(fill && left > 0) && (await every('aud', paced() ? 280 : 600))) await job('oi_audience');
   if (getSetting('oi_dirty') === '1' && (await every('score', 3600))) await job('oi_score'); // reads every creator with their posts: once an hour is enough
   if ((await get("SELECT 1 AS x FROM oi_creators WHERE gender_by='none' AND status='ok' LIMIT 1")) && (await every('gender', 1200))) await job('oi_gender');
-  const waiting = (await get("SELECT COUNT(*) AS n FROM oi_creators WHERE platform='ig' AND status='new'")).n;
+  // Names that wait for the fast reader. The slow reader's line does not count: it takes months and stopped the search for good.
+  const BELOW = num('oi_find_below', 2000), waiting = (await get(`SELECT COUNT(*) AS n FROM (SELECT 1 FROM oi_creators WHERE platform='ig' AND status='new' AND cm_at=0 LIMIT ${Math.max(1, Math.round(BELOW))}) x`)).n;
   // next search term that was not searched in the last 30 days
   const seen = new Set((await all('SELECT key FROM oi_finds WHERE at > ?', [now() - 30 * DAY])).map((r) => r.key));
-  const next = (p) => FIND_LIST.find((t) => !seen.has(`${p}|${t.cat}|${t.term}`));
-  const hold = postsFirst() && waiting > 0; // no new names while creators still wait for their first reading
+  const next = (p) => (p === 'yt' ? [...FIND_LIST, ...YT_MORE] : FIND_LIST).find((t) => !seen.has(`${p}|${t.cat}|${t.term}`));
+  const hold = postsFirst() && waiting >= BELOW; // no new names while many creators still wait for their first reading (oi_find_below, 1 = only when nobody waits)
   if (!hold && waiting < num('oi_max_waiting', 4000) && src.creatorApiReady() && !limited() && !(fill && left >= 300) && next('ig') && (await every('find_ig', 600))) await job('oi_find', { platform: 'ig', ...next('ig') }, 'oi_find_ig');
-  // YouTube gives 100 searches a day for the whole platform: use at most 12
+  // a search costs 100 of YouTube's 10,000 units a day: 12 a day, or as many as oi_yt_searches says, and none after oi_yt_find_units
   const today = `oi_yt_day_${istDay()}`;
-  if (ytOn() && !(postsFirst() && ytNew) && next('yt') && num(today, 0) < num('oi_yt_searches', 12) && (await every('find_yt', 1800))) { await setSetting(today, String(num(today, 0) + 1)); await job('oi_find', { platform: 'yt', ...next('yt') }, 'oi_find_yt'); await run("DELETE FROM settings WHERE key LIKE 'oi_yt_day_%' AND key < ?", [`oi_yt_day_${istDay(Date.now() - 3 * 864e5)}`]); }
+  if (ytOn() && !(postsFirst() && ytNew) && next('yt') && num(today, 0) < num('oi_yt_searches', 12) && (await ytUsed()) < num('oi_yt_find_units', 7500) && (await every('find_yt', num('oi_yt_find_every', 1800)))) { await setSetting(today, String(num(today, 0) + 1)); await job('oi_find', { platform: 'yt', ...next('yt') }, 'oi_find_yt'); await run("DELETE FROM settings WHERE key LIKE 'oi_yt_day_%' AND key < ?", [`oi_yt_day_${istDay(Date.now() - 3 * 864e5)}`]); }
   await listenTick().catch((e) => console.error('listen tick', e.message)); // watchlists, campaigns and reports (onoin-listen.js)
 }
 
