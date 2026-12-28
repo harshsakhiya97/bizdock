@@ -1,6 +1,6 @@
 // Measuring only (26 Dec 2026): what one question to Meta's Creator Marketplace costs. Asks the same questions as the live reader,
 // one at a time, and keeps Meta's usage headers of every answer in ono.jobs (type oi_measure). Nothing of the creators is changed.
-import { all, run } from './db.js';
+import { all, run, getSetting, setSetting } from './db.js';
 import { cfg } from './sara/config.js';
 import { metaCreatorDetail, metaCreatorMedia } from './sara/sources.js';
 import { audienceFrom, postNumbers } from './onoin.js';
@@ -125,12 +125,34 @@ async function tryOn({ user, n = 60 }, tag) {
   }
   await run("INSERT INTO jobs (type, status, payload, result, finished_at) VALUES ('oi_measure', 'done', ?, ?, datetime('now'))", [JSON.stringify({ type: 'try', user, tag }), JSON.stringify({ found: !!p, err: r0.error?.code ?? null, log })]);
 }
+// The marketplace reader moves to another of our own accounts (asks.user); the account before it stays saved in *_prev.
+// Way back: asks.back = 1. Tokens go from Meta straight into the settings, never into an answer or a log.
+async function shift({ user, back }, tag) {
+  const from = { id: getSetting('meta_cm_ig_id'), token: getSetting('meta_cm_token') }, out = { from: from.id }; let to = null;
+  if (back) to = { id: getSetting('meta_cm_ig_id_prev'), token: getSetting('meta_cm_token_prev') };
+  else for (let i = 0; i < 9 && !to; i++) {
+    const j = await (await fetch(`${GRAPH}/me/accounts?${new URLSearchParams({ fields: 'access_token,instagram_business_account{id,username}', limit: '100', access_token: cfg('meta_ig_token') })}`, { signal: AbortSignal.timeout(30000) })).json().catch(() => ({}));
+    const p = (j.data || []).find((x) => x.instagram_business_account?.username === user);
+    if (p?.access_token) to = { id: p.instagram_business_account.id, token: p.access_token }; else { out.err = j.error?.code ?? 'not found'; if (out.err !== 4) break; await wait(30000); }
+  }
+  if (to?.id && to?.token && to.id !== from.id) {
+    const d = await (await fetch(`${GRAPH}/debug_token?${new URLSearchParams({ input_token: to.token, access_token: to.token })}`, { signal: AbortSignal.timeout(30000) })).json().catch(() => ({}));
+    out.token = { valid: d.data?.is_valid ?? null, type: d.data?.type ?? null, expires: d.data?.expires_at ?? null, data: d.data?.data_access_expires_at ?? null, scopes: d.data?.scopes ?? null };
+    if (d.data?.is_valid !== false) {
+      await setSetting('meta_cm_token_prev', from.token); await setSetting('meta_cm_ig_id_prev', from.id);
+      await setSetting('meta_cm_token', to.token); await setSetting('meta_cm_ig_id', to.id); await setSetting('oi_meta_use', '');
+      out.to = to.id; delete out.err;
+    }
+  }
+  await run("INSERT INTO jobs (type, status, payload, result, finished_at) VALUES ('oi_measure', 'done', ?, ?, datetime('now'))", [JSON.stringify({ type: 'shift', user, tag }), JSON.stringify(out)]);
+}
 export async function measure({ type, ids = [], tag = '', gap = 300, asks }) {
   if (type === 'cut') return cut(ids, tag);
   if (type === 'free') return free(asks, tag);
   if (type === 'compare') return compare(ids, tag);
   if (type === 'accounts') return accounts(tag);
   if (type === 'reach') return reach(tag);
+  if (type === 'shift') return shift(asks || {}, tag);
   if (type === 'try') return tryOn(asks || {}, tag);
   if (type === 'fields') return fields(ids, tag);
   const ig = encodeURIComponent(cfg('meta_cm_ig_id')), probe = () => ask(ig, { fields: 'id' }), log = [], t0 = Date.now();
