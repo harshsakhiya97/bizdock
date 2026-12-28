@@ -96,7 +96,7 @@ begin
     from public.google_insights i join public.google_campaigns c on c.campaign_id = i.campaign_id and c.tenant_id = i.tenant_id and c.account_id = i.account_id
    where i.tenant_id = p_tenant and i.level = 'campaign' and i.day between f0 and p_day group by c.name;
   update _ru u set leads = (select count(*) from _rl x where (u.kind = 'FB' and x.adset = u.name) or (u.kind = 'Google' and x.campaign = u.name and x.src = 'Google')),
-                   closings = (select count(*) from _rl x where x.closed and ((u.kind = 'FB' and x.adset = u.name) or (u.kind = 'Google' and x.campaign = u.name and x.src = 'Google')));
+                   closings = (select count(*) from _rl x where x.closed and ((u.kind = 'FB' and x.adset = u.name) or (u.kind = 'Google' and x.campaign = u.name and x.src = 'Google'))) where true;
   select string_agg(kind || ' “' || name || '”: ₹' || to_char(spend, 'FM99,99,990') || ', ' || leads || ' leads, 0 closings', ' · ' order by spend desc) into v2
     from _ru where spend >= 10000 and closings = 0;
   v2 := coalesce('Stop these: ' || v2 || ' — high spend, no closing.', 'Nothing to stop: no ad set / campaign spent ₹10,000+ in 15 days without a closing.');
