@@ -170,6 +170,7 @@ export function readTags(data, rows) {
 }
 // Sorting with Claude while Gemini's free daily limit is used up (Shyam, 28 Dec): the cheapest model. It stops oi_tag_keep US$ before the
 // month's limit on the Claude card, so reports and fact checks can still be written. Off: oi_tag_claude = 0.
+// Only new names (tag_level 0): on creators that are already live it was too strict (28 Dec: 13% called brand or media, Gemini 2 to 6%), so their second look waits for Gemini.
 const tagClaude = async () => getSetting('oi_tag_claude') === '1' && claudeReady() && num('oi_tag_claude_wait', 0) < now() && (await claudeSpent()) < claudeLimit() - num('oi_tag_keep', 5);
 export async function jobTag(ctx) {
   await ensure();
@@ -180,14 +181,14 @@ export async function jobTag(ctx) {
   for (let first = true; first || Date.now() - t0 < BUDGET(); first = false) { // always at least one batch, whatever the time limit
     // level 1 = from the bio; level 2 = again once we have real captions (better language and category)
     // 240 at a time from the database (sorting the whole list for every 25 was heavy), then 25 with bio or captions, or 60 bare names a question
-    if (!queue.length) queue = await all(`SELECT id, platform, username, name, bio, hint, caps, tag_level FROM oi_creators WHERE status IN ('new','ok') AND (tag_level=0 OR (tag_level=1 AND caps IS NOT NULL))${shown()} ORDER BY tag_level, tries, ${bySize() ? 'followers DESC NULLS LAST' : TURN} LIMIT 240`);
+    if (!queue.length) queue = await all(`SELECT id, platform, username, name, bio, hint, caps, tag_level FROM oi_creators WHERE status IN ('new','ok') AND ${claude ? 'tag_level=0' : '(tag_level=0 OR (tag_level=1 AND caps IS NOT NULL))'}${shown()} ORDER BY tag_level, tries, ${bySize() ? 'followers DESC NULLS LAST' : TURN} LIMIT 240`);
     if (!queue.length) return { done, finished: true };
     const bare = queue.slice(0, 60).every((x) => !x.caps && !String(x.bio || '').trim()), rows = queue.splice(0, size || (bare ? 60 : 25));
     ctx.progress(`Tagged ${done}`);
     const q = {
       task: 'oi_tag', tier: 'fast', temperature: 0, timeoutMs: 80000, schema: TAG_SCHEMA,
       system: 'You sort social media accounts for an Indian influencer agency. Use only the given name, handle, bio and post captions. If something is not clear, return an empty string: never guess a city from a surname or language. Return ONLY JSON.',
-      prompt: `For each account return:
+      prompt: `${claude ? 'When you are not sure whether an account is a creator, answer "creator". When it is not clear whether it is Indian, answer true.\n' : ''}For each account return:
 - "i": its number
 - "username": its handle without @
 - "kind": "creator" = one real person or a small team known by their own face or voice; "brand" = company, shop, app, institute; "media" = news, meme, quotes, clips, fan or aggregator page; "other"
@@ -208,7 +209,7 @@ Return ONLY JSON: {"items":[{"i":0,"username":"","kind":"","indian":true,"catego
     const r = claude ? await byClaude() : await ask(q).catch(async (e) => {
       if (!/quota|billing|no longer available/i.test(e.message)) throw e;
       await setSetting('oi_tag_wait', String(now() + 1800)); // the AI's daily limit: ask again in half an hour, not every 5 minutes
-      if (!(claude = await tagClaude().catch(() => false))) throw e;
+      if (rows.some((x) => x.tag_level) || !(claude = await tagClaude().catch(() => false))) throw e;
       return byClaude();
     });
     const got = readTags(r.data, rows);
