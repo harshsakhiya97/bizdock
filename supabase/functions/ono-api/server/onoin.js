@@ -251,10 +251,14 @@ export async function jobTag(ctx) {
   for (let first = true; first || Date.now() - t0 < BUDGET(); first = false) { // always at least one batch, whatever the time limit
     // level 1 = from the bio; level 2 = again once we have real captions (better language and category)
     // 240 at a time from the database (sorting the whole list for every 25 was heavy), then 25 with bio or captions, or 60 bare names a question
-    if (!queue.length) queue = await all(`SELECT id, platform, username, name, bio, hint, caps, tag_level FROM oi_creators WHERE status IN ('new','ok') AND ${claude ? 'tag_level=0' : '(tag_level=0 OR (tag_level=1 AND caps IS NOT NULL))'}${shown()} ORDER BY tag_level, tries, ${bySize() ? 'followers DESC NULLS LAST' : TURN} LIMIT 240`);
+    if (!queue.length) queue = await all(`SELECT id, platform, username, name, bio, hint, caps, tag_level FROM oi_creators WHERE status IN ('new','ok') AND ${claude ? 'tag_level=0' : '(tag_level=0 OR (tag_level=1 AND caps IS NOT NULL))'}${shown()} ORDER BY ${claude ? "(platform='yt') DESC, " : ''}tag_level, tries, ${bySize() ? 'followers DESC NULLS LAST' : TURN} LIMIT ${claude ? 600 : 240}`);
     if (!queue.length) return { done, finished: true };
-    const bare = queue.slice(0, 60).every((x) => !x.caps && !String(x.bio || '').trim()), rows = queue.splice(0, size || (bare ? 60 : 25));
+    const bare = queue.slice(0, 60).every((x) => !x.caps && !String(x.bio || '').trim()), per = size || (bare ? 60 : 25), groups = [queue.splice(0, per)];
+    // Claude sorts several groups at the same time (Shyam, 28 Dec: speed first); Gemini's free limit allows one after the other
+    if (claude && !size) while (queue.length && groups.length < num('oi_tag_parallel', 5)) groups.push(queue.splice(0, per));
     ctx.progress(`Tagged ${done}`);
+    let again = false;
+    const one = async (rows) => {
     const q = {
       task: 'oi_tag', tier: 'fast', temperature: 0, timeoutMs: 80000, schema: TAG_SCHEMA,
       system: 'You sort social media accounts for an Indian influencer agency. Use only the given name, handle, bio and post captions. If something is not clear, return an empty string: never guess a city from a surname or language. Return ONLY JSON.',
@@ -275,7 +279,7 @@ ${rows.map((x, i) => `${i}. ${x.platform === 'ig' ? 'Instagram' : 'YouTube'} @${
 
 Return ONLY JSON: {"items":[{"i":0,"username":"","kind":"","indian":true,"category":"","sub":"","language":"","city":"","city_in_india":true,"gender":""}]}`,
     };
-    const byClaude = () => claudeAsk({ ...q, model: getSetting('oi_tag_model') || 'claude-haiku-5-5' }).catch(async (e) => { await setSetting('oi_tag_claude_wait', String(now() + 900)); throw e; }); // a limit or no credit left: again in 15 minutes
+    const byClaude = () => claudeAsk({ ...q, model: getSetting('oi_tag_model') || 'claude-haiku-5-5' }).catch(async (e) => { await setSetting('oi_tag_claude_wait', String(now() + (/credit|billing/i.test(e.message) ? 1800 : 60))); throw e; }); // no credit left: half an hour; a limit for the minute: one minute
     const r = claude ? await byClaude() : await ask(q).catch(async (e) => {
       if (!/quota|billing|no longer available/i.test(e.message)) throw e;
       await setSetting('oi_tag_wait', String(now() + 1800)); // the AI's daily limit: ask again in half an hour, not every 5 minutes
@@ -286,7 +290,7 @@ Return ONLY JSON: {"items":[{"i":0,"username":"","kind":"","indian":true,"catego
     if (!got.size) {
       // move these to the back of the line and try a smaller group, so one bad answer never blocks the rest
       await run(`UPDATE oi_creators SET tries=tries+1 WHERE id IN (${rows.map(() => '?').join(',')})`, rows.map((x) => x.id));
-      if (size !== 6) { size = 6; queue = []; if (Date.now() - t0 < BUDGET()) continue; }
+      if (size !== 6) { size = 6; queue = []; if (Date.now() - t0 < BUDGET()) { again = true; return; } }
       throw new JobError(`AI answer had no usable tags: ${JSON.stringify(r.data).slice(0, 160)}`, { retry: true });
     }
     for (let i = 0; i < rows.length; i++) {
@@ -300,6 +304,10 @@ Return ONLY JSON: {"items":[{"i":0,"username":"","kind":"","indian":true,"catego
         [clip(x.kind, 20), x.indian === false ? 0 : 1, cat, cat && CATEGORIES[cat].includes(x.sub) ? x.sub : null, LANGUAGES.includes(x.language) ? x.language : null, city, cityTier(city), keep ? 1 : 0, row.caps ? 2 : 1, now(), ...Array(3).fill(x.kind === 'creator' ? ({ female: 'f', male: 'm' })[String(x.gender || '').toLowerCase()] || '' : ''), row.id]);
       done++;
     }
+    };
+    const ends = await Promise.allSettled(groups.map(one)), bad = ends.find((x) => x.status === 'rejected');
+    if (bad) throw bad.reason;
+    if (again) continue;
   }
   if (claude && !(await tagClaude().catch(() => false))) return { done, finished: true, waiting: true };
   carryOn(ctx, `Sorted ${done}, continuing`);
