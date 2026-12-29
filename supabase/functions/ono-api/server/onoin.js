@@ -106,7 +106,8 @@ const anyPending = async () => !!(await get(`SELECT 1 AS x FROM oi_creators WHER
 const pause = async (key, msg) => (LIMIT.test(msg) ? setSetting('oi_limit_until', String(now() + Math.max(900, Math.min(3600, (src.cmUsage().back || 0) * 60)))) : setSetting(key, String(now() + (/code (10|190|200)\)/.test(msg) ? 6 : 1) * 3600)));
 // Until this many creators are live, Meta's hourly limit goes to reading new creators. Audience details come after that.
 const TARGET = () => num('oi_target', 600);
-const unread = async () => (await get("SELECT COUNT(*) AS n FROM oi_creators WHERE platform='ig' AND status IN ('new','ok') AND category IS NOT NULL AND synced_at=0 AND cm_at < ?", [now() - IG_DAYS() * DAY])).n;
+// asked every few minutes and only compared with 300: stop counting there (the whole line of 90,000 took 2 seconds and 130 MB of reading each time)
+const unread = async () => (await get("SELECT COUNT(*) AS n FROM (SELECT 1 FROM oi_creators WHERE platform='ig' AND status IN ('new','ok') AND category IS NOT NULL AND synced_at=0 AND cm_at < ? LIMIT 301) x", [now() - IG_DAYS() * DAY])).n;
 const filling = async () => (await get(`SELECT COUNT(*) AS n FROM (SELECT 1 FROM oi_creators WHERE ${liveSql()} LIMIT ${Math.max(1, Math.round(TARGET()))}) x`)).n < TARGET();
 const carryOn = (ctx, text) => { if ((ctx.payload?._yields || 0) < 60) throw new JobYield(text, { afterSec: 0 }); };
 
