@@ -491,6 +491,8 @@ async function bulkCheck(max) {
 }
 // The same reader, evenly paced: every 5 minutes a number of creators (`oi_cm_rate`) spread over about 2 minutes. The number grows while
 // Instagram's CPU for our account is under 88%, stays at 88 to 90%, shrinks above, and everything stops at 93%.
+// The app's own hourly marketplace meter: a round ends a little early, before Meta refuses (a refusal costs 15 minutes and a slow start)
+const marketFull = () => (src.cmUsage().market?.calls || 0) >= num('oi_market_hard', 92);
 async function syncCmPaced({ progress }) {
   const HARD = num('oi_cpu_hard', 93), SPAN = num('oi_cm_span', 120) * 1000, SIDE = 3, t0 = Date.now();
   const first = postsFirst() && (await anyPending());
@@ -504,6 +506,7 @@ async function syncCmPaced({ progress }) {
     : await all(`SELECT id, handle, username, followers, brands, category FROM oi_creators WHERE platform='ig' AND status IN ('new','ok') AND category IS NOT NULL AND synced_at < ? AND cm_at < ? ORDER BY ${bySize() ? '(synced_at=0) DESC, followers DESC NULLS LAST' : SYNC_ORDER} LIMIT ${rate}`, [now() - IG_DAYS() * DAY, now() - IG_DAYS() * DAY]);
   if (!rows.length) return { synced: 0, asked: 0, bulk, note: first ? 'the rest of the pending ones are read by the slow reader' : 'nothing to read' };
   let n = 0, none = 0, few = 0, asked = 0, stop = '', kind = '';
+  let eased = false;
   const start = src.cmUsage().pct, chunks = 1 + Math.ceil((rows.length - 1) / SIDE);
   for (let i = 0, k = 1; i < rows.length && !stop; i = asked, k++) {
     asked = i ? Math.min(rows.length, i + SIDE) : 1; // one question first: its answer shows how full the account is
@@ -517,6 +520,7 @@ async function syncCmPaced({ progress }) {
       n++;
     }));
     if (!stop && src.cmUsage().pct >= HARD) { stop = `Instagram CPU at ${src.cmUsage().pct}%`; kind = 'full'; }
+    if (!stop && marketFull()) { eased = true; break; }
     if (!stop && Date.now() - t0 > SPAN + 60e3) break;
     const rest = (SPAN * k) / chunks - (Date.now() - t0);
     if (!stop && asked < rows.length && rest > 0) await new Promise((x) => setTimeout(x, rest));
@@ -526,7 +530,7 @@ async function syncCmPaced({ progress }) {
   await setSetting('oi_cm_rate', String(rate));
   if (n) await setSetting('oi_dirty', '1');
   await setSetting('oi_cm_error', kind === 'error' ? `${istDay()} ${stop}` : '');
-  return { synced: n, asked, notInMarketplace: none, few, ...(bulk ? { bulk } : {}), cpu, next: rate, limited: kind === 'limit' || kind === 'full', stop: kind || null, error: kind === 'error' ? stop : null, ...(kind === 'limit' ? { meta: stop } : {}) };
+  return { synced: n, asked, notInMarketplace: none, few, ...(bulk ? { bulk } : {}), cpu, market: src.cmUsage().market?.calls ?? null, ...(eased ? { eased } : {}), next: rate, limited: kind === 'limit' || kind === 'full', stop: kind || null, error: kind === 'error' ? stop : null, ...(kind === 'limit' ? { meta: stop } : {}) };
 }
 export async function jobSyncCm(ctx) {
   const { progress } = ctx, t0 = Date.now(), SIDE = num('oi_cm_parallel', 12);
@@ -619,6 +623,7 @@ async function audiencePaced({ progress }) {
   let rows = await all(`${cols} WHERE platform='ig' AND status='ok' AND audience_at=0 ${size} ${rate}`);
   if (!rows.length) rows = await all(`${cols} WHERE platform='ig' AND status='ok' AND audience_at < ? ${size} ${rate}`, [now() - AUD_DAYS() * DAY]);
   if (!rows.length) return { read: 0, asked: 0, note: 'nothing to read' };
+  let eased = false;
   const start = src.cmUsage().pct, chunks = 1 + Math.ceil((rows.length - 1) / SIDE);
   let n = 0, none = 0, asked = 0, stop = '', kind = '';
   const aud = new Map();
@@ -632,6 +637,7 @@ async function audiencePaced({ progress }) {
       if (await saveAudience(row, d)) n++; else none++;
     }));
     if (!stop && src.cmUsage().pct >= HARD) { stop = `Instagram CPU at ${src.cmUsage().pct}%`; kind = 'full'; }
+    if (!stop && marketFull()) { eased = true; break; }
     if (!stop && Date.now() - t0 > SPAN + 60e3) break;
     const rest = (SPAN * k) / chunks - (Date.now() - t0);
     if (!stop && asked < rows.length && rest > 0) await new Promise((x) => setTimeout(x, rest));
@@ -640,7 +646,7 @@ async function audiencePaced({ progress }) {
   await setSetting('oi_aud_rate', String(rate));
   await setSetting('oi_aud_error', kind === 'error' ? `${istDay()} ${stop}` : '');
   if (n) await setSetting('oi_dirty', '1');
-  return { read: n, asked, none, cpu: src.cmUsage().pct, next: rate, limited: kind === 'limit' || kind === 'full', stop: kind || null, error: kind === 'error' ? stop : null, ...(kind === 'limit' ? { meta: stop } : {}) };
+  return { read: n, asked, none, cpu: src.cmUsage().pct, market: src.cmUsage().market?.calls ?? null, ...(eased ? { eased } : {}), next: rate, limited: kind === 'limit' || kind === 'full', stop: kind || null, error: kind === 'error' ? stop : null, ...(kind === 'limit' ? { meta: stop } : {}) };
 }
 async function saveAudience(row, d) {
   const a = audienceFrom(d), posts = (J(row.brands, []) || []).filter((b) => b.from !== 'meta');
