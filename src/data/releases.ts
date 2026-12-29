@@ -13,6 +13,19 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '1.37',
+    date: '2026-12-29',
+    title: 'Pride AI (data chat), CRM daily reports',
+    new: [
+      'pride-ai function: chat about a workspace’s data with Claude (run_sql tool on the read-only ai_data views through ai_data_query, as the asker: their own row rules apply); every Claude key is tried in turn (no credit → the next); clean_speech turns the mic’s text into English letters with the workspace’s names.',
+      'ai_data schema (views: leads, follow_ups, meetings, bookings, invoices, invoice_payments, calls, fb_ad_spend, google_ad_spend, whatsapp_messages, whatsapp_campaigns, webinars, team, …), ai_data_schema(), ai_data_query(); ai_chats (own chats, soft delete).',
+      'crm_daily_reports(tenant, day) and the workflow step crm_report: yesterday’s leads / follow-ups / calls / meetings / categories, the last 15 days with closings (studio funnels: bookings and paid) and the ads action plan.',
+    ],
+    improved: [
+      'Indexes for India-time days of calls / leads / follow-ups and the phone10 of calls; calls join leads on phone10.',
+    ],
+  },
+  {
     version: '1.36',
     date: '2026-12-28',
     title: 'Webinars without registration for course students; DB load fixes',
