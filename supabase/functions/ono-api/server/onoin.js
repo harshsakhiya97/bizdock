@@ -107,7 +107,9 @@ const pause = async (key, msg) => (LIMIT.test(msg) ? setSetting('oi_limit_until'
 // Until this many creators are live, Meta's hourly limit goes to reading new creators. Audience details come after that.
 const TARGET = () => num('oi_target', 600);
 // asked every few minutes and only compared with 300: stop counting there (the whole line of 90,000 took 2 seconds and 130 MB of reading each time)
-const unread = async () => (await get("SELECT COUNT(*) AS n FROM (SELECT 1 FROM oi_creators WHERE platform='ig' AND status IN ('new','ok') AND category IS NOT NULL AND synced_at=0 AND cm_at < ? LIMIT 301) x", [now() - IG_DAYS() * DAY])).n;
+const unread = async (cap = 301) => (await get("SELECT COUNT(*) AS n FROM (SELECT 1 FROM oi_creators WHERE platform='ig' AND status IN ('new','ok') AND category IS NOT NULL AND synced_at=0 AND cm_at < ? LIMIT ?) x", [now() - IG_DAYS() * DAY, cap])).n;
+let unreadAll = { at: 0, n: 0 }; // the real number, for the Creators & Data page: counted at most every 10 minutes
+const unreadCount = async () => { if (now() - unreadAll.at > 600) unreadAll = { at: now(), n: await unread(10000000) }; return unreadAll.n; };
 const filling = async () => (await get(`SELECT COUNT(*) AS n FROM (SELECT 1 FROM oi_creators WHERE ${liveSql()} LIMIT ${Math.max(1, Math.round(TARGET()))}) x`)).n < TARGET();
 const carryOn = (ctx, text) => { if ((ctx.payload?._yields || 0) < 60) throw new JobYield(text, { afterSec: 0 }); };
 
@@ -1309,7 +1311,7 @@ Rules:
     });
     const finds = await all('SELECT key, found, at, error FROM oi_finds ORDER BY at DESC LIMIT 12');
     const jobs = await all("SELECT id, type, status, progress, result, error, created_at, finished_at FROM jobs WHERE type LIKE 'oi_%' ORDER BY id DESC LIMIT 15");
-    res.json({ look: getSetting('oi_look') === 'new' ? 'new' : 'now', meta: J(getSetting('oi_meta_use'), null), limitUntil: limited() ? num('oi_limit_until', 0) : 0, unread: await unread(), few, target: TARGET(), youtube: ytOn(), enabled: on(), by, live, tiers, coverage, finds, jobs, untagged, terms: FIND_LIST.length,
+    res.json({ look: getSetting('oi_look') === 'new' ? 'new' : 'now', meta: J(getSetting('oi_meta_use'), null), limitUntil: limited() ? num('oi_limit_until', 0) : 0, unread: await unreadCount(), few, target: TARGET(), youtube: ytOn(), enabled: on(), by, live, tiers, coverage, finds, jobs, untagged, terms: FIND_LIST.length,
       connections: { reels: src.metaReady(), search: src.creatorApiReady(), waitUntil: Number(getSetting('meta_cooldown_until') || 0) },
       errors: { ig: getSetting('oi_ig_error') || '', gender: getSetting('oi_gender_error') || '', yt: ytOn() ? getSetting('oi_yt_error') || '' : '', audience: /code 210\)/.test(getSetting('oi_aud_error') || '') ? '' : getSetting('oi_aud_error') || '', marketplace: LIMIT.test(getSetting('oi_cm_error') || '') ? '' : getSetting('oi_cm_error') || '' },
       cpv: cpvTable(), cpvDefault: !getSetting('oi_cpv'), ...(isAdmin ? { companies: await all('SELECT id, name FROM companies ORDER BY name'), shared: sharedIds() } : {}) });
