@@ -13,6 +13,14 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '1.38',
+    date: '2027-01-02',
+    title: 'Parikshit 0.78: bulk assign, Coaching Add lead form, lead ownership on',
+    improved: [
+      'Parikshit: workspace flag lead-claim switched on (tenants.extra_pages): lead_scope own → team, so members see unassigned + own leads; follow-ups and Callyzer calls claim a lead.',
+    ],
+  },
+  {
     version: '1.37',
     date: '2026-12-29',
     title: 'Pride AI (data chat), CRM daily reports',
