@@ -13,6 +13,14 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '1.39',
+    date: '2027-01-02',
+    title: 'Pride 1.13: finished webinar dates in green',
+    improved: [
+      'Pride My Calendar: a finished webinar date is green like a done meeting, without stripes.',
+    ],
+  },
+  {
     version: '1.38',
     date: '2027-01-02',
     title: 'Parikshit 0.78: bulk assign, Coaching Add lead form, lead ownership on',
