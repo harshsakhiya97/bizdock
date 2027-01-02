@@ -3,6 +3,8 @@
 //   POST https://<project>.supabase.co/functions/v1/zoom-webhook      (deploy with --no-verify-jwt)
 //   BizDock's own Zoom app calls https://bizdock.in/api/zoom-webhook.php, which forwards here unchanged (site-api/).
 //
+// "meeting.created / updated / deleted": a meeting made straight in Zoom goes into the host's calendar (zoom function).
+//
 // "app_deauthorized" (the app removed from a Zoom account): that account's Zoom logins are deleted and it shows Reconnect.
 //
 // Zoom sends every recording of the whole Zoom account here; only the meeting IDs on a Zoom account's
@@ -177,6 +179,20 @@ Deno.serve(async (req) => {
         .in('id', ids)
     }
     return json({ ok: true, deauthorized: ids.length })
+  }
+
+  // a meeting made / changed / deleted straight in Zoom: into the calendar (the zoom function asks Zoom for the whole
+  // meeting: its host and every date of a recurring one)
+  if (body.event === 'meeting.created' || body.event === 'meeting.updated' || body.event === 'meeting.deleted') {
+    const p0 = (body.payload ?? {}) as Record<string, unknown>
+    const { data: cronSecret } = await admin().rpc('workflow_cron_secret')
+    const res = await fetch(`${Deno.env.get('SUPABASE_URL')}/functions/v1/zoom`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-cron-secret': String(cronSecret ?? '') },
+      body: JSON.stringify({ action: 'meeting_event', event: body.event, account_id: p0.account_id, object: p0.object ?? {} }),
+    })
+    const out = await res.json().catch(() => ({}))
+    return json({ ok: true, ...out })
   }
 
   if (body.event !== 'recording.completed') return json({ ok: true, ignored: body.event ?? null })

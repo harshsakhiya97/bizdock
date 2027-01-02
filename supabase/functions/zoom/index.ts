@@ -2432,6 +2432,57 @@ async function bzCleanup(admin: SupabaseClient, deadline: number) {
   return removed
 }
 
+/**
+ * Meetings made straight in Zoom → the calendar (zoom_meeting_upsert): one meeting, with its host's email and every
+ * date of a recurring one (Zoom's "get a meeting").
+ */
+async function upsertZoomMeeting(admin: SupabaseClient, acc: Account, zoomId: string, member?: string) {
+  const m = await zoom(acc, 'GET', `/meetings/${encodeURIComponent(zoomId)}?show_previous_occurrences=false`)
+  // a webinar or an instant meeting that's over: nothing to add
+  if (!m?.id) return { skipped: 'not found' }
+  const { data, error } = await admin.rpc('zoom_meeting_upsert', { p_integration: acc.id, p_m: { ...m, id: String(m.id) }, p_deleted: false, ...(member ? { p_member: member } : {}) })
+  if (error) throw new Error(error.message)
+  return data
+}
+
+/** every 15 minutes: an account's coming meetings in the calendar; coming synced ones no longer on Zoom are cancelled */
+async function meetingsSync(admin: SupabaseClient, acc: Account) {
+  const ids = new Set<string>()
+  let next = ''
+  try {
+    do {
+      const page = await zoom(acc, 'GET', `/users/${hostOf(acc)}/meetings?${new URLSearchParams({ type: 'upcoming', page_size: '300', ...(next ? { next_page_token: next } : {}) })}`)
+      for (const m of ((page.meetings as Row[]) ?? [])) ids.add(String(m.id))
+      next = String(page.next_page_token ?? '')
+    } while (next)
+  } catch (e) {
+    // no list scope yet: nothing to do (the webhook still brings new ones)
+    return { skipped: (e as Error).message }
+  }
+  let added = 0
+  let updated = 0
+  let cancelled = 0
+  for (const id of ids) {
+    try {
+      const r = (await upsertZoomMeeting(admin, acc, id)) as { added?: number; updated?: number; cancelled?: number } | null
+      added += Number(r?.added ?? 0)
+      updated += Number(r?.updated ?? 0)
+      cancelled += Number(r?.cancelled ?? 0)
+    } catch (e) {
+      console.log('zoom meetings_sync', id, (e as Error).message)
+    }
+  }
+  // synced ones still coming in BizDock but gone from Zoom: deleted there
+  const today = new Date(Date.now() + 330 * 60_000).toISOString().slice(0, 10)
+  const { data: mine } = await admin.from('meetings').select('zoom_meeting_id').eq('zoom_account_id', acc.id).eq('zoom_sync', true).eq('status', 'scheduled').gte('meeting_date', today)
+  for (const z of new Set(((mine ?? []) as { zoom_meeting_id: string }[]).map((x) => x.zoom_meeting_id))) {
+    if (ids.has(z)) continue
+    const { data } = await admin.rpc('zoom_meeting_upsert', { p_integration: acc.id, p_m: { id: z }, p_deleted: true })
+    cancelled += Number((data as { cancelled?: number } | null)?.cancelled ?? 0)
+  }
+  return { meetings: ids.size, added, updated, cancelled }
+}
+
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: cors })
   const isPlay = (req.method === 'GET' || req.method === 'HEAD') && new URL(req.url).searchParams.has('play')
@@ -2454,6 +2505,37 @@ Deno.serve(async (req) => {
     if (!secret || cronHeader !== secret) return fail('Not allowed', 401)
     if (action === 'sync') return json(b.kind === 'event' ? await syncEvent(admin, String(b.id)) : await syncMeeting(admin, String(b.id)))
     if (action === 'delete') return json(await removeZoom(admin, b))
+    // meetings made straight in Zoom: every 15 minutes per account, and Zoom's webhook (meeting.created / updated / deleted)
+    if (action === 'meetings_sync') {
+      const acc = await loadAccount(admin, b.id)
+      if (!acc) return json({ skipped: 'account off' })
+      return json(await meetingsSync(admin, acc))
+    }
+    if (action === 'meeting_event') {
+      const zoomAccount = String(b.account_id ?? '')
+      const obj = (b.object ?? {}) as Row
+      const zid = String(obj.id ?? '')
+      if (!zid) return json({ skipped: 'no meeting' })
+      // a meeting BizDock itself just made in Zoom: give BizDock a moment to save its Zoom ID first (no double)
+      if (b.event === 'meeting.created') await new Promise((r) => setTimeout(r, 15_000))
+      // every BizDock Zoom connection of this Zoom account (usually one)
+      const { data: rows } = await admin.from('integrations').select('*').eq('provider', 'zoom').eq('is_enabled', true)
+        .or(`config->>account_id.eq.${zoomAccount},config->>zoom_account_id.eq.${zoomAccount}`)
+      const out = []
+      for (const r of (rows ?? []) as Row[]) {
+        const acc = toAccount(r)
+        try {
+          if (b.event === 'meeting.deleted') {
+            const occ = ((obj.occurrences as Row[] | undefined) ?? [])[0]?.occurrence_id
+            const { data } = await admin.rpc('zoom_meeting_upsert', { p_integration: acc.id, p_m: { id: zid, ...(occ ? { occurrence_id: String(occ) } : {}) }, p_deleted: true })
+            out.push(data)
+          } else out.push(await upsertZoomMeeting(admin, acc, zid))
+        } catch (e) {
+          out.push({ error: (e as Error).message })
+        }
+      }
+      return json({ ok: true, accounts: out })
+    }
     // Batches → TagMango: a link TagMango can download the recording's video from (7 days): BizDock storage when it's
     // there, else a signed BizDock link that streams it from BizDock Drive / Zoom
     if (action === 'tm_link') {
@@ -2954,6 +3036,108 @@ Deno.serve(async (req) => {
     }
     if (!imported && problems.length) return fail(problems[0])
     return json({ ok: true, imported })
+  }
+
+  if (action === 'account_meetings' || action === 'account_meetings_import') {
+    // Zoom settings → Import meetings: this Zoom account's meetings made in Zoom (not from BizDock) — coming ones (into the
+    // calendar) and the last 60 days' recorded ones (video, AI transcript, Drive, like Auto-import) — into a team member's account
+    const { data: row } = await ownRow(asCaller, admin, String(b.integration_id), 'zoom', '*')
+    if (!row) return fail('Account not found.', 404)
+    const acc = toAccount(row)
+    const day = (d: Date) => d.toISOString().slice(0, 10)
+    type Item = { key: string; kind: 'upcoming' | 'past'; zoom_id: string; uuid: string | null; topic: string; start_time: string; duration: number; join_url: string | null; ready: boolean; rec: Row | null }
+    const items: Item[] = []
+    // coming meetings (a recurring one: its next date); an app without the list scope still gets the recorded ones
+    let upcomingNote: string | null = null
+    try {
+      let next = ''
+      do {
+        const page = await zoom(acc, 'GET', `/users/${hostOf(acc)}/meetings?${new URLSearchParams({ type: 'upcoming', page_size: '300', ...(next ? { next_page_token: next } : {}) })}`)
+        for (const m of ((page.meetings as Row[]) ?? []))
+          items.push({ key: `u:${m.id}:${m.start_time ?? ''}`, kind: 'upcoming', zoom_id: String(m.id), uuid: null, topic: String(m.topic ?? ''), start_time: String(m.start_time ?? ''), duration: Number(m.duration ?? 0), join_url: (m.join_url as string) ?? null, ready: true, rec: null })
+        next = String(page.next_page_token ?? '')
+      } while (next)
+    } catch (e) {
+      const msg = (e as Error).message
+      if (!/scope|permission|4711/i.test(msg)) return fail(msg)
+      upcomingNote = 'Coming meetings can’t be read yet: add the scope meeting:read:list_meetings:admin to this account’s Zoom app (Marketplace → your app → Scopes), then Sync again. Recorded meetings are below.'
+    }
+    try {
+      // held meetings with a cloud recording, last 60 days (30 days a call: Zoom's limit)
+      for (let w = 0; w < 2; w++) {
+        const to = new Date(Date.now() - w * 30 * 86_400_000 + 86_400_000)
+        const from = new Date(to.getTime() - 30 * 86_400_000)
+        let nx = ''
+        do {
+          const page = await zoom(acc, 'GET', `/users/${hostOf(acc)}/recordings?${new URLSearchParams({ from: day(from), to: day(to), page_size: '300', ...(nx ? { next_page_token: nx } : {}) })}`)
+          for (const m of ((page.meetings as Row[]) ?? [])) {
+            const files = ((m.recording_files as Row[]) ?? []) as Row[]
+            items.push({ key: `p:${m.uuid}`, kind: 'past', zoom_id: String(m.id), uuid: String(m.uuid), topic: String(m.topic ?? ''), start_time: String(m.start_time ?? ''), duration: Number(m.duration ?? 0), join_url: null,
+              ready: files.some((f) => ['MP4', 'M4A'].includes(String(f.file_type)) && (!f.status || f.status === 'completed')), rec: m })
+          }
+          nx = String(page.next_page_token ?? '')
+        } while (nx)
+      }
+    } catch (e) {
+      const msg = (e as Error).message
+      return fail(/scope|permission|4711|does not contain/i.test(msg) ? `Zoom didn’t allow reading the recordings (${msg}). Add the scope cloud_recording:read:list_user_recordings:admin to this account’s Zoom app, then try again.` : msg)
+    }
+    const uniq = [...new Map(items.map((x) => [x.key, x])).values()]
+    // already in BizDock: coming ones by Zoom meeting ID + date, recorded ones by the recording's uuid
+    const ids = [...new Set(uniq.filter((x) => x.kind === 'upcoming').map((x) => x.zoom_id))]
+    const uuids = uniq.filter((x) => x.kind === 'past').map((x) => x.uuid as string)
+    const { data: mts } = ids.length ? await admin.from('meetings').select('id, zoom_meeting_id, meeting_date, start_time').eq('tenant_id', acc.tenant_id).in('zoom_meeting_id', ids) : { data: [] }
+    const { data: recs } = uuids.length
+      ? await admin.from('meeting_recordings').select('zoom_uuid, meeting_id, copy_status, copy_error, ai_status, ai_error, drive_status, drive_error, bz_status').eq('tenant_id', acc.tenant_id).in('zoom_uuid', uuids)
+      : { data: [] }
+    const ist = (iso: string) => {
+      const d = new Date(new Date(iso).getTime() + 330 * 60_000).toISOString()
+      return { date: d.slice(0, 10), time: d.slice(11, 16) }
+    }
+    const meetingOf = (x: Item) => ((mts ?? []) as Row[]).find((m) => String(m.zoom_meeting_id) === x.zoom_id && String(m.meeting_date) === ist(x.start_time).date)
+    const recOf = (x: Item) => ((recs ?? []) as Row[]).find((r) => r.zoom_uuid === x.uuid)
+
+    if (action === 'account_meetings') {
+      return json({
+        note: upcomingNote,
+        meetings: uniq
+          .map((x) => {
+            const m = x.kind === 'upcoming' ? meetingOf(x) : null
+            const r = x.kind === 'past' ? recOf(x) : null
+            return { key: x.key, kind: x.kind, zoom_id: x.zoom_id, topic: x.topic, start_time: x.start_time, duration: x.duration, ready: x.ready,
+              meeting_id: (m?.id as string) ?? (r?.meeting_id as string) ?? null,
+              rec: r ? { copy: r.copy_status, ai: r.ai_status, drive: r.drive_status, error: r.copy_error ?? r.ai_error ?? r.drive_error ?? null } : null }
+          })
+          .sort((a, b2) => b2.start_time.localeCompare(a.start_time)),
+      })
+    }
+
+    // import the picked ones into the member's account
+    const member = String(b.member_id ?? '')
+    const { data: mem } = await admin.from('tenant_members').select('id').eq('id', member).eq('tenant_id', acc.tenant_id).maybeSingle()
+    if (!mem) return fail('Pick the team member.')
+    const want = new Set(((b.keys ?? []) as unknown[]).map(String))
+    let imported = 0
+    const problems: string[] = []
+    for (const x of uniq.filter((y) => want.has(y.key))) {
+      if (x.kind === 'past') {
+        if (recOf(x) || !x.rec) continue
+        const { data, error } = await admin.rpc('zoom_import_recording_for', { p_integration: acc.id, p_member: member, p_rec: { ...x.rec, id: String(x.rec.id) } })
+        if (error) problems.push(error.message)
+        else imported += Number((data as { imported?: number } | null)?.imported ?? 0)
+        continue
+      }
+      if (meetingOf(x)) continue
+      try {
+        const r = (await upsertZoomMeeting(admin, acc, x.zoom_id, member)) as { added?: number; skipped?: string } | null
+        if (r?.skipped) problems.push(r.skipped)
+        else imported += Math.max(1, Number(r?.added ?? 0))
+      } catch (e) {
+        problems.push((e as Error).message)
+      }
+    }
+    if (!imported && problems.length) return fail(problems[0])
+    return json({ ok: true, imported, problems })
   }
 
   if (action === 'link_check') {

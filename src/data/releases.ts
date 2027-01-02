@@ -13,6 +13,15 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '1.40',
+    date: '2027-01-02',
+    title: 'Parikshit 0.79: Zoho CRM connection, Zoom meeting sync',
+    new: [
+      'Zoho CRM (System Connections, allowed per workspace in Tenants → connections): function zoho (Self Client OAuth, copy of every module into zoho_records / zoho_sync_state, cron zoho-sync), zoho_map_batch maps into leads, products, purchases, invoices, follow-ups, notes, members; lead-added workflows skipped for imports (bizdock.no_workflows); zoho_status for the card.',
+      'Zoom meetings made in Zoom: meetings.zoom_sync, zoom_meeting_upsert (host by email, else Owner; each occurrence; cancels deleted ones), zoom actions meetings_sync (cron zoom-meetings-sync, every 15 min), meeting_event (zoom-webhook meeting.created / updated / deleted), account_meetings / account_meetings_import; meetings read policy: synced ones only for host, Owner, HR, support.',
+    ],
+  },
+  {
     version: '1.39',
     date: '2027-01-02',
     title: 'Pride 1.13: finished webinar dates in green',

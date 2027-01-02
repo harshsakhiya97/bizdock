@@ -66,7 +66,7 @@ export const WHATSAPP_PROVIDERS: { key: WhatsAppProvider; label: string; descrip
   { key: 'meta', label: 'Meta (Cloud API)', description: 'Phone number ID + permanent access token from Meta Business' },
 ]
 
-export type OtherConnection = 'tagmango' | 'facebook_ads' | 'callyzer' | 'zoom' | 'voice_call' | 'perisclaw' | 'razorpay' | 'google_ads' | 'google_drive' | 'my_google_drive' | 'gemini' | 'hellorix' | 'claude'
+export type OtherConnection = 'tagmango' | 'facebook_ads' | 'callyzer' | 'zoom' | 'voice_call' | 'perisclaw' | 'razorpay' | 'google_ads' | 'google_drive' | 'my_google_drive' | 'gemini' | 'hellorix' | 'claude' | 'zoho'
 export const OTHER_CONNECTIONS: { key: OtherConnection; label: string; description: string }[] = [
   { key: 'tagmango', label: 'TagMango', description: 'Courses, students and purchases from TagMango (API key + white-label host)' },
   { key: 'facebook_ads', label: 'Facebook Ads account', description: 'Ad spend and results per campaign, Facebook lead forms' },
@@ -80,5 +80,6 @@ export const OTHER_CONNECTIONS: { key: OtherConnection; label: string; descripti
   { key: 'my_google_drive', label: 'My Google Drive (personal)', description: 'Each team member connects their own Drive (My Profile → My connections); private to them' },
   { key: 'gemini', label: 'Gemini AI', description: 'Google Gemini API key and model, for AI features (AI Insights)' },
   { key: 'hellorix', label: 'AI Calling (HelloRix)', description: 'AI voice calls to leads with a script; outcome, summary, answers and cost' },
+  { key: 'zoho', label: 'Zoho CRM', description: 'Copies the client’s Zoho CRM (leads, contacts, deals, products, invoices, tasks, calls, notes, users) while they move off Zoho' },
   { key: 'claude', label: 'Claude API', description: 'Anthropic Claude key and model; fixes the speaker labels of old call transcripts (Sync transcripts)' },
 ]
