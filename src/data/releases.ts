@@ -13,6 +13,16 @@ export type Release = {
 // Newest first. The first entry is shown as "Current".
 export const releases: Release[] = [
   {
+    version: '1.41',
+    date: '2027-01-02',
+    title: 'Weekly targets & progress report (WhatsApp)',
+    new: [
+      'crm_weekly_targets(tenant, week end, studio business, podcast business): the 7 days ending that date: studio collection, studio rent, studio ads spent (Facebook + Google of its funnels); podcast collection, token / advance received, balance in pipeline (pending payments), leads, meetings held, closings (unpaid ones marked payment pending).',
+      'workflow-runner: Get CRM report with period week fills wk_range, wk_studio_collection, wk_studio_rent, wk_studio_ads, wk_pp_collection, wk_pp_token, wk_pp_balance, wk_pp_leads, wk_pp_meetings, wk_pp_closings.',
+      'Every-day-at-a-time workflows can run only on some weekdays (trigger weekdays, 0 = Sunday).',
+    ],
+  },
+  {
     version: '1.40',
     date: '2027-01-02',
     title: 'Parikshit 0.79: Zoho CRM connection, Zoom meeting sync',

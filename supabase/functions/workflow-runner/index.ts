@@ -462,6 +462,23 @@ async function advance(admin: SupabaseClient, run: Run) {
       // Get CRM report: yesterday (India time) and the 15 days ending on it — leads, follow-ups, calls, meetings, closings, ads action plan
       try {
         const day = new Date(Date.now() + 5.5 * 3600e3 - 86400e3).toISOString().slice(0, 10)
+        if (d.period === 'week') {
+          // the weekly targets report: the 7 days ending yesterday (India time), a studio business and a paid-podcast business
+          const { data: wk, error: we } = await admin.rpc('crm_weekly_targets', {
+            p_tenant: run.tenant_id,
+            p_to: day,
+            p_studio: (d.studio_business as string) || null,
+            p_podcast: (d.podcast_business as string) || null,
+          })
+          if (we || !wk) throw new Error(we?.message ?? 'The weekly report couldn’t be made.')
+          const w = wk as Record<string, string>
+          const names = ['wk_range', 'wk_studio_collection', 'wk_studio_rent', 'wk_studio_ads', 'wk_pp_collection', 'wk_pp_token', 'wk_pp_balance', 'wk_pp_leads', 'wk_pp_meetings', 'wk_pp_closings']
+          const got: Record<string, string> = {}
+          names.forEach((k, i) => (got[k] = String(w[String(i + 1)] ?? '-')))
+          state.vars = { ...(state.vars ?? {}), ...got }
+          Object.assign(ctx.vars, got)
+          note(n, 'ok', `${got.wk_range}: studio ${got.wk_studio_collection} · podcast ${got.wk_pp_collection}, ${got.wk_pp_leads} leads`)
+        } else {
         const { data, error } = await admin.rpc('crm_daily_reports', { p_tenant: run.tenant_id, p_day: day })
         if (error || !data) throw new Error(error?.message ?? 'The CRM report couldn’t be made.')
         const o = data as Record<'daily' | 'days15' | 'action', Record<string, string>>
@@ -475,6 +492,7 @@ async function advance(admin: SupabaseClient, run: Run) {
         state.vars = { ...(state.vars ?? {}), ...got }
         Object.assign(ctx.vars, got)
         note(n, 'ok', `${got.crm_day}: ${got.crm_new_leads} new leads · ${got.crm_calls}`)
+        }
       } catch (e) {
         note(n, 'failed', (e as Error).message)
         return save({ status: 'failed', node_id: at, error: (e as Error).message })
